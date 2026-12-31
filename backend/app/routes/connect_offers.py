@@ -16,8 +16,8 @@ Accepting: the recipient creates an ordinary unpaired machine entry and sends
            its one-time pairing code to the granter (``/redeem``).  The granter
            pairs only with a host that the account directory lists for the
            invitee's handle, then runs the same outbound runner a pasted command
-           would.  The result is the same revocable "Can control this Möbius"
-           entry, and the same "Machines you control" entry on the other side.
+           would.  The result is the same revocable "Who has access to your Möbius"
+           entry, and the same "Devices you control" entry on the other side.
 
 A leaked offer secret cannot point the granter anywhere else: redemption
 pairs only with the invitee's own deployments.  A retried accept reuses the
@@ -277,9 +277,8 @@ def _live_sent(secret: str) -> dict | None:
   return None
 
 
-def _connect_app_target(db: Session) -> str | None:
-  app_id = db.query(models.App.id).filter(models.App.slug == "connect").scalar()
-  return f"/shell/?app={app_id}" if app_id else None
+# Settings › Devices is where the owner answers and revokes offers.
+DEVICES_TARGET = "/shell/?settings=devices"
 
 
 # -- granter ---------------------------------------------------------------
@@ -291,14 +290,14 @@ async def send_offer(
   owner: models.Owner = Depends(get_owner_or_app_with_connect_manage),
   db: Session = Depends(get_db),
 ):
-  """Offer @handle control of this Möbius; they accept in their Connect."""
+  """Offer @handle control of this Möbius; they accept in their Settings › Devices."""
   handle = clean_handle(body.handle)
   if not handle:
     raise HTTPException(400, "Enter a Möbius @handle, like @alex.")
   sender = await owner_handle(db, owner)
   if not sender:
     raise HTTPException(
-      409, "Choose your @handle in Möbius · You before offering access by handle.",
+      409, "Choose your @handle in Settings › Accounts › Möbius before offering access by handle.",
     )
   if handle == sender:
     raise HTTPException(400, "That’s your own @handle.")
@@ -360,7 +359,7 @@ async def send_offer(
         _save("sent", current)
     return _sent_view(current or {**record, "status": "withdrawn"}, now)
   if unconfirmed is not None:
-    # It may be waiting in their Connect; it stays listed so it can be withdrawn.
+    # It may be waiting in their Settings › Devices; it stays listed so it can be withdrawn.
     response.status_code = 202
     return _sent_view(record, now)
   message = f"Couldn’t deliver the offer to @{handle}’s Möbius."
@@ -548,9 +547,9 @@ async def redeem_offer(request: Request, body: OfferRedeem, db: Session = Depend
   await notify_owner_async(
     db, owner_id,
     title=f"@{record['handle']} can now control this Möbius",
-    body="They accepted your Connect access offer. Revoke it any time in Connect.",
+    body="They accepted your access offer. Revoke it any time in Settings › Devices.",
     source_type="system", source_id=offer_id,
-    target=_connect_app_target(db), tag=f"connect-offer:{offer_id}",
+    target=DEVICES_TARGET, tag=f"connect-offer:{offer_id}",
   )
   return {"status": "connected"}
 
@@ -637,9 +636,9 @@ async def receive_offer(request: Request, body: InboxEnvelope, db: Session = Dep
   await notify_owner_async(
     db, owner_id,
     title=f"@{handle} offered you access to their Möbius",
-    body=f"Accept in Connect to add it to your machines ({access}).",
+    body=f"Accept in Settings › Devices to add it to your devices ({access}).",
     source_type="system", source_id=record["id"],
-    target=_connect_app_target(db), tag=f"connect-offer:{record['id']}",
+    target=DEVICES_TARGET, tag=f"connect-offer:{record['id']}",
   )
   return {"status": "received"}
 

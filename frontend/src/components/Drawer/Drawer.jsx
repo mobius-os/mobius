@@ -3,10 +3,10 @@ import { Fragment, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo,
 import { createPortal } from 'react-dom'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
-import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
   Clock,
+  Members,
   Pause,
   Pin,
   Play,
@@ -27,7 +27,6 @@ import ListRow from '../ui/ListRow.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import UpdateWaitingDot from './UpdateWaitingDot.jsx'
-import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
   observePinnedOrderHandoff,
@@ -58,11 +57,11 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
+  oldestPinnedFirst,
 } from './drawerInformationArchitecture.js'
 import RecentsDateHeading from './RecentsDateHeading.jsx'
 import { useRecentsByDate } from './recentsByDate.js'
 import { isDrawerAppShareEligible } from './appShareState.js'
-import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
   clampDrawerRowWindow,
   drawerListMinHeight,
@@ -83,7 +82,10 @@ import useKeyboardBarrier from '../../hooks/useKeyboardBarrier.js'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
-import { drawerRowUnread } from './appBadge.js'
+import { appBadgeIntent, drawerRowUnread } from './appBadge.js'
+import { leaveReceivedChat } from '../../lib/receivedChats.js'
+import { parseRemoteChatTabId, receivedChatTabId } from '../Shell/tabModel.js'
+import { PeoplePictures } from '../ui/PersonPicture.jsx'
 import './Drawer.css'
 
 // The Apps pane and the install and share sheets open on request, so their code
@@ -92,9 +94,33 @@ import './Drawer.css'
 const AppsDirectory = lazy(() => import('./AppsDirectory.jsx'))
 const InstallSheet = lazy(() => import('./InstallSheet.jsx'))
 const ShareAppSheet = lazy(() => import('./ShareAppSheet.jsx'))
+const ChatShareSheet = lazy(() => import('../ChatShare/ChatShareSheet.jsx'))
 
-const LIST_TABS = ['recents', 'archived']
+// Chats / Shared / Archived. The Chats tab keeps its stored id `recents`, so a
+// device that remembered it before the tab was renamed still opens on it.
+const LIST_TABS = ['recents', 'shared', 'archived']
 const LIST_TAB_KEY = 'mobius:drawer:list-tab'
+const LIST_TAB_LABELS = { recents: 'Chats', shared: 'Shared', archived: 'Archived' }
+const LIST_TAB_ICONS = { recents: Clock, shared: Members, archived: Archive }
+// What each list says while it loads, fails or is empty.
+const LIST_TAB_WORDS = {
+  recents: { loading: 'chats', unavailable: 'Chats', empty: 'Nothing recent yet' },
+  shared: { loading: 'shared chats', unavailable: 'Shared chats', empty: 'Chats you share show here. Share one from its menu.' },
+  archived: { loading: 'archived chats', unavailable: 'Archived chats', empty: 'No archived chats. Archive one from its menu to file it here.' },
+}
+// The server list each tab pages through. Every first read of the chat list
+// carries all live shared chats (routes/chats always-listed ids), so Shared
+// has nothing more to page: it is complete once the list has loaded.
+const SHARED_LIST_PAGING = Object.freeze({ exhausted: true })
+function listTabSegment(tab) {
+  if (tab === 'shared') return null
+  return tab === 'archived' ? 'archived' : 'recents'
+}
+// The tab an arrow key moves to, wrapping at either end.
+function neighbourListTab(tab, step) {
+  const at = LIST_TABS.indexOf(tab)
+  return LIST_TABS[(at + step + LIST_TABS.length) % LIST_TABS.length]
+}
 
 function readListTab() {
   try {
@@ -120,6 +146,8 @@ function scrollBelowViewport(root) {
 
 function Drawer({
   open,
+  // `{ tab }`: show that list; each new object asks again.
+  listRequest = null,
   onInternalNav,
   persistent = false,
   width = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
@@ -132,7 +160,6 @@ function Drawer({
   activeView,
   activeAppId,
   projects = EMPTY_LIST,
-  activeProjectChatProjectId,
   onProject,
   onProjectsOpen,
   chats,
@@ -145,6 +172,11 @@ function Drawer({
   onRetryChats,
   activeChatId,
   onChat,
+  // Chats other people shared with the owner (lib/receivedChats.js rows), the
+  // one on screen by its tab id, and `(inviteId)` to open one.
+  receivedChats = EMPTY_LIST,
+  activeRemoteChatRef = null,
+  onReceivedChat,
   onApp,
   onAddSourceToProjects,
   onNewChat,
@@ -211,25 +243,28 @@ function Drawer({
   const attentionSet = attentionChatIds || EMPTY_SET
   const newAppSet = newAppIds || EMPTY_SET
   // Projects are reached only through the Projects entry, so it stays lit on
-  // the Projects screen, inside a project, and in a project's chat — the same
-  // rule as the collapsed rail.
-  const projectsActive = activeView === 'projects'
-    || activeView === 'project'
-    || Boolean(activeProjectChatProjectId)
-  const projectsById = useMemo(() => new Map(projects.map(project => [String(project.id), project])), [projects])
+  // the Projects screen and inside a project — the same rule as the collapsed
+  // rail.
+  const projectsActive = activeView === 'projects' || activeView === 'project'
   // One source of truth for which row the focused pane is showing, so a chat
   // and an app are selected by the same rule wherever the row is rendered.
   const isRowActive = ({ kind, item }) => (
     kind === 'chat'
       ? activeView === 'chat' && activeChatId === item.id
+      : kind === 'remote-chat'
+      ? activeView === 'remote-chat' && activeRemoteChatRef === item.id
       : activeView === 'canvas' && Number(activeAppId) === Number(item.id)
   )
+  // The chat row the focused pane shows, wherever the chat lives.
+  const activeChatRow = activeView === 'remote-chat'
+    ? { kind: 'remote-chat', id: activeRemoteChatRef }
+    : { kind: 'chat', id: activeChatId }
   const pinnedReorderGenerationRef = useRef(0)
   const [pinnedOrderHandoff, setPinnedOrderHandoff] = useState(null)
-  // Recents and Archived are two lists in one panel, windowed by the same
-  // machinery below; each device remembers which one it shows.
+  // Chats, Shared and Archived are three lists in one panel, windowed by the
+  // same machinery below; each device remembers which one it shows.
   const [listTab, setListTab] = useState(readListTab)
-  const showingArchived = listTab === 'archived'
+  const listWords = LIST_TAB_WORDS[listTab]
   const [listMinHeight, setListMinHeight] = useState(0)
   const selectListTab = useCallback((tab) => {
     // A shorter list would shrink the scroll extent and the browser would clamp
@@ -243,23 +278,31 @@ function Drawer({
     setListTab(tab)
     writeListTab(tab)
   }, [])
+  useEffect(() => {
+    if (listRequest) selectListTab(listRequest.tab)
+  }, [listRequest, selectListTab])
   // Pins still in flight are already applied; Shell owns pin mutations.
   const projectedDrawerItems = pins.projectedItems
   const {
     pinned: basePinnedItems,
     recents: allRecents,
+    shared: sharedItems,
+    received: receivedItems,
     recentApps,
     archived: archivedItems,
     apps: sortedApps,
   } = useMemo(() => buildDrawerSections(
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
-  ), [projectedDrawerItems])
+    receivedChats,
+  ), [projectedDrawerItems, receivedChats])
   // Recents may be grouped by date (a Settings choice, on by default). The
   // headings are list entries of one row height, so windowing stays exact; a
   // collapsed group's rows are left out of the list, not hidden in place.
-  const { items: groupedRecents, toggle: toggleRecentsGroup } = useRecentsByDate(allRecents, activeChatId)
-  const listItems = showingArchived ? archivedItems : groupedRecents
+  const { items: groupedRecents, toggle: toggleRecentsGroup } = useRecentsByDate(allRecents, activeChatRow.id)
+  const listItems = listTab === 'archived'
+    ? archivedItems
+    : listTab === 'shared' ? sharedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -300,7 +343,8 @@ function Drawer({
     [listItems, listWindow],
   )
   const listSpacers = drawerRowSpacerHeights(listWindow, listItems.length)
-  const listPaging = chatPaging?.[listTab]
+  const listSegment = listTabSegment(listTab)
+  const listPaging = listSegment ? chatPaging?.[listSegment] : SHARED_LIST_PAGING
   const listNearsEnd = drawerRowWindowNearsEnd(listWindow, listItems.length)
   // Ask for the shown list's next page as its end comes into view, and again
   // whenever its paging changes, so loading continues while a page adds
@@ -308,8 +352,8 @@ function Drawer({
   // skips a segment that is loading, exhausted or recently failed; a failure
   // clears after a pause or a list revalidation, and the next ask retries.
   useEffect(() => {
-    if (open && listNearsEnd) onLoadMoreChats?.(listTab)
-  }, [listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
+    if (open && listNearsEnd && listSegment) onLoadMoreChats?.(listSegment)
+  }, [listNearsEnd, listPaging, listSegment, onLoadMoreChats, open])
 
   // Keep one viewport-sized DOM window no matter how far the owner scrolls.
   // Top/bottom spacers preserve the exact numeric scroll position, so unlike
@@ -414,26 +458,16 @@ function Drawer({
   // the target row, then reveal it before paint. Remember the completed
   // reveal so recency refreshes cannot fight a later manual scroll.
   useLayoutEffect(() => {
-    if (!shouldAutoRevealActiveChat({ open, persistent, activeView, activeChatId })) {
+    if (!shouldAutoRevealActiveChat({ open, persistent, activeView, activeChatId: activeChatRow.id })) {
       revealedActiveChatRef.current = null
       return
     }
 
-    const chatId = String(activeChatId)
-    if (revealedActiveChatRef.current === chatId) return
-    // A project chat is reached from its project folder, not Recents, so never
-    // scroll the drawer down looking for it.
-    if (activeProjectChatProjectId) {
-      revealedActiveChatRef.current = chatId
-      return
-    }
-
-    const isPinned = pinnedItems.some(({ kind, item }) => (
-      kind === 'chat' && String(item.id) === chatId
-    ))
-    const listIndex = listItems.findIndex(({ kind, item }) => (
-      kind === 'chat' && String(item.id) === chatId
-    ))
+    const rowKey = `${activeChatRow.kind}:${activeChatRow.id}`
+    if (revealedActiveChatRef.current === rowKey) return
+    const isActiveChat = ({ kind, item }) => `${kind}:${item.id}` === rowKey
+    const isPinned = pinnedItems.some(isActiveChat)
+    const listIndex = listItems.findIndex(isActiveChat)
     if (!isPinned && listIndex < 0) return
 
     const revealWindow = drawerRowWindowForIndex(
@@ -448,14 +482,14 @@ function Drawer({
 
     const activeRow = [...(navigationScrollRef.current
       ?.querySelectorAll('[data-drawer-key]') || [])]
-      .find(row => row.dataset.drawerKey === `chat:${chatId}`)
+      .find(row => row.dataset.drawerKey === rowKey)
     if (!activeRow) return
 
     activeRow.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    revealedActiveChatRef.current = chatId
+    revealedActiveChatRef.current = rowKey
   }, [
-    activeChatId,
-    activeProjectChatProjectId,
+    activeChatRow.kind,
+    activeChatRow.id,
     activeView,
     listItems,
     open,
@@ -472,6 +506,7 @@ function Drawer({
     openMenu,
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
+    receivedChats,
   )
   const {
     open: openItemMenuHistory,
@@ -523,6 +558,7 @@ function Drawer({
   // Smart Share is also drawer-local. It consumes the same apps snapshot so
   // it can route unpublished apps through Contribute or the App Store.
   const [sharingApp, setSharingApp] = useState(null)
+  const [sharingChat, setSharingChat] = useState(null)
 
   // The install sheet navigates the whole document away to the standalone
   // install surface (/apps/<slug>/?install=1). When the user comes back via the
@@ -542,14 +578,14 @@ function Drawer({
   // while memoized rows can bail out when an unrelated row or drawer state changes.
   const rowActionInputsRef = useRef(null)
   const rowActions = useMemo(() => ({
-    select(kind, id) {
+    select(kind, id, { intent } = {}) {
       const current = rowActionInputsRef.current
       current.resetAppsSurfaceUi({ restoreFocus: false })
       if (kind === 'chat') current.onChat(id)
-      else current.onApp(id)
+      else if (kind === 'remote-chat') current.onReceivedChat?.(parseRemoteChatTabId(id).inviteId)
+      else current.onApp(id, { intent })
     },
-    // A project chat's chip, or an app's "Open project" action, opens the
-    // owning project.
+    // An app's "Open project" action opens the owning project.
     openProject(project) {
       const current = rowActionInputsRef.current
       current.resetAppsSurfaceUi({ restoreFocus: false })
@@ -603,6 +639,10 @@ function Drawer({
       if (kind === 'chat') current.onDeleteChat(id)
       else current.onDeleteApp?.(id)
     },
+    // Shell closes the chat's tab once its row is gone.
+    leave(invite) {
+      void rowActionInputsRef.current.leaveReceived(invite)
+    },
     removeData(id) {
       rowActionInputsRef.current.onDeleteAppData?.(id)
     },
@@ -611,6 +651,9 @@ function Drawer({
     },
     share(app) {
       rowActionInputsRef.current.setSharingApp(app)
+    },
+    shareChat(chat) {
+      rowActionInputsRef.current.setSharingChat(chat)
     },
   }), [])
 
@@ -661,6 +704,35 @@ function Drawer({
   }, [])
 
   const queryClient = useQueryClient()
+
+  async function leaveReceived(invite) {
+    try {
+      await leaveReceivedChat(queryClient, invite)
+    } catch {
+      onNotice?.('Couldn’t leave that chat. Try again.', { variant: 'error' })
+    }
+  }
+
+  // The Shared tab's received part, fetched once the sidebar has been open a
+  // moment (or at once when Shared is the tab shown). Pressing the
+  // tab then draws everything in one frame; a lazy component would arrive a
+  // frame later and push the rows down.
+  const [ReceivedChats, setReceivedChats] = useState(null)
+  const sharedShown = listTab === 'shared'
+  useEffect(() => {
+    if (!open || ReceivedChats) return undefined
+    let gone = false
+    const timer = setTimeout(async () => {
+      try {
+        const part = await import('../ChatShare/ReceivedChats.jsx')
+        if (!gone) setReceivedChats(() => part.default)
+      } catch { /* a failed download is tried again when the sidebar next opens */ }
+    }, sharedShown ? 0 : 400)
+    return () => {
+      gone = true
+      clearTimeout(timer)
+    }
+  }, [open, sharedShown, ReceivedChats])
 
   function refreshChats() {
     return chatQueries.list.invalidate(queryClient)
@@ -725,12 +797,18 @@ function Drawer({
         visibleKeys.length < 2
         || visibleKeys.every((key, index) => key === currentKeys[index])
       ) return false
-      // Pinned projects live only on the Projects screen, but the server's
-      // atomic reorder covers every pin, so carry them after the drawer rows.
-      const hiddenProjectKeys = (queryClient.getQueryData(projectQueries.keys.all) || projects)
-        .filter(project => project.pinned_at)
-        .map(project => `project:${project.id}`)
-      const sentKeys = [...visibleKeys, ...hiddenProjectKeys]
+      // Pinned projects live only on the Projects screen and their pinned chats
+      // only inside them, but the server's atomic reorder covers every pin, so
+      // carry those after the drawer rows, in the order they have.
+      const hiddenPins = [
+        ...(queryClient.getQueryData(chatQueries.keys.all) || chats)
+          .filter(chat => chat.pinned_at && !chat.archived_at && !visibleKeys.includes(`chat:${chat.id}`))
+          .map(item => ({ kind: 'chat', item })),
+        ...(queryClient.getQueryData(projectQueries.keys.all) || projects)
+          .filter(project => project.pinned_at)
+          .map(item => ({ kind: 'project', item })),
+      ].sort(oldestPinnedFirst)
+      const sentKeys = [...visibleKeys, ...hiddenPins.map(({ kind, item }) => `${kind}:${item.id}`)]
       const items = sentKeys.map(key => {
         const sep = key.indexOf(':')
         return { kind: key.slice(0, sep), id: key.slice(sep + 1) }
@@ -1052,6 +1130,8 @@ function Drawer({
 
   rowActionInputsRef.current = {
     onChat,
+    onReceivedChat,
+    leaveReceived,
     onAppsOpen,
     onApp,
     onAddSourceToProjects,
@@ -1069,6 +1149,7 @@ function Drawer({
     setInstallingApp,
     resetAppsSurfaceUi,
     setSharingApp,
+    setSharingChat,
     renameApp,
     pins,
     reorderPinned,
@@ -1166,7 +1247,6 @@ function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
-                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1226,14 +1306,16 @@ function Drawer({
                   onKeyDown={(event) => {
                     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
                     event.preventDefault()
-                    const next = LIST_TABS.find(tab => tab !== listTab)
+                    const next = neighbourListTab(listTab, event.key === 'ArrowRight' ? 1 : -1)
                     selectListTab(next)
                     event.currentTarget
                       .querySelector(`[data-list-tab="${next}"]`)
                       ?.focus()
                   }}
                 >
-                  {LIST_TABS.map((tab, index) => (
+                  {LIST_TABS.map((tab, index) => {
+                    const TabIcon = LIST_TAB_ICONS[tab]
+                    return (
                     <Fragment key={tab}>
                       {index > 0 && (
                         <span className="drawer__tab-separator" aria-hidden="true">/</span>
@@ -1253,10 +1335,8 @@ function Drawer({
                         onMouseDown={event => event.preventDefault()}
                         onClick={() => selectListTab(tab)}
                       >
-                        {tab === 'recents'
-                          ? <Clock className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
-                          : <Archive className="drawer__section-icon" width={16} height={16} aria-hidden="true" />}
-                        <span className="drawer__tab-name">{tab === 'recents' ? 'Recents' : 'Archived'}</span>
+                        <TabIcon className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+                        <span className="drawer__tab-name">{LIST_TAB_LABELS[tab]}</span>
                         {tab === 'archived' && archivedItems.some(({ item }) => (
                           ownerInputSet.has(item.id) || failedSet.has(item.id)
                         )) && (
@@ -1269,13 +1349,31 @@ function Drawer({
                         )}
                       </button>
                     </Fragment>
-                  ))}
+                    )
+                  })}
                 </div>
                 <div
                   id="drawer-list-panel"
                   role="tabpanel"
                   aria-labelledby={`drawer-tab-${listTab}`}
                 >
+                  {sharedShown && ReceivedChats && (
+                    <ReceivedChats
+                      ownBelow={sharedItems.length > 0}
+                      onJoined={invite => rowActions.select('remote-chat', receivedChatTabId(invite.id))}
+                      rows={receivedItems.map(({ kind, item }) => (
+                        <DrawerRow
+                          key={item.id}
+                          kind={kind}
+                          item={item}
+                          active={isRowActive({ kind, item })}
+                          actions={rowActions}
+                          dragActiveRef={dragActiveRef}
+                          drawerRowGesturesRef={drawerRowGesturesRef}
+                        />
+                      ))}
+                    />
+                  )}
                   <div ref={listRowsStartRef} aria-hidden="true" />
                   {listSpacers.before > 0 && (
                     <div
@@ -1296,7 +1394,6 @@ function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
-                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1322,7 +1419,7 @@ function Drawer({
                     // A failed read wins over paging: a cold start that never
                     // loads page one offers Retry, not "Loading…" forever.
                     <div className="drawer__list-status" role="alert">
-                      <span>{showingArchived ? 'Archived chats' : 'Recents'} unavailable.</span>
+                      <span>{listWords.unavailable} unavailable.</span>
                       <button
                         type="button"
                         onClick={() => {
@@ -1334,15 +1431,9 @@ function Drawer({
                       </button>
                     </div>
                   ) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
-                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
+                    <p className="drawer__list-status" role="status">Loading {listWords.loading}…</p>
                   ) : (
-                    <EmptyMessage className="drawer__empty" fill="static">
-                      <EmptyMessage.Description>
-                        {showingArchived
-                          ? 'No archived chats. Archive one from its menu to file it here.'
-                          : 'Nothing recent yet'}
-                      </EmptyMessage.Description>
-                    </EmptyMessage>
+                    <p className="drawer__empty">{listWords.empty}</p>
                   )}
                   {listSpacers.after > 0 && (
                     <div
@@ -1443,6 +1534,17 @@ function Drawer({
           />
         </LazySurface>
       )}
+      {sharingChat && (
+        <LazySurface label="chat-share-sheet" onDismiss={() => setSharingChat(null)}>
+          {/* Opened from the sidebar, so it covers the window (PaneHost.jsx). */}
+          <ChatShareSheet
+            chatId={sharingChat.id}
+            chatTitle={sharingChat.title || ''}
+            scope="window"
+            onClose={() => setSharingChat(null)}
+          />
+        </LazySurface>
+      )}
       {sharingApp && (
         <LazySurface label="share-app-sheet" onDismiss={() => setSharingApp(null)}>
           <ShareAppSheet
@@ -1515,14 +1617,22 @@ function NowPlaying({ session, app, onOpen, onControl }) {
 }
 
 
+/** Who a shared chat is with, at the end of its row: the people's pictures, or
+ * the shared symbol when a public link names nobody. */
+function SharedMark({ people }) {
+  if (!people?.length) {
+    // No list at all: this viewer isn't told who is in it.
+    return <span className="drawer__item-shared" role="img" aria-label={people ? 'Shared by public link' : 'Shared'}><Members aria-hidden="true" /></span>
+  }
+  return <PeoplePictures people={people} />
+}
+
 /** One row in the chat or app list — handles select, inline rename,
  * contextual actions, and confirm-delete in a single self-contained unit
  * so the parent only orchestrates which row is currently expanded. */
 const DrawerRow = memo(function DrawerRow({
   kind,
   item,
-  // Chat rows only: the full record of the chat's project, for its icon.
-  project,
   variant = 'row',
   surface = 'drawer',
   active,
@@ -1543,9 +1653,10 @@ const DrawerRow = memo(function DrawerRow({
   const id = item.id
   const name = kind === 'chat' ? item.title : item.name
   const label = itemDisplayName(kind, name)
-  const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
+  const received = kind === 'remote-chat'
+  const isShared = received || (kind === 'chat' && item.shared)
   const waiting = kind === 'chat' && item.handoff?.kind === 'automatic'
   const recovery = kind === 'chat' && item.handoff?.kind === 'recovery'
   const onHold = kind === 'chat' && item.handoff?.kind === 'on_hold'
@@ -1888,7 +1999,7 @@ const DrawerRow = memo(function DrawerRow({
   }
 
   return (
-    <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
+    <div className={`drawer__row${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
       <ListRow
         ref={itemButtonRef}
         active={active}
@@ -1897,9 +2008,11 @@ const DrawerRow = memo(function DrawerRow({
         leading={kind === 'app' && (
           <AppIcon item={item} label={label} className="drawer__app-icon" />
         )}
-        trailing={badgeLabel && (
+        // A shared chat says who it is shared with, or whose it is.
+        trailing={isShared ? <SharedMark people={received ? [item.from] : item.shared_with} /> : badgeLabel && (
           // The app's own count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}
+            data-badge-intent={appBadgeIntent(item)}>
             {badgeLabel}
           </span>
         )}
@@ -1917,16 +2030,20 @@ const DrawerRow = memo(function DrawerRow({
         data-drag-key={`${kind}:${id}`}
         data-pinned-key={pinned ? `${kind}:${id}` : undefined}
         onPointerDown={onRowPointerDown}
-        onClick={() => {
+        onClick={event => {
           if (suppressRowClickRef.current) {
             suppressRowClickRef.current = false
             return
           }
-          actions.select(kind, id)
+          // The pill sits inside the row's button (buttons cannot nest), so
+          // the row reads whether the tap landed on it.
+          const badge = event.target.closest('[data-badge-intent]')
+          actions.select(kind, id, { intent: badge?.dataset.badgeIntent })
         }}
         onDoubleClick={event => {
           event.preventDefault()
-          actions.startRename(kind, id, surface)
+          // Its name is its owner's to change.
+          if (kind !== 'remote-chat') actions.startRename(kind, id, surface)
         }}
         onContextMenu={openItemMenu}
         onKeyDown={event => {
@@ -1934,26 +2051,6 @@ const DrawerRow = memo(function DrawerRow({
           openMenuFromKey(event)
         }}
       />
-      {projectChip && (
-        // A sibling of the row button (never nested — a button inside a button is
-        // invalid). Opens the chat's owning project.
-        <button
-          type="button"
-          className="drawer__project-chip"
-          title={`Open ${projectChip.name}`}
-          aria-label={`Open project ${projectChip.name}`}
-          onClick={(event) => {
-            event.stopPropagation()
-            actions.openProject({ id: projectChip.id, name: projectChip.name })
-          }}
-        >
-          <ProjectIdentityIcon
-            project={project || projectChip}
-            size={16}
-          />
-          <span>{projectChip.name}</span>
-        </button>
-      )}
     </div>
   )
 })
@@ -1969,6 +2066,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
   const importSources = projectQueries.importSources.useQuery(Boolean(menu && item && menu.kind === 'app'))
   const projectAction = projectSourceAction(projects, importSources.data, menu?.kind, menu?.id)
   const kind = menu?.kind || 'chat'
+  // Someone else's chat: the owner may only leave it.
+  const received = kind === 'remote-chat'
   const id = menu?.id
   const surface = menu?.surface || 'drawer'
   const pinned = !!item?.pinned_at
@@ -1990,7 +2089,8 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       pinned={pinned}
       archived={archived}
       canInstall={kind === 'app' && Boolean(item?.slug)}
-      canShare={kind === 'app' && isDrawerAppShareEligible(item)}
+      // A project's chat is shared with its project, never on its own.
+      canShare={kind === 'app' ? isDrawerAppShareEligible(item) : kind === 'chat' && !item?.project}
       projectActionLabel={projectAction?.label}
       onProjectAction={() => projectAction?.project
         ? actions.openProject(projectAction.project)
@@ -1999,13 +2099,14 @@ const DrawerItemMenu = memo(function DrawerItemMenu({
       focusFirstAction={menu?.focusFirstAction === true}
       restoreFocusRef={restoreFocusRef}
       onClose={actions.closeMenu}
-      onPin={() => actions.pin(kind, id, !pinned)}
+      onPin={received ? undefined : () => actions.pin(kind, id, !pinned)}
       onArchive={kind === 'chat' ? () => actions.archive(id, !archived) : undefined}
       onCopy={() => actions.copyName(name)}
-      onRename={() => actions.startRename(kind, id, surface)}
+      onRename={received ? undefined : () => actions.startRename(kind, id, surface)}
       onInstall={() => actions.install(item)}
-      onShare={() => actions.share(item)}
-      onDelete={() => actions.remove(kind, id)}
+      onShare={() => (kind === 'chat' ? actions.shareChat(item) : actions.share(item))}
+      onDelete={received ? undefined : () => actions.remove(kind, id)}
+      onLeave={received ? () => actions.leave(item.invite) : undefined}
       onDeleteData={() => actions.removeData(id)}
     />
     {opened && <ExtraSheet scope="window" place={opened.item.kind} {...opened} onInternalNav={leaveExtra} onClose={() => setOpened(null)} />}</>

@@ -5,6 +5,9 @@
  * every paid app run spends from it. So the figures are read again whenever
  * the owner comes back to the window, not only when Settings opens.
  *
+ * That read takes most of a second, so the last wallet read on this page load
+ * is `previous` until it lands: figures to look at, never to act on.
+ *
  * The purchase terms (currency, amounts, waiver) belong to the service this
  * Möbius is paired with. Pairing again can point it at another service, so
  * terms carry the `pairing` they were read under and are only shown, and only
@@ -18,6 +21,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
+import { authQueries, settingsQueries } from '../../hooks/queries.js'
+import { mobiusAccountQueries } from '../../hooks/mobiusAccountQueries.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
   checkoutPage, openStripeWindow, payoutErrorUncertain, payoutOutcome, payoutUncertain,
@@ -85,12 +90,16 @@ export function useWallet({ queryClient, active }) {
       next = { mode: 'unknown', pairing: previous }
     }
     if (!mounted.current) return
+    next = { ...next, read_at: Date.now() }
     const nextPairing = next?.pairing ?? null
     // Any summary read, even a superseded one, can settle or reverse a
     // payment without moving the spendable balance. Read history AFTER it.
     if (nextPairing) void restartHistory(queryClient, nextPairing)
+    // The balance shown adds what the model gateway knows, so both are read.
+    void queryClient.invalidateQueries({ queryKey: mobiusAccountQueries.agent.key })
     if (mine !== generation.current) return
     pairing.current = nextPairing
+    mobiusAccountQueries.wallet.remember(queryClient, next)
     // Another wallet, or this one's earnings read again, settles what this
     // screen knew about an unconfirmed withdrawal.
     const openedHere = Boolean(nextPairing) && unsettled.current === nextPairing
@@ -157,6 +166,14 @@ export function useWallet({ queryClient, active }) {
     // window) brings a new summary, so terms that failed to load are read again.
   }, [active, summary, currentPairing, terms, load])
 
+  // Möbius models can run again: the pickers and their page say so too.
+  const creditsAdded = useCallback(() => {
+    void authQueries.provider.statuses.invalidate(queryClient)
+    void settingsQueries.providerUsage.invalidate(queryClient, 'mobius')
+  }, [queryClient])
+
+  const clearRefusal = useCallback(() => setRefusal(null), [])
+
   const buy = useCallback(async ({ amountCents, waiverAccepted }) => {
     if (!mounted.current || checkout.current) return
     setRefusal(null)
@@ -212,9 +229,15 @@ export function useWallet({ queryClient, active }) {
       if (!current()) return
       // A purchase held for review was paid but not yet credited: same advice
       // as a slow one. A cancelled checkout charged nothing, so say nothing.
-      setNotice(status === 'paid' ? 'paid'
-        : status === 'pending' || status === 'needs_review' ? 'late' : null)
-      void load()
+      if (status === 'paid') {
+        creditsAdded()
+        // Said beside the balance that already has them.
+        await load()
+        if (current()) setNotice('paid')
+      } else {
+        setNotice(status === 'pending' || status === 'needs_review' ? 'late' : null)
+        void load()
+      }
     } catch (error) {
       if (!current()) return
       popup.close()
@@ -227,7 +250,7 @@ export function useWallet({ queryClient, active }) {
         if (mounted.current) setBusy(false)
       }
     }
-  }, [terms, load])
+  }, [creditsAdded, terms, load])
 
   const currency = summary?.activityCurrency || terms?.currency
 
@@ -259,13 +282,14 @@ export function useWallet({ queryClient, active }) {
         ? payoutUncertain(action)
         : { refusal: error?.message || 'That could not be done just now.' }
     }
+    if (action === 'convert' && !outcome.refusal) creditsAdded()
     if (!mounted.current || pairing.current !== shownUnder) return
     if (action !== 'convert' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.
     await refreshAfterAction(receipt)
-  }, [refreshAfterAction, currency])
+  }, [creditsAdded, refreshAfterAction, currency])
 
   const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
 
@@ -300,7 +324,7 @@ export function useWallet({ queryClient, active }) {
   }, [load])
 
   return {
-    summary, terms, busy, notice, refusal, buy, pairWithAccount,
+    summary, previous: summary ? null : mobiusAccountQueries.wallet.last(queryClient), terms, busy, notice, refusal, clearRefusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,
     quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (

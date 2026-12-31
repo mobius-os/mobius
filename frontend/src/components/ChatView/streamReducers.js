@@ -973,6 +973,16 @@ export function applyCompactionEvent(prev, event) {
   }]
 }
 
+/** One marker for a run of steps only the chat's owner is sent. It arrives
+ *  again for the same run once that is more than `minor`. */
+export function applyWorkEvent(prev, event) {
+  const last = prev.at(-1)
+  // A minor step never makes the run it belongs to minor again.
+  if (last?.type === 'work' && (event.minor || !last.minor)) return prev
+  const before = last?.type === 'work' ? prev.slice(0, -1) : prev
+  return [...before, { type: 'work', ...(event.minor ? { minor: true } : {}) }]
+}
+
 /**
  * Apply a terminal error using the same ordering contract as the durable
  * transcript reducer. A planned restart can arrive after an unanswered
@@ -1299,8 +1309,8 @@ export function reconcileStreamItems(prev, next) {
     }
     if (shallowEqualItem(p, n)) return p
     changed = true
-    // A settled compaction says so by having no status, which a merge would keep.
-    if (n.type === 'context_compaction') return n
+    // Both say something by a field they no longer have, which a merge would keep.
+    if (n.type === 'context_compaction' || n.type === 'work') return n
     return { ...p, ...n }
   })
   return changed ? result : prev

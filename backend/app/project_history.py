@@ -69,7 +69,7 @@ import stat
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Iterable
 
 from app import app_git, file_checks, fs_locks, project_scan, project_versions, settled, storage_io
 from app.config import get_settings
@@ -689,6 +689,26 @@ def seen_from(project_id: str, member_id: str) -> str | None:
   return _read_shared(project_id).members.get(member_id)
 
 
+def files_since(project_id: str, since: str) -> frozenset[tuple[str, str]]:
+  """Every file the project held from ``since`` (``seen_from``) on, as its path
+  and Git's id for its content: what a member may have seen. Both, since what a
+  file was called, or which one held a text, can be what was taken out."""
+  repo = repository(project_id)
+  if (tip := _tip(repo)) is None:
+    return frozenset()
+  start = _Sight(repo, since).since
+  files = set()
+  for entry in filter(None, _git(repo, "ls-tree", "-r", "-z", start or tip, read_only=True).split("\0")):
+    about, path = entry.split("\t", 1)
+    files.add((path, about.split()[2]))
+  later = iter(_git(repo, "log", "-z", "--format=", "--raw", "--no-renames", "--no-abbrev", "--root",
+                    tip, *([f"^{start}"] if start else []), "--", read_only=True).split("\0"))
+  for about in later:
+    if about := about.strip():  # nothing stands between two versions
+      files.add((next(later), about.split(" ", 4)[3]))
+  return frozenset(files)
+
+
 def _listed(paths) -> str:
   return "".join(f"{path}\0" for path in paths)
 
@@ -768,6 +788,16 @@ def _parse(repo: Path, entry: str) -> Version:
                 if path not in aside),
     aside=tuple(aside),
   )
+
+
+def ever_held(project_id: str, paths: Iterable[str]) -> set[str]:
+  """Which of these files any version holds, so that undoing one could bring
+  an earlier text of it back."""
+  repo = repository(project_id)
+  if not (wanted := sorted(set(paths))) or (tip := _tip(repo)) is None:
+    return set()
+  changed = _git(repo, "log", "-z", "--format=", "--name-only", "--no-renames", tip, "--", *wanted, read_only=True)
+  return set(wanted).intersection(changed.split("\0"))
 
 
 def version(project_id: str, version_id: str, *, since: str | None = None) -> Version:

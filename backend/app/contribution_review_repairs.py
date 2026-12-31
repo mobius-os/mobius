@@ -31,9 +31,9 @@ from app.contribution_errors import ContributionSubmitError
 from app.contribution_review_effects import DispatchResult, NotDispatched
 from app.github_contribution_contract import COAUTHOR_TRAILER, can_push_pull_head, coauthor_trailer_required
 from app.github_contribution_git import (
-  _NETWORK_GIT, _SUBMIT_TIMEOUT, _git_env, _network_git, _run_cmd, _scratch_home,
-  _validate_branch, _validate_repo_slug,
+  _NETWORK_GIT, _SUBMIT_TIMEOUT, _network_git, _validate_branch, _validate_repo_slug,
 )
+from app.server_git import _git_env, _run_cmd, _scratch_home
 
 
 def _repair_git_env(repo: Path, *, network: bool = False) -> dict[str, str]:

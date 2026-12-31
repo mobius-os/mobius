@@ -101,6 +101,28 @@ test('a change in the rows height keeps how hidden they are', () => {
   assert.equal(footRevealStep(half, at(2929, { height: 0 })).offset, 0, 'no rows, nothing to hide')
 })
 
+test('what a row opens keeps a partly sunk row where it was tapped', () => {
+  // A Goal row 10px sunk opens details 330px tall. Keeping the share, as for a
+  // row that came, sank the row and its details out of sight as they opened.
+  const sunk = run([at(3000), at(2990)])
+  assert.equal(sunk.offset, 10)
+  const still = extra => at(2990, { readerScrolled: false, ...extra })
+  const open = footRevealStep(sunk, still({ height: H + 330, opened: true }))
+  assert.equal(open.offset, 10, 'the row did not move as it opened')
+  const taller = footRevealStep(open, still({ height: H + 350, opened: true }))
+  assert.equal(taller.offset, 10, 'nor as its details changed')
+  assert.equal(footRevealStep(taller, still({ opened: false })).offset, 10, 'nor as it closed')
+  // Scrolled out of sight with it open, the rows stay out of sight as it closes.
+  const gone = run([at(2000, { height: H + 330, opened: true })], open)
+  assert.equal(footRevealFraction(gone), 1)
+  assert.equal(footRevealFraction(footRevealStep(gone, at(2000, { readerScrolled: false }))), 1)
+  // A fraction of a pixel in a height between never makes them count as partly sunk.
+  const uneven = footRevealStep(run([at(3000), at(2000)]), at(2000, { height: 100.5, readerScrolled: false }))
+  assert.equal(footRevealFraction(footRevealStep(uneven, at(2000, { height: 400.5, opened: true, readerScrolled: false }))), 1)
+  const partly = run([at(2990 - H - 40, { height: H + 330, opened: true })], open)
+  assert.equal(footRevealFraction(footRevealStep(partly, at(2990 - H - 40, { readerScrolled: false }))), 1)
+})
+
 test('reduced motion snaps hidden or shown by direction, with no slide', () => {
   const rm = extra => at(extra.scrollTop, { reducedMotion: true, ...extra })
   const up = run([rm({ scrollTop: 3000 }), rm({ scrollTop: 2995 })])
@@ -193,14 +215,19 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     scroller.move(BOTTOM - 110)
     flush()
     assert.equal(foot.v('--foot-hide-fraction'), '0.775')
-    assert.equal(layer.inert, true, 'mostly hidden rows take no taps')
+    assert.equal(layer.inert, false, 'nor do 32px of them, about a whole row, go dead')
+
+    scroller.move(BOTTOM - 132)
+    flush()
+    assert.equal(foot.v('--foot-hide'), '132px')
+    assert.equal(layer.inert, true, 'a sliver takes no taps')
     assert.equal(layer.hidden(), true)
 
     // Past the quiet edge a scroll is programmatic and moves nothing.
     advance(READER_SCROLL_WINDOW_MS + 1)
     scroller.move(1200)
     flush()
-    assert.equal(foot.v('--foot-hide'), '110px')
+    assert.equal(foot.v('--foot-hide'), '132px')
 
     // A finger on the glass makes it the reader's again; down raises them.
     scroller.emit('touchstart', { type: 'touchstart', touches: [{}] })
@@ -208,7 +235,7 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
     advance(5000)
     scroller.move(1230)
     flush()
-    assert.equal(foot.v('--foot-hide'), '80px')
+    assert.equal(foot.v('--foot-hide'), '102px')
     assert.equal(layer.inert, false)
     scroller.emit('touchend', { type: 'touchend', touches: [] })
 
@@ -258,6 +285,56 @@ test('a composer line keeps hidden rows hidden in the layout that grew it', () =
       assert.equal(foot.v('--foot-hide-fraction'), '1')
       flush()
       assert.equal(foot.v('--foot-hide'), '160px')
+    } finally {
+      globalThis.ResizeObserver = savedObserver
+    }
+  })
+})
+
+test('whatever opens in the foot, sunk rows stay put, and covered rows never take focus', () => {
+  withWindow(({ flush }) => {
+    const savedObserver = globalThis.ResizeObserver
+    const observers = []
+    globalThis.ResizeObserver = class {
+      constructor(callback) { observers.push(callback) }
+      observe() {}
+      disconnect() {}
+    }
+    // Rows of 142px (gap included) above a 164px composer. Each step scrolls up by a number of pixels, opens a row's
+    // details (330px, in the rows) or opens a queued message (240px, below them). Returns where the rows end up.
+    const after = (...steps) => {
+      observers.length = 0
+      const foot = fakeEl()
+      const layer = fakeEl()
+      foot.offsetHeight = 300
+      let opened = false
+      foot.querySelector = () => (opened ? {} : null)
+      let top = BOTTOM - 100
+      const scroller = fakeScroller({ scrollTop: top })
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      flush()
+      for (const step of steps) {
+        if (typeof step === 'number') {
+          scroller.emit('wheel')
+          scroller.move(top -= step)
+        } else {
+          opened = true
+          foot.offsetHeight += step === 'details' ? 330 : 240
+          if (step === 'details') layer.offsetHeight += 330
+          for (const callback of observers) callback([])
+        }
+        flush()
+      }
+      return [foot.v('--foot-hide'), layer.inert ? 'inert' : 'usable']
+    }
+    try {
+      assert.deepEqual(after(10, 'details'), ['10px', 'usable'], 'the tapped row stays where it was')
+      assert.deepEqual(after(20, 'queued'), ['20px', 'usable'], 'a queued message does not push the rows behind it')
+      assert.deepEqual(after(135, 'queued'), ['135px', 'inert'], 'covered rows stay out of focus')
+      assert.deepEqual(after('details', 465, 'queued'), ['465px', 'inert'], 'covered rows with their details open too')
+      // 52px of the 472px still show: a small share of a tall stack, and more than a row.
+      assert.deepEqual(after('details', 420), ['420px', 'usable'], 'a row in view takes taps, however tall what is below it')
+      assert.deepEqual(after('details', 420, 'queued'), ['420px', 'usable'], 'with a queued message open too')
     } finally {
       globalThis.ResizeObserver = savedObserver
     }

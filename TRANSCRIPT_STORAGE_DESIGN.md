@@ -214,7 +214,8 @@ that read it are gone. The commit hook
 updates only `has_messages` and `updated_at`. `TRANSCRIPT_TRIGGERS` no longer
 names `chats_messages_written`; boot checks the permanent triggers always and
 reinstalls a missing one from `schema_baseline`, then rebuilds the derived rows.
-`chat_transcript_damage` rows stay. `reflection-evidence.py` counts rows.
+`chat_transcript_damage` rows stay. The evidence bundle (now the Memory app's
+`evidence.py`) counts rows.
 
 ### Rollback
 

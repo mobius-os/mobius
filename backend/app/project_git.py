@@ -16,7 +16,7 @@ process outside a room reads those settings:
   settings file but the repository's own, so a program Git starts there
   reaches no more than the agent that could have named it;
 - GitHub fetch and push run in a scratch repository the server creates
-  (``github_contribution_git``, as contribution checkouts do): no system or
+  (``server_git``, as contribution checkouts do): no system or
   global settings, https only, and only the repository the owner connected or
   imported (``Project.github_repository``), never one the room's origin names.
   The project's objects are read through an alternates file. A local command
@@ -37,7 +37,7 @@ import selectors
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -48,6 +48,8 @@ from app import github_auth
 _GIT_TIMEOUT_SECONDS = 5
 _STATUS_OUTPUT_MAX = 512 * 1024
 _DIFF_OUTPUT_MAX = 1024 * 1024
+_CHANGED_PATHS_MAX = 32 * 1024 * 1024
+_TREE_OUTPUT_MAX = 16 * 1024 * 1024
 _CHANGE_LIMIT = 1000
 _LINE_LIMIT = 5000
 _HUNK_RE = re.compile(
@@ -92,8 +94,13 @@ class GitProjectError(RuntimeError):
 _untrusted = contextvars.ContextVar("project_git_untrusted", default=False)
 _pinned = contextvars.ContextVar("project_git_pinned_repository", default=None)
 # Switched off for every command in an untrusted repository; they would
-# otherwise run on a plain status read.
-_INERT_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# otherwise run on a plain status read. Git's own upkeep would detach from the
+# command that starts it and outlive its room (see ``_tidy``).
+_INERT_CONFIG = (
+  "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false",
+)
+
+
 @contextlib.contextmanager
 def untrusted_settings(untrusted: bool, *, repository: str | None = None):
   """Within this block, treat the repository's own settings as untrusted
@@ -214,6 +221,21 @@ def _run_git_write(
   return result.stdout.decode("utf-8", "replace").strip()
 
 
+def _tidy(repo: Path) -> None:
+  """Let Git pack a confined project's objects when it is due, in the
+  background as after any commit, but in a room of its own: past the end of
+  its room a program can open no file, and Git would give up unnoticed."""
+  if not _confined():
+    return  # its commands do this themselves
+  with contextlib.suppress(OSError):  # what came before it is done either way
+    subprocess.Popen(
+      _git(repo, "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+           "maintenance", "run", "--auto", "--quiet", writes=True),
+      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+      start_new_session=True,
+    )
+
+
 def _stage_project(root: Path) -> None:
   excluded = (f":(exclude){name}" for name in sorted(PROJECT_VISIBILITY.hidden_root_dirs))
   _run_git_write(root, "add", "-A", "--", ".", *excluded)
@@ -248,6 +270,7 @@ def _commit_staged(root: Path, message: str, member_edits: Sequence[MemberEdit])
     who = [arg for person in ("user", "author", "committer")
            for arg in ("-c", f"{person}.name={account[0]}", "-c", f"{person}.email={account[1]}")]
   _run_git_write(root, *who, "commit", "-m", _naming(message, _staged_editors(root, member_edits)))
+  _tidy(root)
 
 
 _TRAILER_RE = re.compile(r"[A-Za-z0-9-]+: \S")
@@ -266,7 +289,7 @@ def _naming(message: str, editors: Sequence[str]) -> str:
   return message + ("\n" if joins else "\n\n") + "\n".join(f"Edited-by: {name}" for name in editors)
 
 
-def _last_commit_at(root: Path) -> datetime:
+def last_commit_at(root: Path) -> datetime:
   """When the last commit was made (naive UTC), or the start of time."""
   code, output, _ = _run_git(root, "log", "-1", "--format=%ct", limit=1024)
   if code != 0:
@@ -283,7 +306,7 @@ def _staged_editors(root: Path, member_edits: Sequence[MemberEdit]) -> list[str]
   if not member_edits:
     return []
   # Commit times are whole seconds; an edit saved within that second counts.
-  since = _last_commit_at(root)
+  since = last_commit_at(root)
   code, output, _ = _run_git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
   if code != 0:
     raise GitProjectError("Git could not inspect the staged changes.")
@@ -407,6 +430,20 @@ def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[Discar
     current = target.read_bytes() if target.exists() else None
     steps.append(DiscardStep(path, current, committed, executable, row["staged"]))
   return steps
+
+
+def in_last_commit(root: Path, paths: Sequence[str]) -> set[str]:
+  """Which of these project files the last commit holds, so that discarding
+  would bring that version back."""
+  context = _discover(root)
+  if context is None:
+    return set()
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  code, output, _truncated = _run_git(
+    context.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD", "--", *(prefix + path for path in paths),
+  )
+  held = {path.decode("utf-8", "surrogateescape") for path in output.split(b"\0")} if code == 0 else set()
+  return {path for path in paths if prefix + path in held}
 
 
 def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[bytes | None, bool]:
@@ -660,8 +697,13 @@ def fetch_project(root: Path) -> dict:
   return project_remote_status(root)
 
 
-def pull_project(root: Path, expected_head: str | None = None) -> dict:
-  """Fast-forward a clean project; never merge, rebase, or discard work."""
+def pull_project(
+  root: Path, expected_head: str | None = None, *,
+  before_replacing: Callable[[list[str]], None] = lambda _paths: None,
+) -> dict:
+  """Fast-forward a clean project; never merge, rebase, or discard work.
+  ``before_replacing`` is told every path the pull adds, changes or removes,
+  before it does."""
   context = _owned_context(root)
   status = project_remote_status(root)
   if status["dirty"]:
@@ -678,8 +720,20 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
     return status
   if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
+  before_replacing(_changed_paths(context, tracking_ref))
   _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
+
+
+def _changed_paths(context: _GitContext, revision: str) -> list[str]:
+  """Every path that differs between the last commit and ``revision``."""
+  code, output, truncated = _run_git(
+    context.repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "HEAD", revision, "--",
+    limit=_CHANGED_PATHS_MAX,
+  )
+  if code != 0 or truncated:
+    raise GitProjectError("Git could not list what this pull would change.")
+  return [path.decode("utf-8", "surrogateescape") for path in output.split(b"\0") if path]
 
 
 def push_project(
@@ -765,6 +819,8 @@ def _fetch_origin(context: "_GitContext") -> None:
       )
     for ref in sorted(set(before) - set(after)):
       _run_git_write(context.repo, "update-ref", "-d", ref)
+    if fetched:
+      _tidy(context.repo)
 
 
 def _push_origin(context: "_GitContext", commit: str, destination: str) -> None:
@@ -805,7 +861,7 @@ def _github_scratch(context: "_GitContext"):
   connected and a runner for Git in it. No process that can reach GitHub
   reads the project's settings, hooks or attributes, and the room's origin
   never chooses where the owner's GitHub sign-in goes."""
-  from app.github_contribution_git import _git_env, _run_cmd, _server_scratch
+  from app.server_git import _git_env, _run_cmd, _server_scratch
   repository = _connected_repository(context)
   if repository is None:
     raise GitProjectError(
@@ -974,6 +1030,31 @@ def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tup
   return tuple(specs)
 
 
+def _unseen(context: _GitContext, seen: frozenset[tuple[str, str]] | None) -> Callable[[str, str], bool]:
+  """Whether a changed file (its project path and status) tells of something
+  the reader never saw: the last commit's version of it, or a new file that
+  went away before it was committed. ``seen``: every file they may have seen,
+  as its project path and Git's id for its content; None for a reader who may
+  see all of it."""
+  if seen is None:
+    return lambda _path, _status: False
+  held: dict[str, str] = {}
+  code, output, truncated = _run_git(
+    context.repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD", limit=_TREE_OUTPUT_MAX)
+  if code == 0:
+    for record in output.split(b"\0")[:-1]:
+      about, path = record.split(b"\t", 1)
+      held[path.decode("utf-8", "replace")] = about.split()[2].decode("ascii")
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+
+  def unseen(path: str, status: str) -> bool:
+    if status in {"untracked", "added"}:
+      return not os.path.lexists(context.root / path)
+    # What the read did not reach is not known to be theirs to see.
+    return (path, held.get(prefix + path)) not in seen
+  return unseen
+
+
 def _status_name(code: str) -> str:
   if "U" in code or code in {"AA", "DD"}:
     return "conflict"
@@ -1007,8 +1088,11 @@ def project_status(
   root: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
+  seen: frozenset[tuple[str, str]] | None = None,
 ) -> dict:
-  """Return repository identity and working changes confined to ``root``."""
+  """Return repository identity and working changes confined to ``root``.
+  ``seen`` leaves out files whose last commit its reader may not see
+  (``_unseen``)."""
   context = _discover(root)
   if context is None:
     return {
@@ -1039,6 +1123,7 @@ def project_status(
   incomplete_untracked = truncated
   changes = []
   counts: dict[str, int] = {}
+  unseen = _unseen(context, seen)
   records = output.split(b"\0")
   if truncated and output and not output.endswith(b"\0"):
     records = records[:-1]
@@ -1051,6 +1136,8 @@ def project_status(
     if path is None:
       continue
     status = _status_name(code_value)
+    if unseen(path, status):
+      continue
     counts[status] = counts.get(status, 0) + 1
     if len(changes) < _CHANGE_LIMIT:
       changes.append({
@@ -1064,7 +1151,7 @@ def project_status(
         incomplete_untracked = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
-  line_stats = _status_line_stats(context, changes, visibility=visibility)
+  line_stats = _status_line_stats(context, changes, visibility=visibility, listed_only=seen is not None)
   if incomplete_untracked:
     line_stats["truncated"] = True
   return {
@@ -1151,8 +1238,10 @@ def project_file_diff(
   target: Path,
   *,
   visibility: SourceVisibility = PROJECT_VISIBILITY,
+  seen: frozenset[tuple[str, str]] | None = None,
 ) -> dict:
-  """Return compact line annotations for one confined Project file."""
+  """Return compact line annotations for one confined Project file.
+  ``seen``: see ``project_status``."""
   context = _discover(root)
   if context is None:
     return {
@@ -1178,6 +1267,8 @@ def project_file_diff(
       for record in output.split(b"\0")[:-1]:
         if record[3:] == os.fsencode(repo_path):
           status = _status_name(record[:2].decode("ascii"))
+          if _unseen(context, seen)(relative, status):
+            status = None
           break
     else:
       status_truncated = True
@@ -1282,7 +1373,7 @@ def applied_source_status(
   return {"state": "pending" if changed or added else "current"}
 
 
-def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dict:
+def _status_line_stats(context, changes, *, visibility: SourceVisibility, listed_only: bool = False) -> dict:
   """One bounded numstat read plus a shared read budget for untracked text."""
   code, output, truncated = _run_git(
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
@@ -1301,6 +1392,8 @@ def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dic
       truncated = True
       continue
     by_path[path] = {"additions": 0 if binary else int(fields[0]), "deletions": 0 if binary else int(fields[1]), "binary": binary}
+  if listed_only:
+    by_path = {row["path"]: by_path[row["path"]] for row in changes if row["path"] in by_path}
   budget = _DIFF_OUTPUT_MAX
   for row in changes:
     if row["status"] == "untracked":

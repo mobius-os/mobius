@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { ColorTheme, Desktop, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
@@ -28,23 +28,29 @@ import PlatformUpdates from './PlatformUpdates.jsx'
 import ClaudeContextLimit from './ClaudeContextLimit.jsx'
 import ProviderUsage, { UsageMeter } from './ProviderUsage.jsx'
 import ProviderPage from './ProviderPage.jsx'
-import { defaultBackgroundEffort, defaultBackgroundModel, modelsForProvider, useBackgroundAgents } from './useBackgroundAgents.js'
+import { defaultBackgroundEffort, modelsForProvider, useBackgroundAgents } from './useBackgroundAgents.js'
 import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
 import SettingsSubhead from './SettingsSubhead.jsx'
 import AccountCredits from './AccountCredits.jsx'
+import AddCredits from './AddCredits.jsx'
 import AgentEditModeRow from './AgentEditModeRow.jsx'
 import AiSharingRow from './AiSharingRow.jsx'
 import { useWallet } from './useWallet.js'
+import { addsModelCredits, gatewayCredits } from '../../lib/creditBalance.js'
+import { canBuyCredits } from '../../lib/nativePurchases.js'
+import useHelperAgents from './useHelperAgents.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
 import CustomizationPage from './CustomizationPage.jsx'
+import ScheduledTasksSummary, { ScheduledTasksPage } from './ScheduledTasks.jsx'
+import { DevicesStatus, DevicesSummary } from './DevicesSummary.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
-import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
+import { mobiusAccountQueries, useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
-import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
+import { PROVIDER_INFO, isAppProvider, providerInfoFor, providerOrderFor, providerSetupTarget } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
 import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
@@ -54,14 +60,24 @@ import './SettingsView.css'
 import './SettingsPage.css'
 
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
+// Visited rarely, so loaded only when opened.
+const DevicesPage = lazy(() => import('./DevicesPage.jsx'))
+const SharedMobiusPage = lazy(() => import('./SharedMobiusPage.jsx'))
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
 const CUSTOMIZATION_PAGE = 'customization'
+const SCHEDULED_PAGE = 'scheduled'
+// The owner's own: a shared-browser guest neither sees nor opens them.
+const DEVICES_PAGE = 'devices'
+const SHARED_MOBIUS_PAGE = 'shared-mobius'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
 // Opened from the account page; its back arrow returns there.
 const CREDITS_PAGE = 'credits'
+// Buying credits, opened from the Credits page; it returns there when done.
+const ADD_CREDITS_PAGE = 'credits-add'
+const OWNER_PAGES = new Set([MOBIUS_ACCOUNT_PAGE, CREDITS_PAGE, ADD_CREDITS_PAGE, DEVICES_PAGE, SHARED_MOBIUS_PAGE])
 
 // The connected providers the AI providers list shows, and so may reorder.
 function listedConnectedProviders(configuredProviders) {
@@ -217,6 +233,7 @@ export default function SettingsView({
   onThemeChange,
   onOpenChat,
   onStartChat,
+  onOpenApp,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -260,16 +277,25 @@ export default function SettingsView({
   const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
   const customizationOpen = detailPage === CUSTOMIZATION_PAGE
+  const scheduledOpen = detailPage === SCHEDULED_PAGE
+  const devicesOpen = detailPage === DEVICES_PAGE
+  const sharedMobiusOpen = detailPage === SHARED_MOBIUS_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
-  const creditsOpen = detailPage === CREDITS_PAGE
+  const addCreditsOpen = detailPage === ADD_CREDITS_PAGE
+  const creditsOpen = detailPage === CREDITS_PAGE || addCreditsOpen
   const keysOpen = detailPage === KEYS_PAGE
-  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
-  // One wallet for the account page's Credits row and the Credits page: read
-  // once per visit, and a checkout keeps being watched across the two pages.
-  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  const selectedProvider = keyPage !== null || keysOpen || sharedFoldersOpen || scheduledOpen || devicesOpen || sharedMobiusOpen || mobiusAccountOpen || creditsOpen ? null : detailPage
+  // One wallet for the account page's Credits row, the Credits pages and the
+  // Möbius provider page's Add credits: read once per visit, and a checkout
+  // keeps being watched across those pages.
+  const wallet = useWallet({ queryClient, active: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen || detailPage === 'mobius') })
+  // The part of the same balance that only the model gateway knows.
+  const modelAccess = mobiusAccountQueries.agent.useQuery({ enabled: active && showOwnerAccounts && (mobiusAccountOpen || creditsOpen) })
+  const modelCredits = gatewayCredits(modelAccess, wallet.summary || wallet.previous)
   const { open: openDetailHistory, close: closeDetailHistory } = useHistoryDismiss(() => setDetailPage(null))
   useEffect(() => {
-    if (active) rememberSettingsPage(detailPage)
+    // A reload returns to the Credits page, not into a purchase half made.
+    if (active) rememberSettingsPage(detailPage === ADD_CREDITS_PAGE ? CREDITS_PAGE : detailPage)
   }, [active, detailPage])
 
   useEffect(() => {
@@ -400,6 +426,7 @@ export default function SettingsView({
     rows: backgroundRows, error: backgroundError, latest: latestBackgroundRows, replace: replaceBackgroundRows,
     setChoice: setBackgroundProviderChoice, move: moveBackgroundRow,
   } = useBackgroundAgents(configuredProviders)
+  const helperAgents = useHelperAgents({ queryClient, saved: settingsQuery.data?.helper_agents })
   const [backgroundDrag, setBackgroundDrag] = useState(null)
   const [backgroundCommitting, setBackgroundCommitting] = useState(false)
   const backgroundDragRef = useRef(null)
@@ -420,7 +447,7 @@ export default function SettingsView({
   }, [])
 
   const openDetailPage = useCallback((page) => {
-    if ((page === MOBIUS_ACCOUNT_PAGE || page === CREDITS_PAGE) && !showOwnerAccounts) return
+    if (OWNER_PAGES.has(page) && !showOwnerAccounts) return
     // An app's models are managed in the app, so Settings has no page for them.
     if (isAppProvider(page)) return
     // Remember who was connected when the page opened, so a provider that
@@ -431,6 +458,7 @@ export default function SettingsView({
     settingsBoundaryRef.current?.scrollTo({ top: 0 })
   }, [openDetailHistory, showOwnerAccounts])
   const closeDetailPage = closeDetailHistory
+  const returnToCredits = useCallback(() => openDetailPage(CREDITS_PAGE), [openDetailPage])
   // Settings requests (deep links, focus) arrive as a page id or null.
   const navigateDetail = useCallback((page) => {
     if (page) openDetailPage(page)
@@ -655,7 +683,7 @@ export default function SettingsView({
       // Account linking may change the service catalogue. Do not persist a
       // retired hard-coded model when the connection establishes its default.
       let connectedCatalog = modelRegistryQuery.data
-      if (provider === 'mobius' && !catalogDefault(connectedCatalog, provider)) {
+      if (!catalogDefault(connectedCatalog, provider)) {
         try {
           connectedCatalog = await queryClient.fetchQuery({
             ...modelQueries.registry.options(), staleTime: 0,
@@ -666,7 +694,7 @@ export default function SettingsView({
         }
       }
       const current = latestBackgroundRows(connectedCatalog)
-      const connectedModel = defaultBackgroundModel(provider, connectedCatalog)
+      const connectedModel = catalogDefault(connectedCatalog, provider)
       const next = rowsAfterConnect(current, {
         ...(current.find(row => row.provider === provider) || { provider }),
         model: connectedModel,
@@ -885,11 +913,17 @@ export default function SettingsView({
     detailBody = (
       <MobiusAccountPage
         active={active}
-        creditsSummary={wallet.summary}
+        creditsSummary={wallet.summary || wallet.previous}
+        creditsTerms={wallet.terms}
+        creditsUpdating={!wallet.summary}
+        credits={modelCredits}
         onOpenCredits={showOwnerAccounts ? () => openDetailPage(CREDITS_PAGE) : null}
         onOpenModels={() => openDetailPage('mobius')}
       />
     )
+  } else if (addCreditsOpen) {
+    subhead = <SettingsSubhead title="Add credits" parent="Credits" onBack={returnToCredits} />
+    detailBody = <AddCredits wallet={wallet} credits={modelCredits} onDone={returnToCredits} />
   } else if (creditsOpen) {
     subhead = (
       <SettingsSubhead
@@ -898,7 +932,7 @@ export default function SettingsView({
         onBack={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
       />
     )
-    detailBody = <AccountCredits wallet={wallet} />
+    detailBody = <AccountCredits wallet={wallet} credits={modelCredits} onAdd={() => openDetailPage(ADD_CREDITS_PAGE)} />
   } else if (keysOpen) {
     subhead = <SettingsSubhead title="Keys" onBack={closeDetailPage} />
     detailBody = (
@@ -924,6 +958,19 @@ export default function SettingsView({
   } else if (customizationOpen) {
     subhead = <SettingsSubhead title="Customization" onBack={closeDetailPage} />
     detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
+  } else if (scheduledOpen) {
+    subhead = <SettingsSubhead title="Scheduled tasks" onBack={closeDetailPage} />
+    detailBody = <ScheduledTasksPage />
+  } else if (devicesOpen) {
+    subhead = <SettingsSubhead title="Devices" status={<DevicesStatus />} onBack={closeDetailPage} />
+    detailBody = <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}><DevicesPage active={active} onOpenSharedMobius={() => openDetailPage(SHARED_MOBIUS_PAGE)} /></Suspense>
+  } else if (sharedMobiusOpen) {
+    subhead = <SettingsSubhead title="Shared Möbius" parent="Devices" onBack={() => openDetailPage(DEVICES_PAGE)} />
+    detailBody = (
+      <Suspense fallback={<div className="settings__notice" role="status">Loading…</div>}>
+        <SharedMobiusPage active={active} onLinkAccount={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+      </Suspense>
+    )
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -986,30 +1033,36 @@ export default function SettingsView({
           models={providerModels(selectedProvider)}
           configured={configured}
           enabled={configured && row.enabled !== false}
-          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data))}
+          model={selectedCatalogModel(modelRegistryQuery.data, selectedProvider, row.model || catalogDefault(modelRegistryQuery.data, selectedProvider))}
           effort={row.effort}
           onModelChange={(model, effort) => setBackgroundProviderChoice(selectedProvider, {
             enabled: !!model,
-            model: model || defaultBackgroundModel(selectedProvider, modelRegistryQuery.data),
+            model: model || catalogDefault(modelRegistryQuery.data, selectedProvider),
             // Picking a model always writes its resolved effort, so a model
             // that takes no effort clears the previous one instead of keeping
             // it. "None" leaves effort alone; the disabled row nulls it anyway.
             ...(model ? { effort: effort ?? null } : {}),
           })}
           onEffortChange={(effort) => setBackgroundProviderChoice(selectedProvider, { effort })}
-          usage={usageQuery && (showOwnerAccounts || !ownerAccountProvider) ? (
+          helpers={helperAgents.forProvider(selectedProvider)}
+          // Möbius credits show once on this page, in the section below.
+          usage={usageQuery && !(ownerAccountProvider && (!showOwnerAccounts || usageQuery.data?.credit_balance)) ? (
             <ProviderUsage
               id={`provider-usage-${selectedProvider}`}
               snapshot={usageQuery.data}
               loading={usageQuery.isPending}
               failed={usageQuery.isError}
               refreshing={usageQuery.isFetching}
-              onRefresh={() => usageQuery.refetch()}
+              onRefresh={() => settingsQueries.providerUsage.refresh(queryClient, selectedProvider)}
               {...usageExtras}
             />
           ) : null}
           access={!ownerAccountProvider ? null : showOwnerAccounts ? (
-            <MobiusModelAccess onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)} />
+            <MobiusModelAccess
+              creditsSummary={wallet.summary || wallet.previous}
+              onSignIn={() => openDetailPage(MOBIUS_ACCOUNT_PAGE)}
+              onOpenCredits={canBuyCredits() && addsModelCredits(wallet.summary || wallet.previous) ? () => openDetailPage(CREDITS_PAGE) : null}
+            />
           ) : !configured ? (
             <p className="settings__notice">Möbius models use the owner’s Möbius account, which only the owner can sign in to.</p>
           ) : null}
@@ -1102,12 +1155,12 @@ export default function SettingsView({
                   status={providerStatusQuery.data?.[row.provider]}
                   key={row.provider}
                   row={{ ...row, model: selectedCatalogModel(modelRegistryQuery.data, row.provider, row.model) }}
-                  defaultModel={defaultBackgroundModel(row.provider, modelRegistryQuery.data)}
+                  defaultModel={catalogDefault(modelRegistryQuery.data, row.provider)}
                   providerInfo={modelProviderInfo[row.provider]}
                   index={index}
                   priority={index + 1 + appsTriedBefore(row.provider)}
                   models={providerModels(row.provider)}
-                  usage={rowUsage(usageQueries[row.provider]?.data)}
+                  usage={rowUsage(usageQueries[row.provider]?.data, undefined, row.provider)}
                   usagePending={!!usageQueries[row.provider]?.isPending}
                   dragging={backgroundDrag?.fromIndex === index}
                   dropTarget={
@@ -1143,10 +1196,26 @@ export default function SettingsView({
           )}
           {providerReady && backgroundOrder.map((provider, at) => isAppProvider(provider) && (
             <p key={provider} className="settings-group__desc settings-bg-note">
-              {providerLabel(provider)} also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app.
+              <button type="button" className="settings-link" onClick={() => onOpenApp(providerSetupTarget(provider).appId)}>{providerLabel(provider)}</button>
+              {' '}also runs background tasks and is tried {at ? `after ${providerLabel(backgroundOrder[at - 1])}` : 'first'}. Change this in the app. If you don’t see model settings there, update the app.
             </p>
           ))}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
+        </section>
+
+        {/* What agents and apps can use, and what apps do on their own. */}
+        <section className="settings-group" aria-labelledby="settings-agents-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-agents-title">Agents and apps</h2>
+            </div>
+          </div>
+          <div className="settings-list">
+            <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
+            <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
+            {showOwnerAccounts && <DevicesSummary onOpen={() => openDetailPage(DEVICES_PAGE)} />}
+            {showOwnerAccounts && <ScheduledTasksSummary onOpen={() => openDetailPage(SCHEDULED_PAGE)} />}
+          </div>
         </section>
 
         <section
@@ -1174,10 +1243,6 @@ export default function SettingsView({
             {showOwnerAccounts && <AgentEditModeRow active={active} />}
           </div>
         </section>
-
-        <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
-
-        <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} sectionRef={(node) => setSetupFocusRef('updates', node)}

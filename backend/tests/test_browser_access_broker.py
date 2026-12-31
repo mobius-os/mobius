@@ -154,7 +154,7 @@ async def test_broker_upload_stops_forwarding_after_revoke(monkeypatch):
       yield b'first'
       yield b'second'
 
-  iterator = routes._revocable_broker_upload(Upload(), 7, snapshot)
+  iterator = routes._revocable_broker_upload(Upload().stream(), 7, snapshot)
   assert await anext(iterator) == b'first'
   active = False
   access_signal.notify_access_changed()  # what the revoking commit does

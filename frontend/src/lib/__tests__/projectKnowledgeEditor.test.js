@@ -100,6 +100,8 @@ function editor(props = {}) {
     textarea: () => find(isTextBox),
     type: text => find(isTextBox).props.onChange({ target: { value: text } }),
     save: () => find(isSave),
+    // A clash is saved with a hash of the text, computed off this thread: it can take longer than any fixed wait.
+    saved: async () => { do await settle(); while (find(isSave).props.children === 'Saving…') },
     status: () => find(element => element.props.className === 'knowledge__status')?.props.children,
   }
 }
@@ -365,7 +367,7 @@ test('replacing someone else’s line after a lost answer names the text it was 
     elsewhere('THEIRS\ntwo\nmine')
     view.type('MINE\ntwo\nmine')
     view.save().props.onClick()
-    await settle(); await settle()
+    await view.saved()
     assert.equal(server.file.content, 'MINE\ntwo\nmine')
     assert.equal(await openedText('one\ntwo\nmine'), 'one\ntwo\nmine')
     // The next save replaces nobody's line and names the version it is on.
@@ -392,7 +394,7 @@ test('replacing someone else’s line typed during a combined save names the tex
     await settle(); await settle()
     server.write = null
     view.save().props.onClick()
-    await settle(); await settle()
+    await view.saved()
     assert.equal(server.file.content, 'MINE\ntwo\nmine')
     assert.equal(await openedText('one\ntwo\nmine'), 'one\ntwo\nmine')
   } finally { view.view.unmount() }
@@ -658,7 +660,7 @@ test('Knowledge that never loaded shows the error with Try again instead of edit
     await settle(); await settle()
     const all = elementsOf(view.result.current)
     assert.equal(all.some(element => element.type === FileEditor), false)
-    assert.ok(all.some(element => isButton(element) && element.props.children === 'Try again'))
+    assert.ok(all.some(element => element.type?.name === 'LoadError' && element.props.onRetry), 'with why, and Try again')
   } finally { view.unmount() }
 })
 

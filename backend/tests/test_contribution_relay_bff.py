@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from app import github_contributions
+from app import github_contributions, models
 from app.contribution_broker import (
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
@@ -3500,3 +3500,39 @@ def test_withdraw_route_never_applies_an_old_response_to_a_newer_revision(
   assert stored["relay_revision"] == 4
   assert stored["relay_request_sha256"] == "revision-four"
   assert "withdrawn_at" not in stored
+
+
+def test_only_the_owners_session_starts_a_send_from_mobius_own_account(
+  client, owner_token, db, tmp_path, monkeypatch,
+):
+  """No sheet or card confirms this kind of send, so an app or agent starts none; a signed earlier claim still finishes."""
+  record_id = "relay-needs-owner"
+  app_id, record_path = _prepared_relay_record(client, owner_token, tmp_path, record_id)
+  _stub_reviewed_snapshot(monkeypatch, tmp_path)
+  _allow_synthetic_source_provenance(monkeypatch, tmp_path)
+  sent = []
+
+  async def lost_answer(method, path, *, body=None, idempotency_key=None):
+    sent.append(idempotency_key)
+    if len(sent) == 1:
+      raise ContributionBrokerError(503, "The answer was lost.")
+    return ({"id": _RELAY_ID, "status": "queued", "revision": body["revision"]}, 202, {})
+
+  monkeypatch.setattr(relay_route.contribution_broker, "request", lost_answer)
+  url = f"/api/contribution-relay/{app_id}/{record_id}/submit"
+  db.get(models.App, app_id).github_access = True
+  db.commit()
+  minted = client.post(
+    "/api/auth/app-token", json={"app_id": app_id}, headers={"Authorization": f"Bearer {owner_token}"})
+  app_headers = {"Authorization": f"Bearer {minted.json()['token']}"}
+  before = record_path.read_text()
+  refused = post_confirmed(client, url, headers=app_headers, json={"confirm_publication": True})
+  assert refused.status_code == 403, refused.text
+  assert refused.json()["detail"]["code"] == "owner_grant_required"
+  assert sent == [] and record_path.read_text() == before
+
+  post_confirmed(client, url, headers={"Authorization": f"Bearer {owner_token}"}, json={"confirm_publication": True})
+  assert len(sent) == 1
+  finished = post_confirmed(client, url, headers=app_headers, json={"confirm_publication": True})
+  assert finished.status_code == 200, finished.text
+  assert sent == [sent[0]] * 2  # the same request again, never a second one

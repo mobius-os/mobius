@@ -5,7 +5,7 @@ shows the owner every open request, of every kind, oldest first; none bars a
 turn and each is settled on its own. The three guarantees hold per request: a
 secret value never reaches the model, transcript, logs or the list, and goes
 once to its consumer; an approval authorises one exact, claimed action,
-granted only by an explicit option; a restart is derived and dispatched by
+granted only by an explicit option or the owner's own words on it; a restart is derived and dispatched by
 the platform, at most once. The state table is in test_owner_input_states.py.
 """
 import json
@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 
-from app import models, owner_input_requests as requests, transcript_rows
+from app import models, owner_input_requests as requests, owner_typed_messages, transcript_rows
 from app.chat_writer import (
   FinishRun,
   PrepareChatStop,
@@ -1510,6 +1510,49 @@ async def test_a_consumer_running_across_a_turn_end_is_shown_in_progress_and_run
   assert [item["key"] for item in inputs.shown(chat.id)] == ["changelog-tone", "later-question"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepts,queued_first", [(True, False), (False, False), (True, True)])
+async def test_a_consumers_outcome_joins_the_turn_running_when_it_lands(
+  client, auth, chat, db, run_auth, monkeypatch, tmp_path, consumer, no_wake, accepts, queued_first,
+):
+  """The agent learns it at its next step. A turn that cannot take it
+  leaves it queued, to start the next one. It leads the queue, so other queued
+  work does not hold it."""
+  from app import chat as chat_mod, chat_steering, saved_secure_inputs
+  from app.chat_writer import AppendPending, ClaimSecureInput
+
+  inputs.edit(client, chat.id, run_auth, op="add", key="mail-key", **inputs.secret_body(tmp_path))
+  await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+  entry = inputs.entry(inputs.shown(chat.id), "mail-key")
+  inputs.start_run(db, chat.id, "answers-turn")
+  get_writer().submit(ClaimSecureInput(
+    chat_id=chat.id, request_id=entry["id"], revision=entry["revision"], owner_input=True,
+  )).result(timeout=5)
+  if queued_first:
+    get_writer().submit(AppendPending(chat_id=chat.id, user_msg={
+      "role": "user", "content": "One more thing", "cid": "typed-before"})).result(timeout=5)
+  steered = []
+
+  async def steer(provider, chat_id, content, rows, cids):
+    steered.append((content, [row["cid"] for row in rows], cids))
+    return True
+
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _chat_id: True)
+  from app.routes import chats_stream
+  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _chat_id: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: accepts)
+  monkeypatch.setattr(chat_steering, "steer_into_active_turn", steer)
+
+  await saved_secure_inputs.finish(chat.id, entry["id"], "completed", "success")
+
+  cid = f"secure-input:{entry['id']}"
+  outcome = f"- Secure input (mail-key): {saved_secure_inputs.SAFE_OUTCOMES['success']}"
+  assert steered == ([(outcome, [cid], [cid])] if accepts else [])
+  with SessionLocal() as session:
+    pending = session.get(models.Chat, chat.id).pending_messages
+  assert [row["cid"] for row in pending] == [cid, *(["typed-before"] if queued_first else [])]
+
+
 # ---- Nothing is held; legacy cards still are ---------------------------------
 
 @pytest.mark.asyncio
@@ -1622,8 +1665,114 @@ async def test_text_typed_beside_picks_is_kept_apart_from_them(
   assert left_open.pop("asked")["options"][0]["label"] == APPROVAL["options"][0]["label"]
   assert left_open == {
     "key": "publish-notes", "kind": "approval", "prompt": APPROVAL["prompt"],
-    "text": "Publish", "left_open": True}
-  assert "Not approved: an approval is settled only by one of its options" in carried["content"]
+    "text": "Publish", "left_open": True, "id": inputs.request_row("publish-notes").id, "typed_words": "settle"}
+
+
+@pytest.fixture
+def wrote(client, auth, chat, db, run_auth, monkeypatch, no_wake):
+  """The owner wrote on an approval instead of ticking it, and the agent's next turn has read it."""
+  inputs.edit(client, chat.id, run_auth, op="add", key="publish-notes", **APPROVAL)
+  turn = {}
+
+  async def write(text, *, typed=True):
+    await inputs.complete_turn(chat.id, monkeypatch, inputs.asking_run_id(chat))
+    if not typed:
+      monkeypatch.setattr(owner_typed_messages, "stamp", lambda *_args: None)
+    response = inputs.answer(client, auth, chat.id, inputs.item("publish-notes", text=text))
+    assert response.status_code == 202, response.text
+    turn["auth"] = inputs.start_run(db, chat.id, "run-after-the-reply")
+
+  def edit(op, **body):
+    return inputs.edit(client, chat.id, turn.get("auth", run_auth), op=op, key="publish-notes", **body)
+
+  def resolve(answer):
+    return edit("resolve", answer=answer, source="owner_message", reason="Their words on it.")
+  return write, resolve, edit
+
+
+@pytest.mark.parametrize("text, option", [("approve and explain the known limits please", 0), ("no, leave it", 1)])
+@pytest.mark.parametrize("decline_first", [False, True])
+@pytest.mark.asyncio
+async def test_words_typed_on_an_approval_settle_it_once_the_agent_reads_them(
+  wrote, chat, text, option, decline_first,
+):
+  write, resolve, edit = wrote
+  label = APPROVAL["options"][option]["label"]
+  if decline_first:  # an agent orders its own options, so the first is not always the yes
+    assert edit("update", options=APPROVAL["options"][::-1]).status_code == 200
+    option = 1 - option
+  await write(text)
+
+  settled = resolve(label)
+
+  assert settled.status_code == 200 and settled.json()["open"] == [], settled.text
+  row = inputs.request_row("publish-notes")
+  assert (row.status, row.answered_by, row.answer_json["selected"]) == ("answered", "owner_message", [str(option)])
+  record = [message for message in inputs.transcript(chat.id)[1] if message.get("owner_answers")][-1]
+  assert record["owner_answers"][0]["selected"] == [label]
+  assert record["owner_answers"][0]["text"] == f"\u201c{text}\u201d"  # its question already stands above it
+  assert resolve(label).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_typed_words_settle_only_the_wording_and_option_they_answered(wrote):
+  write, resolve, edit = wrote
+  await write("approve")
+  assert "exact label" in resolve("Sure").text
+  assert edit("update", prompt="Delete every note?").status_code == 200
+
+  refused = resolve(APPROVAL["options"][0]["label"])
+
+  assert refused.status_code == 409 and "reworded" in refused.text
+  assert inputs.request_row("publish-notes").status == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_newer_reply_sent_while_the_older_words_settle_is_never_overtaken(wrote, db, monkeypatch):
+  write, resolve, _edit = wrote
+  await write("approve")
+  verify = owner_typed_messages.verify
+
+  def verify_then_the_owner_writes_again(session, *args):
+    cited = verify(session, *args)
+    row = db.get(models.OwnerInputRequest, inputs.request_row("publish-notes").id)
+    assert requests.stage_fenced(db, row, row.revision)  # what saving a reply does to its request
+    db.commit()
+    return cited
+  monkeypatch.setattr(owner_typed_messages, "verify", verify_then_the_owner_writes_again)
+
+  refused = resolve(APPROVAL["options"][0]["label"])
+
+  assert refused.status_code == 422 and "changed while" in refused.text
+  assert inputs.request_row("publish-notes").status == "open"
+
+
+@pytest.mark.asyncio
+async def test_words_the_owner_did_not_type_themselves_settle_nothing(wrote):
+  write, resolve, edit = wrote
+  assert resolve(APPROVAL["options"][0]["label"]).status_code == 403  # nothing written yet
+  await write("approve", typed=False)
+  assert resolve(APPROVAL["options"][0]["label"]).status_code == 403
+  assert inputs.request_row("publish-notes").status == "open"
+
+
+@pytest.mark.parametrize("mark, words", [
+  ({"app_approval": {"app_id": 1}}, "own tick"), ({"platform_status": "b", "tick_only": True}, "own tick"),
+  ({"platform_status": "b"}, "own tick"),  # saved before each platform card recorded tick_only
+  ({"platform_status": "b", "tick_only": False}, "cite"),
+  ({"work_key": f"github:octo/notes:pr:7:{'a' * 40}:merge"}, "cite")])
+@pytest.mark.asyncio
+async def test_an_approval_with_its_own_guard_is_not_settled_by_typed_words(wrote, db, mark, words):
+  write, resolve, edit = wrote
+  row = db.get(models.OwnerInputRequest, inputs.request_row("publish-notes").id)
+  row.spec_json = {**row.spec_json, **mark}
+  db.commit()
+  await write("approve")
+
+  refused = resolve(APPROVAL["options"][0]["label"])
+
+  assert refused.status_code == (422 if words == "cite" else 403) and words in refused.text
+  assert inputs.request_row("publish-notes").status == "open"
 
 
 # ---- An edit racing the owner's settlement -----------------------------------

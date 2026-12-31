@@ -1,0 +1,81 @@
+name: Release to Stable
+
+# Actions > Release to Stable > Run workflow, on main. Makes the next Stable
+# version: it runs the browser tests on the newest commit of main whose image
+# passed its start test, puts that commit on a branch such as release/v1.2.3 and
+# opens its pull request into stable. While one is open, it updates that one.
+#
+# Merging the pull request is the approval. main-image.yml then builds and proves
+# the final image and gives it the version, and stable-release.yml publishes it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, such as v1.3.0. Leave it empty for the next number.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-to-stable
+  cancel-in-progress: false
+
+jobs:
+  choose:
+    if: github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read        # which images of main passed
+      pull-requests: read  # whether a release is already open
+    outputs:
+      commit: ${{ steps.choose.outputs.commit }}
+      version: ${{ steps.choose.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The decisions live in scripts/stable-release.py, where tests run them.
+      - id: choose
+        name: Choose the commit of main and the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: python3 scripts/stable-release.py choose --version "$VERSION"
+
+  browser-tests:
+    needs: choose
+    uses: ./.github/workflows/browser-tests.yml
+    with:
+      commit: ${{ needs.choose.outputs.commit }}
+    # A called workflow may hold no permission its caller lacks. The job that
+    # needs these reports on main's daily run and is skipped here.
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+
+  propose:
+    needs: [choose, browser-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write       # make the version's branch
+      pull-requests: write  # open or update its pull request
+      actions: write        # start the tests that a token's push does not start
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Open the version's pull request into stable, or update it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.choose.outputs.version }}
+          COMMIT: ${{ needs.choose.outputs.commit }}
+        run: python3 scripts/stable-release.py propose --version "$VERSION" --commit "$COMMIT"

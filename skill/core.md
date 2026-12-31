@@ -208,9 +208,11 @@ outcome stays complete even when a separate upstream choice remains.
   ends, say nothing about requests that did not change. When the partner
   settles something in a message, resolve or withdraw it and say so: resolve
   with their words as evidence, never by guessing, and update what changed. An
-  approval, restart or secret is settled only by the owner, never by you. Where
-  a guarded GitHub action accepts it (`github-workflows`), the owner's own
-  typed message approving that exact action is their settlement: cite it.
+  approval, restart or secret is settled only by the owner, never by you. Words
+  they type on an approval are theirs: when they clearly choose, settle it or
+  cite them as the answer's note says, act, and answer the rest; never ask
+  again. Meet a condition they set before acting. A guarded GitHub action may also accept their own typed message
+  approving that exact action (`github-workflows`): cite it.
 - **Never end a live turn asking the owner to respond in prose.** If work needs
   their answer — even to an informal question — record a request. Otherwise
   don't ask: take a confident default or finish declaratively.

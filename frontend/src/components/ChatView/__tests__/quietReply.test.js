@@ -15,14 +15,7 @@ import MOMENTS from '../../../../../backend/tests/fixtures/reply_moments.json' w
 globalThis.location = { origin: 'http://localhost' }
 globalThis.window = { location: globalThis.location, innerHeight: 800 }
 
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-stub', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-stub' : null,
-    load: id => id === '\0dompurify-stub' ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
 const { default: AssistantReply } = await vite.ssrLoadModule('/src/components/ChatView/AssistantReply.jsx')
 const { assistantReplyGroups } = await vite.ssrLoadModule('/src/components/ChatView/assistantReplies.js')
@@ -162,7 +155,7 @@ test('an answer never folds behind the closing up or the sign-off that follows i
   const goal = tool('g', 'mcp__mobius_control__update_goal', '{"complete":true}')
   const save = tool('m', 'mcp__mobius_control__memory_remember', 'x', { routine: true })
   for (const closing of [[goal], [save], [thinking('wrap up', 5), goal],
-    [tool('r', 'mcp__mobius_control__memory_remember', 'x')], [tool('f', 'mcp__mobius_control__reflection_log_friction', 'x')],
+    [tool('f', 'mcp__mobius_control__reflection_log_friction', 'x', { routine: true })],
     [{ type: 'activity', tool_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: save }] }],
     // As saved: one thought stands for all, and repeated steps are left out.
     [{ type: 'activity', tool_count: 4, thinking_count: 2, entries: [{ idx: 0, item: goal }, { idx: 1, item: thinking('', 5) }] }]]) {
@@ -224,6 +217,37 @@ test('the block says how long the work took and how many steps', () => {
   assert.equal(replyFoldLabel({ steps: 12, startedAt: 0, endedAt: 400 }), 'Worked for 1s · 12 steps')
   assert.equal(replyFoldLabel({ steps: 3, startedAt: 0, endedAt: 2 * 3600000 + 5 * 60000 }), 'Worked for 2 h 5 min · 3 steps')
   assert.equal(replyFoldLabel({ steps: 3, startedAt: 1000 }), 'Worked · 3 steps', 'no end time: no duration')
+})
+
+// What someone else's agent did reaches this screen as bare markers.
+const work = { type: 'work' }
+const minorWork = { type: 'work', minor: true }
+const guestRows = (...blocks) => [{ role: 'assistant', id: 'run', ts: 1000, run_ended_ts: 126000, blocks }]
+
+test('a reply whose steps only its owner is sent says how long it took, and opens on its notes alone', () => {
+  const rows = guestRows(work, text(PROGRESS_1), work, text(FINAL))
+  assert.equal(replyFoldLabel(foldFinishedReply(rowsOf(rows))), 'Worked for 2 min')
+  const closed = render(rows)
+  assert.match(closed, line('false', 'Worked for 2 min'))
+  assert.ok(!closed.includes(PROGRESS_1) && closed.includes(FINAL))
+  const [body] = render(rows, { open: true }).match(BODY)
+  assert.ok(body.includes(PROGRESS_1) && !body.includes('Worked'), 'no empty rows between the notes')
+  // Nothing to open: the line is no button.
+  const bare = render(guestRows(work, text(FINAL)))
+  assert.ok(bare.includes('Worked for 2 min') && !bare.includes('aria-expanded') && !BODY.test(bare))
+})
+
+test('while it works, such a reply shows that and nothing more', () => {
+  const html = render(guestRows(work, text(PROGRESS_1), work), { isStreaming: true })
+  assert.match(html, /chat__activity--done(?:(?!chat__activity--running)[\s\S])*Worked[\s\S]*chat__activity--running[\s\S]*Working/)
+  assert.ok(html.includes(PROGRESS_1) && blocksOf(html) === 0 && !html.includes('aria-expanded'))
+})
+
+test('an answer stays although such a reply saved something and signed off after it', () => {
+  const folded = (...blocks) => foldFinishedReply(rowsOf(guestRows(...blocks)))
+    .rows[0].message.blocks.map(block => !!block.reply_folded)
+  assert.deepEqual(folded(work, text('Your train leaves at 9:40.'), minorWork, text('Saved.')), [false, false, false, false])
+  assert.deepEqual(folded(work, text('Checking the times.'), work, text('It leaves at 9:40.')), [false, true, false, false])
 })
 
 test('finished: one closed block, then the answer; the rest is inside it', () => {

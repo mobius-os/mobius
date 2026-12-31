@@ -7,6 +7,8 @@
   background: rgba(8, 9, 10, .55);
   animation: confirm-dialog-fade 140ms ease-out both;
 }
+/* In a pane (usePaneConfirm), it covers only that pane. */
+.confirm-dialog__overlay.overlay-layer--pane { position: absolute; }
 @keyframes confirm-dialog-fade { from { opacity: 0; } }
 .confirm-dialog {
   display: flex;

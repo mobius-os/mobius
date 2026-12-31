@@ -150,6 +150,16 @@ test('a_purchase_names_its_pairing_and_a_refusal_after_pairing_again_reloads', a
   assert.equal(result.current.terms.currency, 'usd')
 })
 
+test('a purchase refused for want of the waiver can be left behind', async () => {
+  stubServer()
+  const { result } = renderHook(useWallet, { active: true })
+  await tick()
+  await result.current.buy({ amountCents: 500, waiverAccepted: false })
+  assert.match(result.current.refusal, /accept the cancellation terms/)
+  result.current.clearRefusal()
+  assert.equal(result.current.refusal, null)
+})
+
 test('terms_that_failed_to_load_are_read_again_when_the_wallet_refreshes', async () => {
   const server = stubServer()
   server.termsDown = true

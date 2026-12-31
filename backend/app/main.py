@@ -119,6 +119,7 @@ from app.routes import (
   auth_router, browser_access_router,
   app_chat_router,
   chat_continuity_router, chat_embed_router, chat_logs_router, chat_router,
+  chat_shares_router, chat_public_router, chat_invites_router,
   chats_router, chats_stream_router,
   secure_inputs_router,
   model_relay_router,
@@ -130,11 +131,10 @@ from app.routes import (
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router,
+  contribution_reviews_router, owner_grants_router, pull_snapshot_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
-  reviewer_router,
   identity_router,
   credits_router,
   turn_end_router,
@@ -357,6 +357,15 @@ def _assert_provider_defaults(provider_names) -> None:
   )
 
 
+# About how long a thread keeps running Python once another waits for its turn.
+# SQLite lets go of the interpreter at every row, and a reader that loses it
+# there waits about this long for each busy thread. Over hundreds of rows that
+# adds up: beside two busy threads, opening a chat took 28 s at Python's default
+# of 5 ms and 6 s at 1 ms. Switching more often slows competing threads, by
+# about a tenth at 1 ms and a fifth at 0.5 ms.
+THREAD_TURN_SECONDS = 0.001
+
+
 @asynccontextmanager
 async def lifespan(app):
   stopwatch = BootStopwatch.started_in_this_process()
@@ -372,6 +381,7 @@ async def lifespan(app):
     ))
     yield
     return
+  sys.setswitchinterval(THREAD_TURN_SECONDS)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
   # Project changes committed from worker threads are delivered on this loop.
@@ -746,6 +756,15 @@ _SECURITY_HEADERS = [
 ]
 _SECURITY_HEADER_NAMES = frozenset(name for name, _ in _SECURITY_HEADERS)
 _X_FRAME_OPTIONS = b"x-frame-options"
+_REFERRER_POLICY = b"referrer-policy"
+_PUBLIC_CHAT_PREFIX = "/api/public-chats/"
+_PUBLIC_CHAT_PAGE = "/view-chat"
+# Only the app's own document may keep the screen on. A page it nests from a URL
+# has no script of ours to release the lock while the shell hides the app.
+_APP_FRAME_SECURITY_HEADERS = [
+  (name, value + b", screen-wake-lock=(self)" if name == b"permissions-policy" else value)
+  for name, value in _SECURITY_HEADERS
+]
 _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
@@ -908,13 +927,23 @@ class _SecurityHeadersMiddleware:
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
     service_surface = _is_public_service_surface(scope)
-    response_headers = list(_SECURITY_HEADERS)
+    response_headers = list(_APP_FRAME_SECURITY_HEADERS if app_frame else _SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
     if opaque_static_embed or chat_embed or service_surface:
       response_headers = [
         (name, value) for name, value in _SECURITY_HEADERS
         if name != _X_FRAME_OPTIONS
       ]
+    if path.startswith(_PUBLIC_CHAT_PREFIX) or path == _PUBLIC_CHAT_PAGE:
+      # A shared chat's public link sends no referrer at all (chat_public):
+      # stricter than the platform default, never weaker.
+      response_headers = [
+        (name, b"no-referrer" if name == _REFERRER_POLICY else value)
+        for name, value in response_headers
+      ]
+    if path == _PUBLIC_CHAT_PAGE:
+      # Its contents say this themselves (chat_public.PRIVATE_HEADERS).
+      response_headers.append((b"x-robots-tag", b"noindex, nofollow, noarchive"))
     csp = None
     if not service_surface:
       if opaque_static_embed:
@@ -1377,6 +1406,9 @@ app.include_router(shared_apps_router)
 app.include_router(chat_router)
 app.include_router(chat_continuity_router)
 app.include_router(chat_embed_router)
+app.include_router(chat_shares_router)
+app.include_router(chat_public_router)
+app.include_router(chat_invites_router)
 app.include_router(chats_router)
 app.include_router(chats_stream_router)
 app.include_router(secure_inputs_router)
@@ -1427,9 +1459,9 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
+app.include_router(pull_snapshot_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
-app.include_router(reviewer_router)
 app.include_router(identity_router)
 app.include_router(credits_router)
 app.include_router(push_router)

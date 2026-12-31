@@ -9,6 +9,8 @@ waits for quiet chats when asked, and "no update" never notifies.
 
 import asyncio
 from datetime import timedelta
+import subprocess
+import threading
 
 import pytest
 
@@ -26,7 +28,8 @@ PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "i
 def _status(**fields) -> dict:
   return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
           "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
-          "rollback_error": None, **fields}
+          "rollback_error": None,
+          "activation": {"required_actions": [], "level": "live"}, **fields}
 
 
 def _preview(**fields) -> dict:
@@ -178,6 +181,108 @@ def test_another_unfinished_update_is_never_touched(world):
   result = _run()
 
   assert calls == [] and result.outcome == "skipped_unfinished"
+
+
+def _tick_with_a_damaged_clock(stage: str, since: str | None) -> dict:
+  pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
+  if since is None:
+    del pending["since"]
+  else:
+    pending["since"] = since
+  record.write_state({"schedule": _schedule(), "pending": pending})
+  asyncio.run(runner.tick(_Session))
+  return record.read_state()
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_pending_step_without_a_usable_clock_hands_back_once(
+  world, monkeypatch, stage, since, readable,
+):
+  state, calls = world
+  state["status"] = _status(needs_restart=True, state="conflict")
+  state["running"] = {"busy-chat"}
+  if not readable:
+    def unreadable(**_):
+      raise RuntimeError("release ref unavailable")
+    monkeypatch.setattr(runner.platform_update, "platform_status", unreadable)
+
+  saved = _tick_with_a_damaged_clock(stage, since)
+
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "needs_help")]
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
+def test_a_pending_step_without_a_usable_clock_reports_a_confirmed_install(world, stage, since):
+  # The target is installed with nothing left to activate: the update is done,
+  # so the owner hears Updated rather than an alert with nothing to do.
+  _, calls = world
+
+  saved = _tick_with_a_damaged_clock(stage, since)
+
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "updated"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "updated")]
+
+
+NEWER = "3" * 40
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+def test_a_damaged_clock_confirms_a_newer_install_off_the_event_loop(world, monkeypatch, stage):
+  # A newer installed release needs a Git ancestry check: it must not block
+  # the server's event loop, and a carried target still counts as Updated.
+  state, calls = world
+  state["status"] = _status(installed_release_sha=NEWER)
+  loop_thread = threading.get_ident()
+  checked_on: list[int] = []
+
+  def contains(ancestor, descendant, **_):
+    checked_on.append(threading.get_ident())
+    return (ancestor, descendant) == (PLAN["target_sha"], NEWER)
+
+  monkeypatch.setattr(runner.platform_update, "release_contains", contains)
+
+  saved = _tick_with_a_damaged_clock(stage, "invalid")
+
+  assert checked_on and loop_thread not in checked_on
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "updated"
+  assert calls == [("notify", "updated")]
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("failure", [
+  subprocess.TimeoutExpired(["git", "merge-base"], 120),
+  FileNotFoundError("git"),
+])
+def test_a_damaged_clock_hands_back_when_the_install_cannot_be_confirmed(
+  world, monkeypatch, stage, failure,
+):
+  # Git failing to answer is an unconfirmed install: the step is still cleared
+  # and handed back once, with nothing dispatched.
+  state, calls = world
+  state["status"] = _status(installed_release_sha=NEWER)
+
+  def contains(*_, **__):
+    raise failure
+
+  monkeypatch.setattr(runner.platform_update, "release_contains", contains)
+
+  saved = _tick_with_a_damaged_clock(stage, None)
+
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "needs_help")]
 
 
 def test_restart_waits_while_a_chat_is_working(world):
@@ -992,6 +1097,106 @@ def test_a_newer_installed_release_finishes_a_run_that_waited_for_review(world):
   last = record.read_state()["last_run"]
 
   assert (last["outcome"], last["at"]) == ("updated", stopped["at"])
+
+
+@pytest.mark.parametrize("installed", [PLAN["target_sha"], "3" * 40])
+def test_finished_postponed_restart_does_not_restart_later_local_edits(world, monkeypatch, installed):
+  state, calls = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["contained"].add((target, installed))
+  state["status"] = _status(installed_release_sha=installed)
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated"
+  state["status"] = _status(needs_restart=True, installed_release_sha=installed)
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["pending"] is None
+  assert calls == []
+  assert saved["owed_restart"] is None
+
+
+def test_a_proxy_edit_does_not_hide_a_postponed_restart_from_catch_up(world, monkeypatch):
+  # A local proxy edit outranks the server restart, so ``needs_restart`` is
+  # False while ``server_restart`` is still required: the restart is not done.
+  state, calls = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["status"] = _status(activation={
+    "required_actions": ["server_restart", "proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "restart_postponed"
+  assert saved["owed_restart"] == target
+  # With the proxy edit reverted, the next scheduled run retries the restart.
+  state["status"] = _status(needs_restart=True, activation={
+    "required_actions": ["server_restart"], "level": "server_restart"})
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["pending"]["stage"] == "restart"
+  assert calls == []
+
+
+def test_a_proxy_edit_does_not_hide_an_unconfirmed_restart_from_catch_up(world):
+  # The same hidden restart, for an update left unconfirmed while waiting to
+  # restart: it stays watched and owed until the server restart is done.
+  state, calls = world
+  target = PLAN["target_sha"]
+  _left_unconfirmed(_schedule())
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["status"] = _status(activation={
+    "required_actions": ["server_restart", "proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "unconfirmed"
+  assert saved["unconfirmed"]["target_sha"] == saved["owed_restart"] == target
+  assert calls == []
+
+  state["status"] = _status(activation={"required_actions": ["proxy_reload"], "level": "proxy_reload"})
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated"
+  assert (saved["unconfirmed"], saved["owed_restart"]) == (None, None)
+
+
+def test_later_local_restart_and_proxy_edits_do_not_hold_back_a_finished_update(world):
+  # A container update finished elsewhere owes no restart; later local backend
+  # and proxy edits require one, but that restart is theirs, not the run's.
+  state, _ = world
+  stopped = _stopped_for_owner("container_ready")
+  state["status"] = _status(activation={
+    "required_actions": ["server_restart", "proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  last = record.read_state()["last_run"]
+  assert (last["outcome"], last["at"]) == ("updated", stopped["at"])
+
+
+def test_a_proxy_edit_alone_does_not_hold_back_a_finished_restart(world):
+  state, _ = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["status"] = _status(activation={"required_actions": ["proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated"
+  assert saved["owed_restart"] is None
 
 
 def test_a_newer_release_that_does_not_carry_the_target_keeps_the_line(world):

@@ -4,8 +4,10 @@ import ast
 import importlib
 import inspect
 import uuid
+from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from fastapi import HTTPException
 
 from app import models, owner_input_requests as requests, owner_typed_messages, transcript_rows
@@ -378,7 +380,7 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
 
   card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
 
-  assert card["context"].split("\n") == ["Trim silence", *own]
+  assert card["context"].split("\n") == ["“Trim silence”", *own]
   assert card["changes"] == {"files": 3, "added": 40, "removed": 15}
   assert requests.shown_whole(card) is bool(own)
   if prompt:
@@ -670,3 +672,139 @@ def test_an_approval_withdrawn_during_the_action_is_not_handed_back(client, chat
   refused = apply(client, auth, approval_id, body)
   assert refused.status_code == 409 and routes.APPROVAL_STANDS not in refused.text
   assert _outcome(db, approval_id) == {"status_effect": "spent"}
+
+
+# -- A conversation an app created -------------------------------------------------
+
+@pytest.fixture
+def app_chat(client, chat, db, monkeypatch):
+  """A conversation an app created, with its live agent and a mocked GitHub."""
+  app = models.App(slug="weekly", source_dir="/tmp/mobius-tests/weekly", name="Weekly", description="",
+                   jsx_source="export default () => null")
+  db.add(app)
+  db.flush()
+  db.get(models.Chat, chat.id).created_by_app_id = app.id
+  db.commit()
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
+  return inputs.start_run(db, chat.id, f"app-chat-{chat.id}"), github, body
+
+
+@pytest.mark.asyncio
+async def test_an_app_created_chat_merges_once_on_a_tick_in_the_owners_own_shell(
+    app_chat, client, chat, db, auth, monkeypatch, no_wake):
+  agent, github, body = app_chat
+  approval_id = ask(client, agent, body)
+  key = db.get(models.OwnerInputRequest, approval_id).key
+  await inputs.complete_turn(chat.id, monkeypatch, f"app-chat-{chat.id}")
+  answered = inputs.answer(client, auth, chat.id, inputs.item(key, selected=["0"]))
+  assert answered.status_code == 202, answered.text
+  assert inputs.start_turn(chat.id, "apply-merge")
+  resumed = inputs.agent_auth(db, chat.id, "apply-merge")
+  merged = apply(client, resumed, approval_id, body)
+  assert merged.status_code == 200, merged.text
+  assert apply(client, resumed, approval_id, body).status_code == 409
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+@pytest_asyncio.fixture
+async def framed_card(client, owner_token, db, monkeypatch, no_wake):
+  """An open merge card in a chat its app shows in its own frame."""
+  from tests.test_chat_embed_capability import _embed_headers, _session
+  app_id, _, chat_id, _, framed = _session(client, owner_token)
+  github = StatusGitHub()
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "method": "squash"}}
+  approval_id = ask(client, inputs.start_run(db, chat_id, "framed"), body)
+  await inputs.complete_turn(chat_id, monkeypatch, "framed")
+  return SimpleNamespace(app_id=app_id, chat_id=chat_id, frame=_embed_headers(framed), github=github, body=body,
+                         approval_id=approval_id, key=db.get(models.OwnerInputRequest, approval_id).key)
+
+
+@pytest.mark.asyncio
+async def test_a_yes_in_the_apps_own_frame_never_merges_even_once_the_app_is_erased(client, auth, db, framed_card):
+  card = framed_card
+  refused = inputs.answer(client, card.frame, card.chat_id, inputs.item(card.key, selected=["0"]))
+  assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "owner_session_required")
+  db.expire_all()
+  row = db.get(models.OwnerInputRequest, card.approval_id)
+  assert (row.status, row.answer_json) == ("open", None)
+
+  assert client.delete(f"/api/apps/{card.app_id}", headers=auth).status_code == 204
+  assert client.delete(f"/api/apps/{card.app_id}/permanent", headers=auth).status_code == 204
+  db.expire_all()
+  assert db.get(models.Chat, card.chat_id).created_by_app_id is None
+  assert inputs.start_turn(card.chat_id, "after-erase")
+  agent = inputs.agent_auth(db, card.chat_id, "after-erase")
+  assert apply(client, agent, card.approval_id, card.body).status_code == 403
+  assert card.github.merges == []
+
+
+@pytest.mark.asyncio
+async def test_the_apps_own_frame_can_still_decline_a_merge(client, db, framed_card):
+  card = framed_card
+  declined = inputs.answer(client, card.frame, card.chat_id, inputs.item(card.key, selected=["1"]))
+  assert declined.status_code == 202, declined.text
+  db.expire_all()
+  row = db.get(models.OwnerInputRequest, card.approval_id)
+  assert (row.status, row.answer_json) == ("answered", {"selected": ["1"]})
+
+
+def test_an_app_created_chat_merges_on_a_message_the_owner_typed_and_on_no_other(app_chat, client, chat, db, monkeypatch):
+  from tests.test_owner_message_approval import say
+  agent, github, body = app_chat
+
+  async def met(*_args, **_kwargs):
+    return None, {}
+
+  monkeypatch.setattr(routes, "_cited_conditions", met)
+  monkeypatch.setattr(routes, "_cited_merge_guard", lambda *_args: None)
+  owner_id = db.query(models.Owner).first().id
+  say(db, chat.id, owner_id, cid="embedded", typed=False)
+  say(db, chat.id, owner_id, cid="typed")
+
+  def cite(cid):
+    return client.post("/api/github/pulls/status-approval", headers=agent,
+                       json={**body, "owner_message": {"chat_id": chat.id, "cid": cid}})
+
+  assert cite("embedded").status_code == 403
+  asked = cite("typed")
+  assert asked.status_code == 200, asked.text
+  assert apply(client, agent, asked.json()["approval_id"], body).status_code == 200
+  assert [merge["sha"] for merge in github.merges] == [SHA]
+
+
+@pytest.mark.parametrize("action,reviewer", [("request-review", "bob"), ("request-reviewers", "sam")])
+def test_an_app_created_chat_asks_for_a_review_on_a_message_the_owner_typed_and_on_no_other(
+    app_chat, client, chat, db, action, reviewer):
+  from tests.test_owner_message_approval import say
+  agent, github, _ = app_chat
+  if action == "request-reviewers":  # asks again someone who reviewed an earlier version
+    github.reviews = [{**APPROVAL, "commit": {"oid": OLDER}}]
+  body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "reviewers": [reviewer]}}
+  owner_id = db.query(models.Owner).first().id
+  say(db, chat.id, owner_id, cid="embedded", typed=False)
+  say(db, chat.id, owner_id, cid="typed")
+
+  def cite(cid):
+    return client.post("/api/github/pulls/status-approval", headers=agent,
+                       json={**body, "owner_message": {"chat_id": chat.id, "cid": cid}})
+
+  assert cite("embedded").status_code == 403
+  assert github.writes_seen == []
+  asked = cite("typed")
+  assert asked.status_code == 200, asked.text
+  sent = apply(client, agent, asked.json()["approval_id"], body)
+  assert sent.status_code == 200, sent.text
+  assert len(github.writes_seen) == 1
+
+
+@pytest.mark.parametrize("action", ["close", "ready", "draft"])
+def test_an_app_created_chat_cannot_change_a_pull_requests_status(app_chat, client, db, action):
+  agent, github, body = app_chat
+  body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  refused = client.post("/api/github/pulls/status-approval", json=body, headers=agent)
+  assert (refused.status_code, refused.json()["detail"]) == (403, routes.APP_CHAT_REFUSED)
+  assert github.writes_seen == []
+  assert db.query(models.OwnerInputRequest).count() == 0

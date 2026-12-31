@@ -37,6 +37,8 @@ class RequestEdit(BaseModel):
   options: list[dict] | None = None
   multiple: bool | None = None
   links: list[dict] | None = None
+  # question, in a shared chat: the one person it is for
+  for_: str | None = Field(default=None, alias="for", max_length=40)
   # approval: the exact action it authorises, claimed when the request is added
   work_key: str | None = None
   # secret: the sealed card's prompts and its pre-authored local consumer
@@ -60,13 +62,13 @@ class RequestEdit(BaseModel):
   def spec(self) -> dict:
     return self.model_dump(
       include={
-        "kind", "prompt", "context", "options", "multiple", "links", "work_key",
+        "kind", "prompt", "context", "options", "multiple", "links", "for_", "work_key",
         "title", "description", "fields", "command", "cwd", "preset",
         # An update names no kind, so its reason is an edit_mode reason
         # too; any other kind refuses it as a field it does not take.
         *(("reason",) if self.kind == requests.EDIT_MODE or self.op == "update" else ()),
       },
-      exclude_none=True,
+      exclude_none=True, by_alias=True,
     )
 
 
@@ -98,7 +100,7 @@ def edit_input_requests(
     return requests.list_snapshot(db, chat_id)
   # Status approvals are platform-authored, exact-payload requests. An agent
   # cannot replace their words, choose their answer, or recycle their key.
-  if body.op != "withdraw" and (body.key or "").startswith("pr-status-"):
+  if body.op != "withdraw" and (body.key or "").startswith(("pr-status-", "pull-set-")):
     raise HTTPException(403, "This status approval is controlled by the platform.")
   # A shown request the agent withdrew, resolved or reworded changes the
   # owner's block at once (its commit publishes that); a new request waits
@@ -136,6 +138,9 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
         goal_id=run.goal_id,
       )
       return _result(db, chat_id, result, row, revision=True)
+    if body.op == "resolve" and body.source == "owner_message" and requests.find_open(
+        db, chat_id, body.key).spec_json.get("kind") == requests.APPROVAL:
+      return _settle_by_typed_words(db, principal, chat_id, body)
     if body.op == "resolve":
       row = requests.resolve_request(
         db, chat_id=chat_id, ref=body.key, answer=body.answer or "",
@@ -149,6 +154,16 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
             **({"released": released} if released is not None else {})}
   except requests.RequestError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _settle_by_typed_words(db: Session, principal: Principal, chat_id: str, body: RequestEdit) -> dict:
+  """The owner wrote their decision on this approval instead of ticking it."""
+  row = requests.find_open(db, chat_id, body.key)
+  read_at = row.updated_at
+  cited = owner_typed_messages.verify(
+    db, principal, owner_typed_messages.OwnerMessageCitation(chat_id=chat_id, request_id=row.id))
+  requests.settle_by_typed_words(db, row, option=body.answer or "", cited=cited, unchanged_since=read_at)
+  return _result(db, chat_id, "resolved", row)
 
 
 def _result(db: Session, chat_id: str, result: str, row: models.OwnerInputRequest,
@@ -247,6 +262,8 @@ def _edit_mode_by_owner_message(db: Session, chat: models.Chat, run: models.Chat
   the change in this chat only and leaves the switch as it is."""
   if body.op != "add" or body.kind != requests.EDIT_MODE:
     raise requests.RequestError("owner_message is only for adding an edit_mode request")
+  if body.owner_message.request_id is not None:
+    raise requests.RequestError("words typed on a card do not allow Möbius changes; ask with edit_mode and a reason")
   if platform_edit_mode.agent_may_change_mobius():
     raise requests.RequestError("changing Möbius itself is already on; no request is needed")
   key = requests.require_valid_key(body.key)

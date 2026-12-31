@@ -6,8 +6,13 @@ import assert from 'node:assert/strict'
 
 export const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
+// An opening chat is laid out but clipped away until it is shown, and sends
+// focus back out until then (useKeyboardBarrier in ChatView.jsx). Playwright
+// counts clipped rows as visible, so typing would land in the message box.
+const SHOWN = '.chat__scroll:not([aria-hidden="true"])'
+
 /** `withPage(viewport, mobile, query, run, preload)` for `shell`: a fresh
- * context at /shell/?chat=quiet<query>, once its owner block is drawn. */
+ * context at /shell/?chat=quiet<query>, once its owner block is shown. */
 export function quietPages(shell) {
   return async function withPage(viewport, mobile, query, run, preload = null) {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
@@ -16,14 +21,15 @@ export function quietPages(shell) {
       page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
       if (preload) await page.addInitScript(preload)
       await page.goto(`${shell.origin}/shell/?chat=quiet${query}`)
-      await page.waitForSelector('.owner-requests-row [data-request-id], .owner-requests-row--aside', { timeout: 60000 })
+      await page.waitForSelector(`${SHOWN} .owner-requests-row [data-request-id]`, { timeout: 60000 })
       return await run(page)
     } finally { await context.close() }
   }
 }
 
-export const live = page => page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]')
-export const trace = page => page.locator('.owner-requests-row--aside:visible')
+export const live = page => page.locator(`${SHOWN} .owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]`)
+/** A mark of an ask outside its card ("Asked for approval"): none is ever drawn. */
+export const askedMark = page => page.locator('.owner-requests-row--aside:visible')
 export const precedingReply = page => page.evaluate(() => {
   const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
     .find(node => node.checkVisibility({ checkVisibilityCSS: true }))
@@ -32,24 +38,33 @@ export const precedingReply = page => page.evaluate(() => {
   while (previous && !previous.querySelector('.chat__text')) previous = previous.previousElementSibling
   return previous?.querySelector('.chat__text')?.textContent || null
 })
-// The block hears a blur on a zero-delay timer and only then arms its grace.
-// Under the installed clock, run that timer before any jump: a jump that ran
-// it would arm the grace from the jump's far side, so it would never expire.
-export const blurBlock = async page => {
-  await page.evaluate(() => document.activeElement.blur())
-  await page.clock.runFor(1)
+/** From now on, every frame: the open block (which DOM node, what it asks) and
+ * whether anything but its answer's footer line is drawn below it. */
+export const watchBlock = page => page.evaluate(() => {
+  const nodes = new Map()
+  const seen = window.blockSeen = { frames: 0, changes: [] }
+  const read = () => {
+    if (window.blockSeen !== seen) return
+    const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+      .find(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]'))
+    if (row && !nodes.has(row)) nodes.set(row, nodes.size + 1)
+    const below = row?.nextElementSibling
+    const state = row ? `${nodes.get(row)}:${[...row.querySelectorAll('[data-request-id]')].map(node => node.dataset.requestId).join(',')}${
+      !below || (below.matches('.chat__reply--foot') && !below.nextElementSibling) ? '' : ':not last'}` : 'gone'
+    seen.frames += 1
+    if (seen.changes.at(-1) !== state) seen.changes.push(state)
+    requestAnimationFrame(read)
+  }
+  read()
+})
+/** The block was drawn, then in no frame from the turn's start to its end, then drawn again asking `asks`. */
+export async function assertBlockSteppedAside(page, asks = 'r-tone') {
+  const seen = await page.evaluate(() => { const value = window.blockSeen; window.blockSeen = null; return value })
+  assert.deepEqual(seen.changes.map(state => state.replace(/^\d+:/, '')), [asks, 'gone', asks])
 }
-export async function assertFoldedHistory(page) {
-  const row = trace(page)
-  assert.equal(await row.locator('button').count(), 1, 'only a disclosure, no request actions')
-  assert.equal(await row.locator('button.chat__tool-header').getAttribute('aria-expanded'), 'false')
-  assert.equal(await row.locator('.owner-requests__trace-list').isVisible(), false)
+/** The block was one element, last in the chat, asking `asks`, in every frame. */
+export async function assertBlockStayed(page, asks = 'r-tone') {
+  const seen = await page.evaluate(() => { const value = window.blockSeen; window.blockSeen = null; return value })
+  assert.ok(seen.frames > 1, 'frames were read')
+  assert.deepEqual(seen.changes, [].concat(asks).map(list => `1:${list}`))
 }
-
-// The labels on the question trace lines: every trace carries its own
-// "Asked …" header with the question icon, even at a reply whose own ask
-// step line already shows (bare lines read as stray text), and one question leaves one trace, so one label.
-export const traceHeaders = page => page.evaluate(() => [...document.querySelectorAll('.owner-requests-row--aside .chat__tool-header')]
-  .filter(header => header.checkVisibility({ checkVisibilityCSS: true })
-    && /^Asked (a question|\d+ questions)$/.test(header.textContent.trim())
-    && header.querySelector('.chat__tool-icon')).length)

@@ -10,8 +10,8 @@ import { useWallet } from '../../components/SettingsView/useWallet.js'
 import { activityHistory } from '../creditsActivity.js'
 import { flush } from './componentHooksHarness.mjs'
 
-const debit = { id: 'debit', at: '2026-11-01T10:00:00Z', amount: '-5.00', description: 'Withdrawal debit' }
-const reversal = { ...debit, id: 'return', amount: '5.00', description: 'Returned to earnings' }
+const debit = { id: 'debit', at: '2026-11-01T10:00:00Z', bucket: 'earnings', amount: '-5.00', amount_micro: -5_000_000, description: 'Withdrawal debit' }
+const reversal = { ...debit, id: 'return', amount: '5.00', amount_micro: 5_000_000, description: 'Returned to earnings' }
 const receipt = /9\.80 BAM is on its way to your bank/
 const refusal = /A refused the withdrawal/
 const QUOTE = { payout_id: 'w-1', send_minor: 450, fee_minor: 50, quote_version: 1,
@@ -54,7 +54,7 @@ async function openCredits(t, initial = {}) {
       return answer({
         pairing, mode: 'customer',
         error: outage || server.failure === 'earnings' ? { code: '', message: 'Payouts timed out' } : null,
-        balance: outage || server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
+        balance: outage || server.failure === 'balance' ? null : { available: '2.00', available_micro: 2_000_000, currency },
         earnings: outage || server.failure === 'earnings' ? null : {
           withdrawal_unresolved: server.unresolved,
           withdraw_available: !server.quoted && !server.unresolved, earned: '5.00',
@@ -94,12 +94,50 @@ async function openCredits(t, initial = {}) {
   close = observer.subscribe(() => {})
   await flush()
   return {
-    server, withdraw: () => hook.result.current.confirmWithdrawal(terms),
+    client, server, withdraw: () => hook.result.current.confirmWithdrawal(terms),
     check: () => hook.result.current.checkWithdrawal(),
     render: () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(AccountCredits, { wallet: hook.result.current }))),
   }
 }
+
+test('a second visit opens with the last wallet, marked as updating, with every money control off', async t => {
+  let release
+  const { client, server, render } = await openCredits(t, { quoted: false })
+  assert.match(render(), /<button(?![^>]*disabled)[^>]*>Withdraw</)
+
+  const visit = () => {
+    const hook = renderHook(useWallet, { queryClient: client, active: true })
+    t.after(() => hook.unmount())
+    return () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(AccountCredits, { wallet: hook.result.current })))
+  }
+  server.holdRead = new Promise(resolve => { release = resolve })
+  const opening = visit()
+  await flush()
+  const meanwhile = opening()
+  assert.match(meanwhile, /credits-hero__count">2,000<[^]*>credits · updating…</)
+  assert.match(meanwhile, /<button[^>]*disabled[^>]*>Withdraw</)
+  assert.match(meanwhile, /<button[^>]*disabled[^>]*>Keep as credits</)
+  assert.doesNotMatch(meanwhile, /Add credits|Loading your credits/)
+  release()
+  await flush()
+  assert.doesNotMatch(opening(), /updating…/)
+  assert.match(opening(), /<button(?![^>]*disabled)[^>]*>Withdraw</)
+
+  // A read that fails ends with the reason, never with the old amounts, and
+  // the next visit has none to show either.
+  server.failure = 'summary'
+  const failing = visit()
+  await flush()
+  assert.match(failing(), /Your credits could not be read/)
+  assert.doesNotMatch(failing(), /2,000 credits/)
+  server.holdRead = new Promise(resolve => { release = resolve })
+  const after = visit()
+  assert.match(after(), /Loading your credits/)
+  release()
+  await flush()
+})
 
 for (const failure of ['earnings', 'outage', 'summary']) {
   test(`a failed withdrawal check keeps a read-only retry after ${failure} failure`, async t => {
@@ -108,7 +146,7 @@ for (const failure of ['earnings', 'outage', 'summary']) {
     server.failure = failure
     await check()
     const failed = render()
-    if (failure === 'earnings') assert.match(failed, /£2\.00 in credits available/)
+    if (failure === 'earnings') assert.match(failed, /credits-hero__count">2,000</)
     if (failure === 'outage') assert.match(failed, /Balance unavailable/)
     if (failure === 'summary') assert.match(failed, /Your credits could not be read/)
     assert.match(failed, /could not check your withdrawal status/)

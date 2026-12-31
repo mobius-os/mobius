@@ -16,16 +16,9 @@ globalThis.sessionStorage = {
   removeItem: key => values.delete(key),
 }
 
-const vite = await createSsrRenderServer({
-  noExternal: ['dompurify'],
-  plugins: [{
-    name: 'dompurify-ssr-passthrough', enforce: 'pre',
-    resolveId: id => id === 'dompurify' ? '\0dompurify-passthrough' : null,
-    load: id => id === '\0dompurify-passthrough' ? 'export default { sanitize: value => String(value) }' : null,
-  }],
-})
+const vite = await createSsrRenderServer()
 after(() => vite.close())
-const { AnsweredBlock, AsideTrace, MessageApprovalRecord } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { AnsweredBlock, MessageApprovalRecord } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 const { isAnswerRecord, isMessageApproval, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
@@ -37,7 +30,7 @@ beforeEach(() => { values.clear(); _resetDisclosureStateForTests() })
 const regionsAsked = { id: 'r-regions', kind: 'question', prompt: 'Which regions?', multiple: true,
   options: [{ id: '0', label: 'EU' }, { id: '1', label: 'US' }, { id: '2', label: 'APAC' }] }
 
-test('an answer leaves the block read-only with no duplicate unanswered trace', () => {
+test('an answer leaves the block read-only with nothing about what it left open', () => {
   const html = renderToStaticMarkup(createElement(AnsweredBlock, {
     answers: [
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['EU', 'US'], chosen: ['0', '1'], text: 'and APAC soon', asked: regionsAsked },
@@ -53,7 +46,6 @@ test('an answer leaves the block read-only with no duplicate unanswered trace', 
   assert.match(html, /owner-requests__opt--dim[^"]*"[\s\S]*APAC/)
   assert.match(html, /<textarea[^>]*readOnly=""[^>]*>and APAC soon<\/textarea>|<textarea[^>]*readonly=""[^>]*>and APAC soon<\/textarea>/i)
   assert.match(html, />Approval</)
-  // Unanswered prompts are represented by their one saved-origin trace, not duplicated in this answer card.
   assert.doesNotMatch(html, /more asked, not answered here/)
   assert.doesNotMatch(html, /What is it called\?/)
   // The block's own foot as sent: the same Submitted button, disabled, so
@@ -114,9 +106,19 @@ test('an approval the owner gave in a message they typed shows its action and th
   assert.equal(isMessageApproval(record), true)
   assert.equal(isMessageApproval({ ...record, continuation_reason: 'question_answer' }), false)
   const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: record.owner_answers }))
+  assert.match(html, /data-tool-kind="approved"/)
   assert.match(html, /You approved: Merge example\/project#7 at aaaaaaa/)
   assert.match(html, /hidden="">In your message: \u201cYes, merge it once the review is all clear\.\u201d/)
   assert.doesNotMatch(html, /qcard|aria-checked|textarea|owner-requests__foot|Submitted|You answered/)
+})
+
+test('words that settled a card show the option they chose, so a typed no never reads as a yes', () => {
+  const html = renderToStaticMarkup(createElement(MessageApprovalRecord, { chatId: 'chat-1', rowKey: 'k', answers: [
+    { key: 'publish-notes', kind: 'approval', prompt: 'Publish the notes?', selected: ['Not now'], text: '\u201cno, leave it\u201d' },
+  ] }))
+  assert.match(html, /You answered \u201cNot now\u201d: Publish the notes\?/)
+  assert.match(html, /data-tool-kind="ask"/)
+  assert.doesNotMatch(html, /You approved|data-tool-kind="approved"/)
 })
 
 test('leave to change Möbius from a typed message is shown as this chat only, not as an approval', () => {
@@ -211,21 +213,8 @@ test('the owner_input tool row expands to what the agent asked', () => {
   assert.doesNotMatch(opened, /<textarea|<input|role="radio"/, 'read-only: the panel is where it is answered')
 })
 
-test('a request closed without an answer uses the same quiet trace, not an empty block', () => {
-  const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
-  // Its record draws nothing where it was closed; its trace stands for it.
+test('a request closed without an answer draws no card', () => {
   assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [] })), '')
-  const render = () => renderToStaticMarkup(createElement(AsideTrace, {
-    chatId: 'old', rowKey: 'mark', asked: [closed, { ...closed, id: 'r-tone' }],
-  }))
-  assert.match(render(), /aria-expanded="false"[\s\S]*trace-list" hidden/)
-  persistDisclosureOpen('old', 'mark', true)
-  const trace = render()
-  assert.match(trace, /aria-expanded="true"/)
-  assert.doesNotMatch(trace, /trace-list" hidden/)
-  assert.match(trace, /What is it called\?/)
-  assert.equal((trace.match(/<li title="What is it called\?"/g) || []).length, 2)
-  assert.doesNotMatch(trace, /<input|<textarea|qcard|Submitted/)
 })
 
 test('a refused attempt and a recorded answer stay distinct live and on compact reload', () => {

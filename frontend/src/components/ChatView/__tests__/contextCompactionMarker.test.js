@@ -15,7 +15,7 @@ test('a compaction shows live work until the next step arrives', { skip }, async
     const page = await context.newPage()
     const chat = '[data-chat-surface="painted"][data-chat-id="pin"]'
     const marker = page.locator(`${chat} .chat__context-compaction`)
-    const sweep = marker.locator('.chat__activity-label-sweep')
+    const sweep = marker.locator('.chat__label-sweep')
     const send = event => page.evaluate(value => window.turn.event(value), event)
     await page.goto(`${shell.origin}/shell/?chat=pin`)
     await page.waitForSelector(`${chat} [data-key="a7"]`, { timeout: 60000 })
@@ -29,6 +29,23 @@ test('a compaction shows live work until the next step arrives', { skip }, async
     assert.equal(await sweep.count(), 1, 'the label moves while it runs')
     assert.equal(await marker.locator('.chat__context-compaction-label').evaluate(node => getComputedStyle(node).fontSize), '11px',
       'at the size of the settled line, not of an activity row')
+    // It works for as long as the agent does, so it may only fade: opacity is
+    // drawn without the page's own thread, and text that never moves cannot
+    // double (owner report, 2026-07-17).
+    const slices = await sweep.locator('span').evaluateAll(nodes => {
+      const { x, y, width, height } = nodes[0].closest('.chat__context-compaction-label').getBoundingClientRect()
+      return nodes.map(node => {
+        const box = node.getBoundingClientRect()
+        const { offset, computedOffset, easing, composite, ...moved } = node.getAnimations()[0].effect.getKeyframes()[0]
+        return {
+          text: getComputedStyle(node, '::before').content,
+          over: [box.x - x, box.y - y, box.width - width, box.height - height].every(gap => Math.abs(gap) < 0.1),
+          animates: Object.keys(moved),
+        }
+      })
+    })
+    assert.ok(slices.length > 1)
+    for (const slice of slices) assert.deepEqual(slice, { text: '"Compacting context…"', over: true, animates: ['opacity'] })
     const { y, height } = await marker.boundingBox()
 
     await send({ type: 'context_compacted', provider: 'claude' })

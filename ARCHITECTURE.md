@@ -232,8 +232,8 @@ FastAPI app. `main.py` is the factory (CORS, rate limiting, routers, static serv
 | `deps.py` | FastAPI auth dependencies: `get_current_owner` (owner-only), `get_current_owner_or_app` (owner + app token), `get_principal`, `require_app_permission`, and `reject_cross_site` (CSRF) |
 | `compiler.py` | `compile_jsx()` — calls the Rolldown adapter to compile a JSX string into an ES module |
 | `providers.py` | `BaseProvider` adapters (`ClaudeProvider`, `CodexProvider`) + the `PROVIDERS` registry; identity/auth/env shaping for the SDK runners (`build_env`), and `get_skill_path()`. |
-| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message cuts Claude's thinking or writing but never a running tool (`_ResponseProgress`) |
-| `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer) |
+| `claude_sdk_runner.py` | Claude SDK turn runner; passes `cli_path="/usr/local/bin/claude"` so interactive chat and cron turns use the same pinned binary. A person's mid-turn message is read at once: it cuts Claude's thinking, writing or web call, and moves running commands and app tools to the background, where they finish and hold the turn open (`_ResponseProgress`, `NativeContinuationTracker`) |
+| `codex_sdk_runner.py` | Codex SDK turn runner (Thread/TurnHandle + steer). A person's message that a running command would hold up moves the reply to a new provider turn; the command keeps running (`ActiveCodexTurn.notifications`) |
 | `codex_appserver.py` | Small helper module: `codex_sdk_runner.py` imports its one surviving function, `_extract_bash_command`, which pulls the bash command string out of a shell tool item. The SDK runner does its own event/tool classification locally. |
 | `chat.py` | `run_chat()` background task: spawns the turn, publishes events, routes persistence through the actor |
 | `chat_writer.py` | Single-writer chat-persistence actor — one thread owns the DB session + a FIFO command queue; ALL transcript-row / `Chat.pending_messages` mutations route through it (do not write those records directly) |
@@ -720,7 +720,7 @@ installing Möbius.
 
 ## Chat scroll + steer contract
 
-**Owner-authoritative contract — v1.30 (2026-12-22).** This section is the
+**Owner-authoritative contract — v1.31 (2026-12-29).** This section is the
 canonical source of truth for how a chat scrolls and steers. When implementation,
 comments, and this contract disagree, the implementation/comments are the bug:
 fix behavior to match this contract. If a real case is unspecified or the desired
@@ -752,6 +752,22 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   stream. A viewport/keyboard change, foreground return, mount, or chat restoration
   must never create follow intent; a resize may only complete an already-armed
   live-send handoff when its responsive reservation reaches zero.
+  Open questions that arrive at the end of a reply while the view follows it, or
+  still holds a sent message at the top, are not part of the tail it follows
+  (v1.31). The reply's end keeps its place
+  above the composer in every frame, the questions wait below it, and the
+  question button (or the jump arrow, once their first prompt shows) goes to
+  them. Following otherwise goes on: the keyboard lifts the reply's end, a send
+  from there pins, and the next turn's output is followed. Reaching the physical
+  bottom, or choosing any other place, makes the questions part of the tail
+  again. A reader already at the questions, and a refused Submit, are unaffected.
+  Questions already open step aside while a turn runs and come back below its
+  reply when it ends, the same way (v1.31). The room they leave is held (R1), so the transcript never
+  gets shorter under the reader and nothing above them moves. Only when the
+  questions fill the view does it move, once, to the end of the conversation
+  above them, or it would be left empty. With the owner in
+  the middle of answering one, they stay for that whole turn, last in the chat:
+  then the reply is the tail and they wait below it.
 - **R1 — Stable latest-turn reservation.** Dynamic bottom spacer derives from the
   latest user row and the real tail geometry, independent of whether that row has
   already entered the viewport. It reserves exactly enough room for that row to
@@ -789,6 +805,18 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   addition; queued submission inherits neither question follow intent nor the
   keyboard ceiling. Content growth consumes the room and newer reader intent
   replaces the hold. Neither submission's temporary authority survives restore.
+  An answer sent from the owner-requests block keeps its place the way a sent
+  message keeps its pin (v1.31): Submit records where the first answered entry in
+  view is on screen (one wholly above the view is brought to the top), and the
+  reservation keeps that place reachable whichever mode is active, until a later
+  owner message follows it. A waiting row leaving the foot and a short reply
+  therefore leave room below instead of sliding the conversation down, and the
+  reply consumes that room. A hold on an answered entry stays on it in the
+  answers' record; it never moves with the questions still open. Open questions
+  stepping aside for a turn hold the conversation's place by the same rule
+  (v1.31): where the row being read is on screen stays reachable, so the turn's
+  output fills the room they left, and a hold on one of them moves to that row.
+  Neither room is restored after a reload.
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical
@@ -978,7 +1006,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   ownership gates: it renders only while the reader holds a position away from
   the physical tail, including after an upward move through reserved room. A fresh
   live-send reservation does not summon it while `PIN_USER_MSG` owns that expected
-  latest-turn location, including during R1's transient keyboard-close ceiling. It yields
+  latest-turn location, including during R1's transient keyboard-close ceiling. Nor
+  does the empty room held for open questions that stepped aside. It yields
   to a visible attention nudge, which navigates to the same tail with strictly
   more context.
 - **R5b — One keyboard geometry signal; reservation-responsive resize.** Shell alone
@@ -1105,6 +1134,7 @@ path means routing it through the same entries rather than inventing another rul
 | Viewport/keyboard changes | follow or anchor hold | same mode | Resize reservation to the visible scroll box, then reapply the physical tail or exact anchor; never create or retire follow |
 | Chat exits/backgrounds/returns | any | `ANCHOR_AT` | Restore exact saved anchor |
 | In-message question Submit begins | any | transient card-addressed `ANCHOR_AT` over the prior mode | Hold the exact submitted question until response activity or newer reader intent |
+| Owner-requests block Submit | any | tail readers `FOLLOW_BOTTOM` (at once at the physical bottom, else from the reply's first content); others keep their hold | None at Submit: the answered entry's place stays reachable (R1) and the reply consumes the room |
 | Same running turn accepts a question answer | transient question anchor over any prior mode | same transient anchor; same active assistant row | None; acceptance alone does not move through blank tail room |
 | First renderable activity after an accepted same-turn answer | transient question anchor over prior follow, with no newer reader scroll/location | prior `FOLLOW_BOTTOM`; same active assistant row | Resume the one physical live tail with the response commit |
 | First renderable activity after an accepted same-turn answer | transient question anchor over hold, or superseded submit intent | existing hold | None; resumed output grows below the reader |
@@ -1672,10 +1702,11 @@ scheduled agents; installable jobs such as Memory receive the non-secret system
 choices through their scoped `job-context`, then apply any explicit app-local
 override. Memory executes those choices through its own tool-free,
 temporary-directory text boundary because retrieval and consolidation must not
-gain coding tools or depend on another app. The optional Subagents app instead
-owns explicit, bounded Claude/Codex delegation from a live chat, including
-provider enable switches, recursion limits and read/write task scope. Installing
-or pausing Subagents therefore does not enable, disable or reconfigure Memory.
+gain coding tools or depend on another app. `providers.helper_agent_settings`
+instead holds the owner's choices for helpers, the bounded tasks an agent starts
+from a live chat with `spawn_agent`: one switch and default model per provider,
+set on that provider's page in Settings. Turning helpers off for a provider
+therefore does not enable, disable or reconfigure Memory.
 
 ### Provider switch (direct handover)
 
@@ -1810,10 +1841,10 @@ automatic retry) shows the same way, as does a short retry park once the
 continuation sweep gives up on it and leaves it to the owner's Resume, and
 a reword of a row already shown is shown at once. The owner's view is a projection of the open, shown rows
 (`owner_requests` on chat detail and `/runtime`, pushed whole as
-`owner_requests_changed`), drawn as one block inside the assistant message
-that ended the turn, above its footer, never saved; it steps aside into a
-folded line for the owner's chat message or a turn the owner did not start,
-and the requests still open return in a fresh block at that turn's end. The owner settles each request on its own by id and the
+`owner_requests_changed`), drawn as one block that always ends the
+conversation, below the reply being written and above only the current
+answer's footer line, never saved; it steps aside while a turn runs, unless
+the owner is answering, and comes back below the reply. The owner settles each request on its own by id and the
 revision shown (`POST /api/chats/{id}/input-requests/answers`, `.../{request
 id}/restart`, the sealed submit); one predicate, `offered`, guards every path,
 and each settlement that reaches the agent is one hidden continuation whose
@@ -2016,6 +2047,16 @@ invalid workspace value fails closed to a fresh empty workspace; retained
 active-destination keys can then restore the current chat or app through the
 normal navigation path. There is no parallel flat-tab persistence format.
 
+A project is a Möbius of its own, not a tab or the single-screen slot. While
+`workspace.project` names it, `paintedWorkspace` presents it as the one screen
+over whichever world is beneath, so no two projects, or a project and another
+item, are ever side by side; `OPEN_PROJECT` with a null id leaves it and shows
+that world unchanged. Every change is made to the workspace itself, never to its
+painted form. A project's chats open only inside it: every way to open a chat
+asks `showInProjectRef` first (`useNavigation.js`), a chat that joins a project
+while open here moves there, and the drawer lists none of them. An app's source
+(`app-source:<id>`) and a project's result remain ordinary tabs.
+
 The render path walks the projected leaves. Each visible chat pane owns its own
 retained `ChatView` surface and scroll controller. App frames remain in the
 global stable-id cache, so moving focus or resizing a pane does not reparent or
@@ -2039,11 +2080,22 @@ the clip, `aria-hidden` and the barrier, because it must keep its layout. None
 of them is a property its elements inherit (`visibility`, `pointer-events`,
 `user-select`, `inert`): toggling one of those on the page or a transcript
 restyles every element of every open chat in the first frame of the very gesture
-it serves. The barrier sets `inert` only once Tab is pressed. The browser skips
-the contents of a chat hidden this way, so observers in it report everything as
-out of view: code that acts on such a report ignores it while
-`ChatSurfaceHiddenContext` is true and measures again on return
-(`useViewReports`, `useOffscreenNudge`).
+it serves. The barrier sets `inert` only once a key reaches for them (Tab,
+Select all, find); find opened from the browser's own menu sends no key, so it
+still finds text behind the drawer or a dialog. The browser skips the contents
+of a chat hidden this way, so observers in it report everything as out of view:
+code that acts on such a report ignores it while `ChatSurfaceHiddenContext` is
+true and measures again on return (`useViewReports`, `useOffscreenNudge`).
+
+A gesture must not cost more as the chat grows. A dialog (`useDialogFocus`)
+therefore blocks what it covers the way the drawer does, and makes inert only
+what it leaves in view. Two kinds of style rule break this from anywhere in the
+stylesheet, because the browser applies them to every element under the parent
+of whatever was added or removed: a sibling rule whose left side names no class
+(`li + li`, `:not(.x) + .y`; write `li:not(:first-child)` or name it), and
+`:has()` on an ancestor of something each message has, or on one whose rule ends
+in no name (`.card:has(> .action) > *`; give the card a class).
+`gestureGrowth.test.js` compares a short chat with a long one.
 
 A chat open in both Standard and Builder has a `ChatView` mounted in each, and
 the hidden one is not updated. On a switch the copy leaving hands over what only
@@ -2298,7 +2350,7 @@ existing participant-answer contract. The owner's Möbius account (profile,
 sign-in email, deployments and credit), management of the owner's GitHub
 connection, and publishing or changing anything on GitHub or the Community
 Store under the owner's identity (Contribute's sends, updates, assignments,
-merges and replies, project pushes, Reviewer posts, Store listings, reviews
+merges and replies, project pushes, Store listings, reviews
 and install receipts) are refused to any bearer carrying a guest's lineage:
 the guest's session and the apps, services, agents and helpers it starts,
 whatever access the guest holds (`deps.require_account_owner`,

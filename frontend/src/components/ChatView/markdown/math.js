@@ -1,7 +1,29 @@
 import { useEffect, useState } from 'react'
+import { createRenderCache } from './renderCache.js'
 
+// Set together: a formula renders only once its sanitiser is here too.
 let katex = null
+let purify = null
 let katexPromise = null
+
+// KaTeX's MathML and SVG, which DOMPurify would otherwise strip, and no other
+// HTML. Review it when bumping KaTeX.
+const KATEX_PURIFY_CONFIG = {
+  ADD_TAGS: ['math', 'mrow', 'mn', 'mo', 'mi', 'mspace', 'msup', 'msub',
+             'msubsup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mstyle',
+             'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd',
+             'menclose', 'mpadded', 'mphantom', 'semantics', 'annotation',
+             'annotation-xml'],
+  ADD_ATTR: ['xmlns', 'display', 'encoding', 'columnalign', 'mathvariant',
+             'mathsize', 'stretchy', 'symmetric', 'lspace', 'rspace',
+             'rowalign', 'columnspacing', 'rowspacing', 'width', 'height',
+             'depth', 'voffset'],
+  FORCE_BODY: true,
+}
+
+// Remounting a saved answer, or re-rendering around a streaming reply, reuses
+// the finished formula.
+const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
 
 // Self-hosted under the stable alias the image links to the current KaTeX
 // version (Dockerfile), so a KaTeX bump never edits this URL.
@@ -28,14 +50,14 @@ export function loadKatexStylesheet(doc = globalThis.document) {
 }
 
 function loadKatex() {
-  if (katex) return Promise.resolve(katex)
+  if (katex) return Promise.resolve()
   if (!katexPromise) {
     // Hand out rendered math only once its stylesheet applies, so the first
     // formula never flashes as unstyled KaTeX markup.
-    katexPromise = Promise.all([import('katex'), loadKatexStylesheet()])
-      .then(([module]) => {
+    katexPromise = Promise.all([import('katex'), import('dompurify'), loadKatexStylesheet()])
+      .then(([module, purifier]) => {
+        purify = purifier.default
         katex = module.default || module
-        return katex
       })
       .catch(error => {
         katexPromise = null
@@ -45,32 +67,36 @@ function loadKatex() {
   return katexPromise
 }
 
-function renderMath(renderer, tex, displayMode) {
-  if (!renderer) return null
+function renderMath(tex, displayMode) {
+  if (!katex) return null
   try {
-    return renderer.renderToString(tex, { displayMode, throwOnError: false })
+    return safeMathHtml.read(`${displayMode}\0${tex}`, () => purify.sanitize(
+      katex.renderToString(tex, { displayMode, throwOnError: false }), KATEX_PURIFY_CONFIG,
+    ))
   } catch {
     return null
   }
 }
 
-/** Loads the single KaTeX module on first mathematical content. Plain chats,
- * setup, and the shell never pay its download, parse, or resident-memory cost. */
+/** Sanitised HTML for a formula, or null until KaTeX has loaded.
+ *
+ * KaTeX and its sanitiser load on the first mathematical content. Plain chats,
+ * setup, and the shell never pay their download, parse, or resident-memory cost. */
 export function useMathHtml(tex, displayMode) {
   const [rendered, setRendered] = useState(() => ({
     tex,
     displayMode,
-    html: renderMath(katex, tex, displayMode),
+    html: renderMath(tex, displayMode),
   }))
 
   useEffect(() => {
     let cancelled = false
-    loadKatex().then(renderer => {
+    loadKatex().then(() => {
       if (cancelled) return
       setRendered({
         tex,
         displayMode,
-        html: renderMath(renderer, tex, displayMode),
+        html: renderMath(tex, displayMode),
       })
     }).catch(() => {})
     return () => { cancelled = true }

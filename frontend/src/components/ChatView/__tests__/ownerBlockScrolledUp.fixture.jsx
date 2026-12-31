@@ -3,9 +3,8 @@
 // `window.turn`: more text, the chat's open requests changing on the stream,
 // and the turn's end, in the server's recorded order (ownerFakeServer.js).
 // `?carried=1` opens the chat with one request already
-// open from an earlier reply, which the owner's message that started the
-// running turn folded aside. `window.blockFrames` records, every frame, where
-// each block of open requests (live, answered record, folded line) is drawn.
+// open from an earlier reply. `window.blockFrames` records, every frame, where
+// each block of open requests (live, answered record) is drawn.
 // All content is invented.
 import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
 
@@ -47,15 +46,24 @@ const projection = () => ({ requests: open, hidden: false, block_run_id: blockRu
 // (`?carried=1`) starts the turn; otherwise it opens with the turn that the
 // owner's message started already running.
 const idle = params.get('idle') === '1'
-if (idle) chats[0].agent_settings_json = { model: 'test-model' }
+chats[0].agent_settings_json = { model: 'test-model' }
 if (!idle) messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 120000, content: 'Now write the summary section.' })
 let running = !idle
+// The server's runtime_revision: the id of the chat's latest run lifecycle
+// row, written at every start and close, so it only rises. The client keeps
+// the newest revision it has read and drops an older one.
+let runUpdates = 5
 chats[0].running = running
 let reply = 'Here is the summary section. ' + para
 
+// `?saved=1`: a read while the turn runs returns its reply as written so far, as
+// the server saves it.
+const read = () => (running && params.get('saved') === '1'
+  ? [...messages, { role: 'assistant', id: 'a-run', ts: now - 110000, blocks: [{ type: 'text', content: reply }] }]
+  : messages)
 const detail = () => ({
-  ...chats[0], running, messages, offset: 0, total: messages.length,
-  run_id: running ? 'a-run' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : 6,
+  ...chats[0], running, messages: read(), offset: 0, total: read().length,
+  run_id: running ? 'a-run' : null, run_status: running ? 'running' : null, runtime_revision: runUpdates,
   active_assistant_message_id: running ? 'a-run' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId, owner_requests_version: requestsVersion,
 })
@@ -97,6 +105,7 @@ window.turn = {
         blockRunId = 'a-run'
         requestsVersion += 1
         running = false
+        runUpdates += 1
         chats[0].running = false
         chats[0].updated_at = new Date().toISOString()
       },
@@ -118,6 +127,7 @@ window.fetch = async (input, options = {}) => {
 async function serve(path, options) {
   if (path === `/api/chats/${CHAT}/messages` && options.method === 'POST') {
     running = true
+    runUpdates += 1
     chats[0].running = true
     return json({}, 202)
   }
@@ -142,6 +152,7 @@ async function serve(path, options) {
     open = open.filter(entry => !ids.has(entry.id))
     requestsVersion += 1
     running = true
+    runUpdates += 1
     chats[0].running = true
     chats[0].updated_at = new Date().toISOString()
     await replayAnswerCommit({ chatId: CHAT, runId: 'a-run', projection, system: system.send })
@@ -158,7 +169,7 @@ async function serve(path, options) {
 localStorage.setItem('token', 'fixture-token')
 
 // Every frame from `start()` until `stop()`: each block of open requests (the
-// live block, an answered record, a folded line), where it is in the list and
+// live block, an answered record), where it is in the list and
 // whether any of it is inside the scroller's view, with the scroll position.
 window.blockFrames = {
   frames: [],

@@ -5,40 +5,20 @@
 // pointer, rather than read from the CSS text.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { packedStyles } from '../../../lib/__tests__/servedPages.mjs'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const STYLES = [
-  'index.css',
-  'components/ChatView/QuestionCard.css',
-  'components/ChatView/OwnerRequestsPanel.css',
-  'components/ChatView/SecureInputCard.css',
-  'components/ChatView/SideQuestionCard.css',
-]
 const { skip, launch } = await findChromium('the card action size test')
-let browser, css, viteCache
+let browser, css
 
 before(async () => {
   if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'card-action-vite-'))
-  const vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  try {
-    const sheets = await Promise.all(STYLES.map(file => vite.ssrLoadModule(`/src/${file}?inline`)))
-    css = sheets.map(sheet => sheet.default).join('\n')
-  } finally {
-    await vite.close()
-  }
+  css = await packedStyles('/src/components/ChatView/__tests__/cardActionSize.fixture.js')
   browser = await launch()
 })
 
 after(async () => {
   await browser?.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true })
 })
 
 // One card of each kind, each action alone at the end of its row, in a

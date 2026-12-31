@@ -721,6 +721,8 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					retained.push(mutation);
 				}
 				const merged = [...byName.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+				box.value = merged;
+				if (belongsToInstance(current) && current.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq > requestMarker.seq) return;
 				store.put({
 					key,
 					prefix,
@@ -729,9 +731,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					entries: merged,
 					complete: true,
 					mutations: retained,
+					walk: requestMarker,
 					updatedAt: Date.now()
 				});
-				box.value = merged;
 			};
 		});
 	}
@@ -812,7 +814,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		const rnd = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
 		return ++_verSeq + "-" + rnd;
 	}
-	function cachePut(path, data, kind = "json", contentType = null, ver = nextVer(), serverVersion = void 0) {
+	function cachePut(path, data, kind = "json", contentType = null, ver = nextVer(), serverVersion = void 0, walk = null) {
 		return withStore(CACHE_STORE, "readwrite", (store) => {
 			const put = (prior) => store.put({
 				key: cacheKey(path),
@@ -824,6 +826,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				contentType,
 				present: data !== null,
 				ver,
+				walk,
 				serverVersion: serverVersion === void 0 ? prior?.serverVersion || null : serverVersion || null,
 				ts: Date.now()
 			});
@@ -833,6 +836,32 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			}
 			const existing = store.get(cacheKey(path));
 			existing.onsuccess = () => put(existing.result || null);
+		});
+	}
+	function nextReadMarker() {
+		return {
+			runtimeId: listingRuntimeId,
+			seq: ++listingMutationSeq,
+			at: Date.now()
+		};
+	}
+	function cacheRefreshVersion(path, expectedVer, serverVersion, marker) {
+		if (expectedVer == null) return Promise.resolve(false);
+		return withStore(CACHE_STORE, "readwrite", (store, box) => {
+			box.value = false;
+			const get = store.get(cacheKey(path));
+			get.onsuccess = () => {
+				const current = get.result;
+				if (!current || current.ver !== expectedVer) return;
+				store.put({
+					...current,
+					ver: nextVer(),
+					walk: marker,
+					serverVersion: serverVersion || null,
+					ts: Date.now()
+				});
+				box.value = true;
+			};
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
@@ -1391,23 +1420,19 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				});
 			}
 		};
-		const requestMarker = {
-			runtimeId: listingRuntimeId,
-			seq: listingMutationSeq,
-			at: Date.now()
-		};
-		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
-		const server = await listServer(norm, options);
+		const requestMarker = nextReadMarker();
 		let complete = false;
 		let source = "derived";
 		let updatedAt = null;
+		const cacheVersionsAtStart = new Map((options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]));
+		const server = await listServer(norm, options);
+		const pendingOps = server === null ? [] : await listOps();
+		const stored = server === null ? null : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
 		if (server !== null) {
 			for (const e of server) byName.set(e.name, e);
 			complete = true;
 			source = "server";
 			updatedAt = Date.now();
-			const pendingOps = await listOps();
-			const stored = await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
 			if (stored) {
 				const authoritative = new Map(byName);
 				byName.clear();
@@ -1420,8 +1445,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				await Promise.all(batch.map(async (entry) => {
 					await withPathLock(entry.path, async () => {
 						if (pendingPaths.has(entry.path)) return;
-						if (((await cacheGet(entry.path))?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
-						await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json");
+						const current = await cacheGet(entry.path);
+						if (!(current?.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq < requestMarker.seq) && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
+						await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json", nextVer(), current?.kind === "json" && sameJson(current.data, entry.content) ? current.serverVersion ?? null : null, requestMarker);
 					}).catch(() => {});
 				}));
 			}
@@ -1479,6 +1505,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		withPathLock(path, async () => {
 			if (await hasPendingWrite(path)) return;
 			let refreshed;
+			const marker = nextReadMarker();
 			try {
 				refreshed = await fetchValueWithVersion(path, kind, true);
 			} catch (e) {
@@ -1488,10 +1515,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			if (await hasPendingWrite(path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
-				await cacheConfirmVersion(path, prev.ver, version);
+				await cacheRefreshVersion(path, prev.ver, version, marker);
 				return;
 			}
-			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version);
+			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version ?? null, marker);
 			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
@@ -1504,9 +1531,10 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			return finalizeRead(await effectiveValue(path, cached.data), kind, cached.contentType, path);
 		}
 		if (onlineNow()) try {
+			const marker = nextReadMarker();
 			const { value: data, version } = await fetchValueWithVersion(path, kind, true);
 			const ct = kind === "blob" ? data instanceof Blob ? data.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, data, kind, ct, nextVer(), version);
+			await cachePut(path, data, kind, ct, nextVer(), version ?? null, marker);
 			return finalizeRead(await effectiveValue(path, data), kind, ct, path);
 		} catch (e) {}
 		return finalizeRead(await effectiveValue(path, null), kind, null, path);
@@ -1756,6 +1784,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	async function getWithVersion(path, kind = "json") {
 		return withPathLock(path, async () => {
+			const marker = nextReadMarker();
 			const hasIdb = await hasIndexedDb();
 			if (!hasIdb && bridgeCall) return bridgeCall("getWithVersion", [path, kind]);
 			if (!onlineNow()) {
@@ -1779,7 +1808,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				version
 			};
 			const ct = kind === "blob" ? value instanceof Blob ? value.type : null : kind === "text" ? "text/plain;charset=utf-8" : null;
-			await cachePut(path, value, kind, ct, nextVer(), version);
+			await cachePut(path, value, kind, ct, nextVer(), version ?? null, marker);
 			return {
 				value: finalizeRead(value, kind, ct, path),
 				version
@@ -2376,7 +2405,7 @@ const EMBED_NS = "moebius:chat-embed:";
 const EMBED_INIT = EMBED_NS + "init";
 const EMBED_GUIDANCE = EMBED_NS + "guidance";
 const EMBED_DESKTOP = EMBED_NS + "desktop";
-const PROJECT_CHAT_EMBED_ID = "project-guest";
+const SHELL_CHAT_EMBED_IDS = ["project-guest", "received-chat"];
 const SHELL_DESKTOP_MEDIA = "(min-width: 1024px)";
 const EMBED_READY = EMBED_NS + "ready";
 const EMBED_MESSAGE_SENT = EMBED_NS + "message-sent";
@@ -2687,10 +2716,11 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		if (!res.ok) throw new Error(`window.mobius.chat: authorize failed (${res.status})`);
 		const data = await res.json();
 		if (!data || typeof data.capability !== "string") throw new Error("window.mobius.chat: authorize failed (missing capability)");
+		embedUrls.granted?.(data);
 		return data.capability;
 	}
 	async function revokeEmbed(chatId, instanceId) {
-		if (!chatId || !instanceId) return;
+		if (!chatId || !instanceId || !embedUrls.sessions) return;
 		try {
 			await appChatFetch(embedUrls.sessions(chatId, instanceId), { method: "DELETE" });
 		} catch (e) {}
@@ -2825,7 +2855,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 		const scopeValue = hasOwn(opts, "scope") && opts.scope != null ? String(opts.scope).trim() : "";
 		const controlsOn = opts.controls === true || opts.controls !== false && !!scopeValue;
 		let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`;
-		const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === "function" ? window.matchMedia(SHELL_DESKTOP_MEDIA) : null;
+		const desktopMedia = SHELL_CHAT_EMBED_IDS.includes(appId) && typeof window.matchMedia === "function" ? window.matchMedia(SHELL_DESKTOP_MEDIA) : null;
 		let hasAuthorizedOnce = false;
 		let authorizationHandoff = null;
 		const { emit, on: onEvent } = makeEmbedEmitter();
@@ -3058,6 +3088,7 @@ function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS }) {
 					if (guidance) msg.guidance = guidance;
 					if (desktopMedia) msg.desktop = desktopMedia.matches;
 					if (opts.focus === true) msg.focus = true;
+					if (typeof opts.viewerHandle === "string" && opts.viewerHandle) msg.viewerHandle = opts.viewerHandle;
 					targetFrame.contentWindow.postMessage(msg, "*");
 				},
 				onAttemptError: (error) => {
@@ -5370,8 +5401,9 @@ function cleanText(value, maximum = 256) {
 /** Host-mediated Projects access for opaque mini-app frames.
 *
 * The shell attributes every request to the exact AppCanvas window and only
-* exposes projects created from that app's own installed templates. Pages can
-* additionally add its own eligible builder output through the attributed host. Apps never
+* exposes projects created from that app's own installed templates. An app that
+* declares `contributes.creations` can also add its own eligible items to
+* Projects through the attributed host. Apps never
 * receive the owner's bearer token or arbitrary project filesystem access.
 */
 function makeProjects() {

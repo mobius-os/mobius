@@ -37,6 +37,7 @@ export default function ContinuationCard({ msg, chatId }) {
     model_capacity: 'Model available again',
     goal_handoff: 'Continuing toward the Goal',
     goal_settlement: 'The Goal was still open',
+    question_closed: 'Nobody is left who could answer its question',
     helper_answer: 'The parent agent answered this helper’s question — continuing',
   }[reason] || (!manual ? 'Interrupted work recovered' : null)
 

@@ -3,24 +3,57 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { renderHook } from '../hooks/__tests__/react-hook-shim.mjs'
 import useAppIntentNavigation from '../../Shell/useAppIntentNavigation.js'
+import { openInternalLink } from '../internalLink.js'
 
 const read = relative => readFileSync(new URL(relative, import.meta.url), 'utf8')
 
-test('chat markdown intercepts only actionable unmodified shell-root clicks', () => {
+test('a chat markdown link opens in place, and in a new tab when the shell has no place for it', () => {
   const source = read('../markdown/InlineContent.jsx')
-  const clickHandler = source.slice(source.indexOf('onClick={(event) => {'))
 
-  // Which clicks count as plain is pinned by behaviour in internalLink.test.js.
-  assert.match(clickHandler, /!isPlainLeftClick\(event\)/)
-  assert.match(clickHandler, /new URL\(href, window\.location\.href\)/)
-  assert.match(clickHandler, /url\.origin === location\.origin/)
-  assert.match(clickHandler, /\^\\\/shell\\\/\?\$\/\.test\(url\.pathname\)/)
-  assert.match(clickHandler, /url\.searchParams\.has\('app'\)/)
-  assert.match(clickHandler, /url\.searchParams\.has\('chat'\)/)
-  assert.match(clickHandler, /event\.preventDefault\(\)/)
-  assert.match(clickHandler, /onInternalNav\(url\)/)
+  // Which clicks are taken over is pinned by behaviour in internalLink.test.js.
+  assert.match(source, /onClick=\{event => openInternalLink\(event, href, onInternalNav\)\}/)
   assert.match(source, /target="_blank"/)
   assert.match(source, /rel="noopener noreferrer"/)
+})
+
+// A link that is taken over but never opened looks dead: no page, no message.
+test('every place a link names is opened when the click is taken over', async () => {
+  const opened = []
+  const { result } = renderHook(useAppIntentNavigation, {
+    appsRef: { current: [{ id: 42, slug: 'pages' }] },
+    refreshApps: async () => [],
+    notifyShell: () => {},
+    setAppIntents: () => {},
+    navToRef: { current: (...args) => opened.push(args) },
+    requestComposer: () => {},
+    openSettingsSection: section => opened.push(['settings', section]),
+    openProjectTarget: id => { if (id) opened.push(['project', id]) },
+    openSharedChatsRef: { current: () => opened.push(['shared']) },
+    openFileTarget: ({ filePath, line }) => opened.push(['file', filePath, line]),
+  })
+  const places = [
+    ['/shell/?app=pages', ['canvas', { appId: 42 }]],
+    ['/shell/?chat=c1', ['chat', { chatId: 'c1' }]],
+    ['/chat/c1', ['chat', { chatId: 'c1' }]],
+    ['/shell/?settings=github', ['settings', 'github']],
+    ['/shell/?project=garden', ['project', 'garden']],
+    ['/shell/?project=garden&result=site', ['artifact', { projectId: 'garden', artifactId: 'site' }]],
+    ['/shell/?projects=1', ['projects']],
+    ['/shell/?drawer=shared', ['shared']],
+    ['/shell/?file=%2Fdata%2Freport.md&line=12', ['file', '/data/report.md', 12]],
+  ]
+  const priorWindow = globalThis.window
+  globalThis.window = { location: new URL('https://mobius.test/shell/?chat=current') }
+  try {
+    for (const [href, place] of places) {
+      const click = { button: 0, preventDefault() {} }
+      assert.equal(openInternalLink(click, href, result.current.handleChatInternalNav), true, href)
+      await Promise.resolve()
+      assert.deepEqual(opened.splice(0), [place], href)
+    }
+  } finally {
+    globalThis.window = priorWindow
+  }
 })
 
 test('shell intent callbacks keep identity while navTo changes per render', async () => {
@@ -106,7 +139,7 @@ test('shell resolves raw deep-link app targets through the intent rail', () => {
   assert.match(intentNavigation, /findAppForOpenTarget\(updatedApps, target\)/)
   assert.match(intentNavigation, /navToRef\.current\('canvas'/)
   assert.match(intentNavigation, /\}, \[refreshApps, notifyShell\]\)/)
-  assert.match(intentNavigation, /\}, \[openAppWithIntent, openSettingsSection, requestComposer\]\)/)
+  assert.match(intentNavigation, /\}, \[openAppWithIntent, openSettingsSection, openShellTarget, requestComposer\]\)/)
   assert.match(shell, /if \(Number\.isFinite\(deepLink\.appId\)\)/)
   assert.match(shell, /navigationEpochRef\.current === startedAtEpoch/)
   const numericBoot = shell.slice(

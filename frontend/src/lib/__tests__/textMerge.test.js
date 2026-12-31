@@ -91,6 +91,17 @@ test('random edits always merge back to a text containing both sides when apart'
   }
 })
 
+test('two edits to a file of very many short lines are both kept', () => {
+  const lines = Array.from({ length: 200_000 }, (_, i) => `row ${i}\n`)
+  const text = lines.join('')
+  const merged = mergeText(text, text.replace('row 5\n', 'mine\n'), `${text}theirs\n`)
+  assert.deepEqual(merged.clashes, [])
+  assert.equal(merged.text, `${text.replace('row 5\n', 'mine\n')}theirs\n`)
+  // All of it replaced by one side, and added to by both at one place.
+  assert.equal(mergeText('a\nb\n', `${text}b\n`, 'a\nc\n').text, `${text}c\n`)
+  assert.equal(mergeText('a\n', `a\n${text}`, 'a\ntheirs\n', { keepBothAdditions: true }).text, `a\ntheirs\n${text}`)
+})
+
 test('a caret stays beside the same words when the text around it changes', () => {
   const at = marked => [marked.replace('|', ''), marked.indexOf('|')]
   for (const [why, before, after] of [

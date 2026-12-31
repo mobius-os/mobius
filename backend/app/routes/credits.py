@@ -29,8 +29,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app import app_consent, credits_client, credits_confirmations, models
+from app.config import get_settings
 from app.database import get_db
 from app.deps import (
   app_manages_credits,
@@ -45,6 +47,8 @@ from app.deps import (
   spend_credits_targets,
   stable_creator_can_be_paid,
 )
+from app.provider_usage import provider_allowance_changed
+from app.providers import mobius_account_changed
 
 router = APIRouter(
   prefix="/api/identity/credits",
@@ -167,13 +171,23 @@ def read_credits_purchase_terms(_owner: models.Owner = Depends(get_credits_reade
   return _credits(credits_client.purchase_terms)
 
 
+def _credits_added() -> None:
+  """Credits also pay for Möbius models, whose held readings are now old.
+  Call on the event loop: open screens are told to read again."""
+  mobius_account_changed()
+  provider_allowance_changed("mobius", get_settings().data_dir)
+
+
 @router.get("/topups/{topup_id}")
-def read_credits_topup(
+async def read_credits_topup(
   topup_id: str,
   _owner: models.Owner = Depends(get_credits_reader),
 ):
   """A purchase's state. Reading it after Stripe's page confirms payment."""
-  return _credits(credits_client.read_topup, topup_id)
+  topup = await run_in_threadpool(_credits, credits_client.read_topup, topup_id)
+  if topup.get("status") == "paid":
+    _credits_added()
+  return topup
 
 
 @router.get("/transactions")
@@ -466,11 +480,17 @@ def _quote(seller: str, priced_app: str, action: str,
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
-  is asked to pay for it: an action the seller never priced (or switched off),
-  a price that cannot be read, or a price above what the app agreed to pay.
+  is asked to pay for it: a service whose credits only pay for Möbius models,
+  an action the seller never priced (or switched off), a price that cannot be
+  read, or a price above what the app agreed to pay.
   A ``listing_id`` is read at the service, and a creator the paying app's
   grant does not name is refused before the owner is asked.
   """
+  if not credits_client.creators_can_be_paid(pairing):
+    raise HTTPException(403, {
+      "code": "creator_market_disabled",
+      "message": "Credits only pay for Möbius models for now. Apps can't charge yet.",
+    })
   binding = None
   if listing_id is not None:
     match, binding = credits_client.listing_for_pay(listing_id, priced_app, action, pairing=pairing)
@@ -525,12 +545,17 @@ def read_credits_charge_receipt(
 # App callers on the original paths must supply the same complete terms.
 @router.post("/v2/payouts/convert")
 @router.post("/convert")
-def convert_credits_earnings(
+async def convert_credits_earnings(
   body: _PayoutRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Keep cleared earnings as credits."""
-  return _credits(credits_client.convert_earnings, body.pairing, body.amount_micro)
+  try:
+    return await run_in_threadpool(
+      _credits, credits_client.convert_earnings, body.pairing, body.amount_micro)
+  finally:
+    # Earnings may have become credits even when the answer is lost.
+    _credits_added()
 
 
 @router.post("/payouts/quote")

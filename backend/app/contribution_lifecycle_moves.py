@@ -33,10 +33,10 @@ def _update_sent(record: dict) -> bool:
   return _states(record).get("update") in UPDATE_IN_FLIGHT
 
 
-def claim(before: dict, route: str = "claim") -> Move:
+def claim(before: dict) -> Move:
   """Send was pressed: the record is claimed. Nothing is public yet, so a refusal is the owner's."""
   kind = "SEND_UPDATE_CONFIRMED" if facts_of(before)["is_update"] else "SEND_CONFIRMED"
-  return Move(route, (_event(kind, "owner"),), proven=False)
+  return Move("claim", (_event(kind, "owner"),), proven=False)
 
 
 def resume_restored(before: dict) -> Move:
@@ -118,21 +118,3 @@ def ready_released(before: dict, after: dict) -> Move:
   """GitHub still shows a draft: a record that said open goes back to draft."""
   back = (before.get("status"), after.get("status")) == ("open", "draft")
   return Move("ready_released", (_event("MARKED_DRAFT", "github"),) if back else ())
-
-
-def land_started() -> Move:
-  """The legacy `landing` word is an open PR to the engine: no event, the word is the route's."""
-  return Move("land_started")
-
-
-def land_released() -> Move:
-  return Move("land_released")
-
-
-def land_settled() -> Move:
-  """A stack lands by fast-forward onto the branch its first PR targets.
-
-  Nothing that builds this move has read the repository's default branch (the landing route checked it before
-  it pushed; the journal it settles from names only a branch), so the base is not claimed to be it. The tables
-  read an unknown base as the default, and the next GitHub read says if it was not."""
-  return Move("land_settled", (_event("MERGED", "github", base_is_default=None),))

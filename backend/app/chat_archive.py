@@ -21,8 +21,11 @@ Ordinary turns, failed or held Goals, agents, helpers, waits, and app activity
 do not archive a chat.
 """
 
+import asyncio
+
 from app import drawer_pins, models
 from app.broadcast import get_system_broadcast
+from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 from sqlalchemy import Text, cast
 from sqlalchemy.orm import Session
@@ -144,30 +147,37 @@ def stage_file_after_goal_completion(db: Session, chat_id: str) -> None:
   stage_file_when_finished(chat)
 
 
-def archive_finished_chats(db: Session) -> list[str]:
+def _marked_chat_ids() -> list[str]:
+  with SessionLocal() as db:
+    return [row.id for row in db.query(models.Chat.id).filter(
+      models.Chat.deleted_at.is_(None),
+      models.Chat.archived_at.is_(None),
+      cast(models.Chat.agent_settings_json, Text).contains(FILE_WHEN_FINISHED),
+    )]
+
+
+async def archive_finished_chats() -> list[str]:
   """File every marked chat that has finished; the rest wait for a later sweep.
 
-  Runs on the event loop without awaiting, so no turn can start between a
-  chat's check and its commit.
+  Finding the marked chats reads every chat, so that runs in a worker thread.
   """
-  marked = [row.id for row in db.query(models.Chat.id).filter(
-    models.Chat.deleted_at.is_(None),
-    models.Chat.archived_at.is_(None),
-    cast(models.Chat.agent_settings_json, Text).contains(FILE_WHEN_FINISHED),
-  )]
-  filed = []
-  for chat_id in marked:
+  marked = await asyncio.to_thread(_marked_chat_ids)
+  return [chat_id for chat_id in marked if _archive_if_finished(chat_id)]
+
+
+def _archive_if_finished(chat_id: str) -> bool:
+  """Runs on the event loop without awaiting, so no turn can start between the
+  check and the commit."""
+  with SessionLocal() as db:
     with drawer_pins.serialized_write():
-      db.expire_all()
       chat = db.get(models.Chat, chat_id)
       if (chat is None or chat.deleted_at is not None or not is_marked(chat)
           or not _is_finished(db, chat)):
-        continue
+        return False
       _stage_archived(chat)
       db.commit()
     publish_archive_changed(chat)
-    filed.append(chat_id)
-  return filed
+  return True
 
 
 def _is_finished(db: Session, chat: models.Chat) -> bool:

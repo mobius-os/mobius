@@ -24,7 +24,7 @@ export function ProjectFileDiff({ query, changed, dirty, layout = 'unified', lab
   const hunkHeader = hunk => gapHeader(hunk, open)
   return <div className="project-file-diff">
     {dirty && <p role="status">Showing saved changes. Your unsaved draft is preserved in Code.</p>}
-    {!changed ? <p>No saved changes against HEAD.</p> : query.isPending ? <p role="status">Loading diff…</p> : query.isError ? <div role="alert"><p>Could not load this diff.</p><Button size="sm" variant="outline" onClick={() => query.refetch()}>Retry diff</Button></div> : query.data?.binary ? <p>Binary file changed. Open Preview to inspect the saved file.</p> : file ? (layout === 'split' ? <SplitDiff file={file} labels={labels} hunkHeader={hunkHeader} /> : <DiffView file={file} hunkHeader={hunkHeader} />) : <p>No text diff available.</p>}
+    {!changed ? <p>No saved changes against HEAD.</p> : query.isPending ? <p role="status">Loading diff…</p> : query.isError ? <div role="alert"><p>Could not load this diff.</p><Button size="sm" variant="outline" onClick={() => query.refetch()}>Try again</Button></div> : query.data?.binary ? <p>Binary file changed. Open Preview to inspect the saved file.</p> : file ? (layout === 'split' ? <SplitDiff file={file} labels={labels} hunkHeader={hunkHeader} /> : <DiffView file={file} hunkHeader={hunkHeader} />) : <p>No text diff available.</p>}
     {query.data?.truncated && <p>Diff truncated for this large file.</p>}
   </div>
 }

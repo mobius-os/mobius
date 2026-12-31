@@ -870,14 +870,13 @@ def test_chat_list_projects_summaries_without_hydrating_transcripts(
   assert created.status_code == 200
 
   hydrated_chat_ids = []
-  drawer_selects = []
+  statements = []
 
   def on_load(chat, _context):
     hydrated_chat_ids.append(chat.id)
 
-  def capture_sql(_conn, _cursor, statement, parameters, _context, _many):
-    if "FROM chats" in statement:
-      drawer_selects.append((statement, parameters))
+  def capture_sql(_conn, _cursor, statement, _parameters, _context, _many):
+    statements.append(statement)
 
   event.listen(models.Chat, "load", on_load)
   event.listen(db.get_bind(), "before_cursor_execute", capture_sql)
@@ -893,19 +892,8 @@ def test_chat_list_projects_summaries_without_hydrating_transcripts(
   assert hydrated_chat_ids == [], (
     "the drawer list must not instantiate Chat objects and decode messages"
   )
-  drawer_query, drawer_parameters = next(
-    (statement, parameters) for statement, parameters in drawer_selects
-    if "ORDER BY" in statement and "chats.has_messages" in statement
-  )
-  assert "chats.messages AS" not in drawer_query, (
-    "the drawer list must not read the transcript blob"
-  )
-  plan = db.connection().exec_driver_sql(
-    f"EXPLAIN QUERY PLAN {drawer_query}", drawer_parameters,
-  ).fetchall()
-  assert any("COVERING INDEX ix_chats_drawer_v2" in row[-1] for row in plan), (
-    "every drawer column must come from ix_chats_drawer_v2; SQLite stores the "
-    "transcript inline, so reading the chat row walks its whole history"
+  assert not any("chat_messages" in statement for statement in statements), (
+    "the drawer list must not read any transcript"
   )
 
 

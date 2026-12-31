@@ -12,6 +12,9 @@ export const SETTINGS_SECTIONS = Object.freeze([
   'background-agents',
   // Colors and layout, and "Let the agent change Möbius itself".
   'customization',
+  // Whole sub-pages: Agents and apps › Devices (paired devices, and who
+  // can use this Möbius), and Shared Möbius inside it (below).
+  'devices',
   'github',
   // Accounts › Google: Gmail, Calendar and Drive (connection_managers).
   'google',
@@ -22,6 +25,7 @@ export const SETTINGS_SECTIONS = Object.freeze([
   // trial and Möbius models).
   'mobius-account',
   'mobius-models',
+  'shared-mobius',
   // Möbius's own updates. Apps ask `runtimeFeatures.settingsUpdates` first.
   'updates',
 ])
@@ -31,6 +35,8 @@ export function settingsSectionPage(section) {
   if (section === 'mobius-account') return 'mobius-account'
   if (section === 'mobius-models') return 'mobius'
   if (section === 'keys') return 'keys'
+  if (section === 'devices') return 'devices'
+  if (section === 'shared-mobius') return 'shared-mobius'
   return null
 }
 

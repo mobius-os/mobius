@@ -22,6 +22,7 @@ import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
 import Button from '../ui/Button.jsx'
 import GeneralMemorySwitch from './GeneralMemorySwitch.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
+import PersonRow, { PeopleList, presenceLine } from './PersonRow.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
 import { isNotePath } from './notes/notesModel.js'
@@ -179,23 +180,14 @@ function ConfirmRow({ Icon, title, ask, sub, action, busyLabel, onConfirm }) {
   </>
 }
 
-function initials(name) { return String(name || '?').replace(/^@/, '').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() }
-
 // A member's read-only view of who is in the project, and the way to leave it,
 // which asks first.
 function MemberPeople({ people, onLeave = null }) {
   return <>
-    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <div className="settings-list">
-      {people.map(person => (
-        <div key={person.id} className="settings-item settings-item--icon-row">
-          <span className="settings-item__icon settings-item__icon--round" aria-hidden="true">{initials(person.display_name)}</span>
-          <span className="settings-item__body">
-            <span className="settings-item__title">{person.you ? `${person.display_name} · You` : person.display_name}</span>
-            <span className="settings-item__sub">{`${person.role === 'owner' ? 'Owner' : 'Member'}${person.online ? ' · online' : ''}`}</span>
-          </span>
-        </div>
-      ))}
-    </div>}
+    {people.length === 0 ? <p className="settings-message">Only you so far.</p> : <PeopleList label="People with access">
+      {people.map(person => <PersonRow key={person.id} name={person.display_name} you={person.you}
+        line={presenceLine(person)} online={person.online} role={person.role === 'owner' ? 'Owner' : 'Member'} />)}
+    </PeopleList>}
     {onLeave && <Group title="Leave">
       <Row Icon={LogOut} title="Leave project" sub="You’ll need a new invitation to come back.">
         <Button variant="outline" color="danger" size="sm" className="settings__btn settings__btn--sm" onClick={onLeave}>Leave</Button>

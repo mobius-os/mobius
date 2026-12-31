@@ -46,6 +46,7 @@ test('unknown fields added by the identity service are ignored at every level', 
     balance: { available_units: 5_000_000 },
     trial: { state: 'active' },
     retention: { notice: available.retention.notice },
+    credits: null,
   })
   assert.deepEqual(parseAgentAccess({ ...signedOut, hint: 'sign in' }), signedOut)
 })
@@ -110,8 +111,78 @@ test('used-up credit is called out instead of showing a zero balance', () => {
     [mobiusAccountQueries.identity.key, linked],
     [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 } }],
     [['auth', 'providers', 'status'], { mobius: { available: true } }],
-  ])
-  assert.match(html, /No credit/)
+  ], { onOpenCredits: () => {} })
+  assert.match(html, /Out of credits/)
+  // This gateway sends no `credits`: buying some would not run a model.
+  assert.match(html, /Ask your Möbius provider to add more/)
+  assert.doesNotMatch(html, /Add credits|buy more/)
+})
+
+test('models show the one credit balance and their prices in credits, never dollars', () => {
+  const credits = { usd_per_credit: 0.5, model_only_micro: 2_400_000, model_only_expires_at: null, bought_micro: 5_000_000, owed_micro: 0 }
+  const page = (changes, props = {}) => render([
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, credits, ...changes }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ], props)
+  const held = page({}, { onOpenCredits: () => {} })
+  assert.match(held, />7,400 credits</)
+  assert.match(held, /Includes 2,400 free credits for Möbius models\./)
+  assert.match(held, />Add credits<\/button>/)
+  // Credits bought before the free trial is started already pay for models.
+  const bought = { ...credits, model_only_micro: 0 }
+  const both = page({ trial: { state: 'ready' }, credits: bought }, { onOpenCredits: () => {} })
+  assert.match(both, />5,000 credits</)
+  assert.match(both, />Add credits<\/button>/)
+  assert.match(both, /Get 4,000 free credits</)
+  assert.doesNotMatch(both, /to start using/)
+  const fresh = page({ trial: { state: 'ready' }, credits: { ...bought, bought_micro: 0 } }, { onOpenCredits: () => {} })
+  assert.match(fresh, /Start with 4,000 free credits</)
+  assert.doesNotMatch(fresh, /used all your credits|>Add credits</)
+  const spent = page({ credits: { ...credits, model_only_micro: 0, bought_micro: 0 } }, { onOpenCredits: () => {} })
+  assert.match(spent, /used all your credits/)
+  assert.match(spent, />Add credits<\/button>/)
+  // Where credits cannot be bought, the page says where they can.
+  const none = { credits: { ...credits, model_only_micro: 0, bought_micro: 0 } }
+  const elsewhere = page(none, { creditsSummary: { mode: 'unpaired' } })
+  // Until the wallet is read, nobody knows whether they can be bought here.
+  assert.doesNotMatch(page(none), /buy more/)
+  assert.match(elsewhere, /You can buy more from a Möbius started on mobius\.you\./)
+  assert.doesNotMatch(elsewhere, />Add credits</)
+  assert.doesNotMatch(held + spent, /\$/)
+
+  // The wallet, read after the gateway, already has what was just bought.
+  const wallet = { mode: 'customer', payouts_url: 'https://www.mobius.you/payouts', balance: { available_micro: 15_000_000 }, read_at: Date.now() + 60_000 }
+  assert.match(page({ credits: bought }, { creditsSummary: wallet }), />15,000 credits</)
+
+  // Bought credits that cannot be spent, as during a dispute, are never offered for models.
+  const stuck = page({ credits: { ...bought, bought_unusable: true } }, { onOpenCredits: () => {} })
+  assert.match(stuck, />0 credits</)
+  assert.match(stuck, /5,000 credits you bought can’t be spent right now\./)
+  assert.match(stuck, />See credits<\/button>/)
+  assert.doesNotMatch(stuck, />5,000 credits<|used all your credits|>Add credits</)
+  const freeLeft = page({ credits: { ...credits, bought_unusable: true } })
+  assert.match(freeLeft, />2,400 credits</)
+  assert.match(freeLeft, /Includes 2,400 free credits for Möbius models\. 5,000 credits you bought can’t be spent right now\./)
+
+  // A dispute that holds all of them leaves none to count: they were not used up.
+  const allHeld = { ...bought, bought_micro: 0, on_hold: true }
+  const heldPage = page({ credits: allHeld }, { onOpenCredits: () => {} })
+  assert.match(heldPage, /Credits you bought are on hold after a disputed or refunded payment\./)
+  assert.match(heldPage, />See credits<\/button>/)
+  assert.doesNotMatch(heldPage, /used all your credits|Out of credits|>Add credits</)
+  assert.match(page({ credits: { ...allHeld, model_only_micro: 2_400_000 } }), />2,400 credits<.*Includes 2,400 free credits for Möbius models\. Credits you bought are on hold/)
+})
+
+test('a balance that could not be read is never shown as used up', () => {
+  const html = render([
+    [mobiusAccountQueries.identity.key, linked],
+    [mobiusAccountQueries.agent.key, { ...available, trial: { state: 'expired' }, balance: { available_units: 0 }, credits: { unreadable: true } }],
+    [['auth', 'providers', 'status'], { mobius: { available: true } }],
+  ], { onOpenCredits: () => {} })
+  assert.match(html, /Your balance could not be read just now\./)
+  assert.match(html, />Try again<\/button>/)
+  assert.doesNotMatch(html, /run out|Out of credits|used all|\$0/)
 })
 
 test('the picker switch shows provider status, so a change made elsewhere shows here too', () => {

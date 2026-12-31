@@ -65,7 +65,9 @@ def goal_identity_for_run_start(db, chat_id, message):
     DEPENDENCY_RESULT_MESSAGE_KIND,
   )
   message = message or {}
-  content = str(message.get("content") or "")
+  # Only the owner's own words are commands; a guest's row never is.
+  from app.chat_authors import command_text
+  content = command_text(message)
   objective = goal_objective(content)
   if objective is not None:
     return objective, uuid.uuid4().hex
@@ -147,6 +149,7 @@ def queued_continuation_root(
     helper_answer_question_id,
     product_result_run_token,
   )
+  from app.owner_input import QUESTION_CLOSED_REASON
 
   if message.get("kind") == DEPENDENCY_RESULT_MESSAGE_KIND:
     from app.goal_dependencies import dependency_result_row
@@ -184,7 +187,7 @@ def queued_continuation_root(
     return physical_result_id if kind == WAIT_RESULT_MESSAGE_KIND else None
   query = db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
   if kind == WAIT_RESULT_MESSAGE_KIND or (
-    kind == "continuation" and message.get("continuation_reason") == "question_answer"
+    kind == "continuation" and message.get("continuation_reason") in {"question_answer", QUESTION_CLOSED_REASON}
   ):
     source = query.filter(models.ChatRun.id == source_work_id).first()
   elif kind == DELEGATION_RESULT_MESSAGE_KIND:

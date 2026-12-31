@@ -45,7 +45,7 @@ export function currentChatAnnouncement({ turnActive, hasPendingQuestion, chatHa
   if (chatHandoff === 'automatic') return 'Waiting. This chat will continue automatically.'
   if (recoveryStatus) return recoveryStatus
   if (goal?.status === 'paused' && goal.pause_reason === 'deferred') return 'On hold. Continue this work whenever you choose.'
-  if (goal?.status === 'paused') return `${goalStatusLabel(goal)}. Resume is available.`
+  if (goal?.status === 'paused') return `${goalStatusLabel(goal)}.${goal.handoff?.kind === 'owner_input' ? '' : ' Resume is available.'}`
   // Terminal Goal outcomes belong to their transcript receipt, not the next request.
   return hasAnswer ? 'Response ready.' : ''
 }

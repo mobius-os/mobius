@@ -54,6 +54,12 @@ test('current owner card and automatic wake take precedence over retained histor
   assert.equal(currentChatAnnouncement({ goal: held, recoveryStatus: 'Connection lost.' }), 'Connection lost.')
 })
 
+test('a Goal waiting on someone else is announced without offering Resume', () => {
+  const goal = { ...held, pause_reason: null, handoff: { kind: 'owner_input', waiting_for: [{ role: 'guest', handle: '@alice' }] } }
+  assert.equal(currentChatAnnouncement({ goal, hasAnswer: true }), 'Waiting for @alice.')
+  assert.equal(currentChatAnnouncement({ goal: { ...goal, handoff: { kind: 'none' } } }), 'Interrupted. Resume is available.')
+})
+
 test('an existing recovery surface owns continuation after a live turn settles', () => {
   for (const turnActive of [true, false]) {
     assert.equal(goalContinuationHandoff(held, { turnActive, hasPendingResume: true, chatHandoff: 'recovery' }), null)

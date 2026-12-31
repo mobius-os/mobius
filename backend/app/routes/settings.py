@@ -296,6 +296,7 @@ def get_settings_view(
     "background_agents": providers.background_agent_settings(
       data_dir, provider
     ),
+    "helper_agents": providers.helper_agent_settings(data_dir),
     "skills_enabled": providers.skills_enabled(data_dir),
     "claude_compact_window": providers.claude_compact_window(data_dir),
     "claude_version": _format_cli_version(_cli_version("claude")),
@@ -307,9 +308,13 @@ def get_settings_view(
 @settings_router.get("/provider-usage/{provider_id}")
 async def get_provider_usage(
   provider_id: str,
+  refresh: bool = False,
   principal: Principal = Depends(get_owner_principal),
 ) -> dict:
   """Returns one connected provider's current plan allowance windows.
+
+  `refresh` is the owner asking now: it skips the longer hold of an idle
+  provider, never the short one that keeps many readers on one probe.
 
   Möbius's allowance is the owner's own account credit, so a shared-browser
   guest never reads it, as with the balance in providers/status."""
@@ -317,10 +322,10 @@ async def get_provider_usage(
     raise HTTPException(status_code=404, detail="Unknown provider.")
   if provider_id == "mobius":
     require_account_owner(principal)
-  return await provider_usage.read_provider_usage(
-    provider_id,
-    get_app_settings().data_dir,
-  )
+  data_dir = get_app_settings().data_dir
+  if refresh:
+    provider_usage.provider_usage_due(provider_id, data_dir)
+  return await provider_usage.read_provider_usage(provider_id, data_dir)
 
 
 class RedeemResetBody(BaseModel):
@@ -478,6 +483,7 @@ def update_settings(
     body.skills_enabled is not None
     or sets_compact_window
     or body.background_agents is not None
+    or body.helper_agents is not None
     or body.agent_settings is not None
   ):
     data_dir = get_app_settings().data_dir
@@ -510,6 +516,13 @@ def update_settings(
           _background_agents_payload(body.background_agents),
           existing_providers,
         )
+      if body.helper_agents is not None:
+        rows = dict(current.get("helper_agents") or {})
+        for provider, choice in body.helper_agents.items():
+          rows[provider] = {
+            **rows.get(provider, {}), **choice.model_dump(exclude_unset=True),
+          }
+        current["helper_agents"] = rows
       return current
 
     if not providers.update_agent_settings(data_dir, merge_settings):
@@ -617,8 +630,7 @@ def update_model_prefs(
   # Two saves in flight (two Settings pages, the picker modal) must each apply
   # to the other's result. SQLite's BEGIN IMMEDIATE takes the write lock
   # before the read, so this read-modify-write cannot interleave; the commit
-  # ends the request's previous implicit transaction first, as in
-  # reviewer_automation.
+  # ends the request's previous implicit transaction first.
   db.commit()
   db.execute(text("BEGIN IMMEDIATE"))
   db.refresh(owner)

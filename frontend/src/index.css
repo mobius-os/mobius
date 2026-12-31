@@ -3,6 +3,12 @@
    --radius-full, --color-ring, --switch-* resolve natively
    (the SDK is built for Tailwind v4). */
 @import "tailwindcss";
+/* Tailwind takes class names from every file it finds: not from tests, whose
+   names and text would ship as styles, nor from public/, whose pages do not load
+   this sheet. */
+@source not "./**/*.test.js";
+@source not "./**/*.hooktest.js";
+@source not "../public";
 /* SDK CSS imported here (not from main.jsx) so Tailwind v4
    processes its @theme blocks as part of the same input chain.
    Importing as a JS module kept the SDK CSS outside Tailwind's
@@ -624,10 +630,6 @@ textarea:focus-visible {
      lines. Decorative, so not held to the 3:1 of a control's outline. */
   --sidebar-edge: color-mix(in srgb, var(--text) 7%, var(--bg));
   --shell-divider: color-mix(in srgb, var(--text) 5%, var(--bg));
-  /* The pigment of a lifted surface's soft exterior shadow. A shadow is
-     darker than the page: on a dark page a light pigment reads as a
-     white-grey glow, so dark mode casts black, like --lift above. */
-  --lift-shadow-tone: rgb(0 0 0);
 }
 /* Asked for more contrast, the shell dividers return to the theme's border. */
 @media (prefers-contrast: more) {
@@ -640,7 +642,6 @@ textarea:focus-visible {
   --surface-rim: var(--surface-rim-light);
   --lift-edge: inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
-  --lift-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
 }
 
 /* Your own message bubble: a raised --surface-2 bubble with --text, clearly

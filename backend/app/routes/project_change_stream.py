@@ -86,7 +86,7 @@ def _origin_allowed(websocket: WebSocket) -> bool:
 def _page(token: str, project_id: str, after: int | None) -> tuple[str, dict]:
   """(person key, page) for a token still allowed on the project; raises
   ``HTTPException`` when it is not."""
-  from app.routes.projects import _presence_actor, _project_for, change_page
+  from app.routes.projects import _presence_actor, _project_for, change_page, joined_at
   # Agent keys never open a WebSocket (``AgentKeyScope``), but that
   # middleware reads only the header and ``?token=``, never this hello. A
   # project room key is the owner's bearer narrowed only by that allow-list,
@@ -96,7 +96,7 @@ def _page(token: str, project_id: str, after: int | None) -> tuple[str, dict]:
   with SessionLocal() as db:
     principal = resolve_project_principal(token, db)
     project = _project_for(db, project_id, principal, "viewer")
-    return _presence_actor(principal), change_page(db, project, after)
+    return _presence_actor(principal), change_page(db, project, after, joined_at(db, principal))
 
 
 @router.websocket("/{project_id}/changes/stream")

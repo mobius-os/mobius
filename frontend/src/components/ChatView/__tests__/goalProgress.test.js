@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { advanceChatRunSignal, chatRunSignalDelta, EMPTY_CHAT_RUN_SIGNAL } from '../../../lib/chatRunSignal.js'
+import { runtimeReadMergesQueue } from '../embeddedSystemStream.js'
 import { chatDetailCacheValue, shouldRefetchTranscriptForRuntime } from '../../../lib/chatDetailCache.js'
 import { chatPath } from '../../../api/client.js'
 import {
@@ -447,6 +448,7 @@ function runtimeRefreshHarness(owner, server, overrides = {}) {
     queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
     goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
     hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },
+    runtimeReadMergesQueue, sharedQueueRef: { current: false },
     fetchMessages: (...args) => owner.state.fetchMessages(...args),
     commitRuntimeSnapshot: noop, updateChatRuntimeCache: noop, onRuntimeSettledIdle: noop,
     setActiveAssistantMessageId: noop, setRecoveryRunId: noop, setContinuationWait: noop,
@@ -607,6 +609,16 @@ test('foreign card is purple Waiting rather than local owner-input attention', (
   assert.equal(goalStatusLabel(waiting), 'Waiting')
   const history = [{ ...dependency, disposition: 'delivered', outcome: { kind: 'answered' } }]
   assert.deepEqual(goalPresentationFromRuntime({ goal: { ...goal, dependency_history: history } }).dependency_history, history)
+})
+
+test('a Goal in a shared chat waits for the owner only when they may answer', () => {
+  const waiting = (...people) => normalizeGoalPresentation({ id: 'g', objective: 'Ship it', status: 'active',
+    handoff: { kind: 'owner_input', reason: 'saved_card', waiting_for: people } })
+  const [alice, bob] = ['@alice', '@bob'].map(handle => ({ role: 'guest', handle }))
+  const owner = { role: 'owner', handle: '@sam' }
+  assert.equal(goalStatusLabel(waiting(alice)), 'Waiting for @alice')
+  assert.equal(goalStatusLabel(waiting(alice, bob)), 'Waiting for @alice and @bob')
+  assert.equal(goalStatusLabel(waiting(owner, bob)), 'Waiting for you')
 })
 
 test('a Goal waiting only on muted questions says so quietly', () => {

@@ -2,19 +2,10 @@
 
 GitHub credential management, local source inspection, and the bounded
 read-only proxy live in ``routes/github_access.py``. This module owns the
-write-capable contribution boundary. A standalone Send consumes one
-prepared record, rechecks its reviewed branch/diff, pushes to the owner's
-fork, and creates the pull request. An explicitly enumerated stack Send
-validates every parent link and diff before publishing dedicated upstream
-stack branches in order; a matching stack Update advances already-open layers
-parent-first without bypassing the same complete-chain review boundary. Roots
-remain fast-forward-only, while a reviewed child may be restacked only under
-exact public-head and reviewed-parent leases.
-Both are available only when the connected owner can push there. A second
-explicitly confirmed stack action can atomically land a fully green chain on
-an unchanged, unprotected app branch; protected refs are never bypassed. An
-app-scoped github_access token may act only on records from its own storage;
-it cannot use either path as a general GitHub write proxy.
+write-capable contribution boundary. A Send consumes one prepared record,
+rechecks its reviewed branch/diff, pushes to the owner's fork, and creates the
+pull request. An app-scoped github_access token may act only on records from
+its own storage; it cannot use this as a general GitHub write proxy.
 """
 
 import asyncio
@@ -30,7 +21,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,7 +30,7 @@ from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from slowapi import Limiter
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.orm import Session, load_only, selectinload
@@ -61,6 +52,7 @@ from app import (
   models,
   owner_grants,
   pending_update,
+  pull_set_approval,
   settled,
   transcript_rows,
 )
@@ -77,8 +69,6 @@ from app.contribution_records import (
 from app.database import SessionLocal, get_db
 from app.github_checks import (
   _read_record_tolerant,
-  _read_record_bytes,
-  _record_from_bytes,
   _is_failing,
   _pr_ref,
   _active_pr_records,
@@ -104,8 +94,6 @@ from app.github_contribution_git import (
   _validate_repo_slug,
   _validate_branch,
   _authoritative_upstream_branch_sha,
-  _git_env,
-  _run_cmd,
   _assert_clean_worktree,
   _assert_coauthor_trailer,
   _connected_git_identity,
@@ -123,20 +111,20 @@ from app.github_contribution_git import (
   upstream_push_permission,
   _upstream_default_branch,
   _assert_upstream_push_permission,
-  _upstream_branch_sha,
-  _assert_upstream_branch_at,
-  _assert_unprotected_landing_target,
-  _assert_pr_checks_green,
   _assert_merges_with_upstream,
   fetch_upstream_head,
   _resolve_reviewed_commit,
   _assert_fresh,
+  PublicationTarget,
+  publication_target,
 )
 from app.net_utils import rate_limit_client
+from app.server_git import approved_account
 from app.storage_io import atomic_write
 from app.terminal_output import readable_output
 from app.github_contributions import (
   ContributionSubmitError,
+  publication_approval_sha256,
   RETIRED_CHAT_REVIEW_SUBMITTER,
   _CONTRIBUTION_ID,
   _require_github_access_principal,
@@ -169,14 +157,8 @@ from app.github_contributions import (
   stamped,
   _assert_publication_approval,
   confirmed_publication_records,
-  _stack_meta,
-  _validate_stack_records,
-  _claim_stack_records,
-  _claim_stack_landing,
-  _landing_journal,
-  _reconcile_stack_landing,
-  _mark_stack_land_failure,
-  _mark_stack_land_success,
+  RETIRED_STACK_MESSAGE,
+  in_retired_stack,
   _mark_submit_failure,
   _mark_submit_success,
   _mark_existing_pr_update_success,
@@ -188,8 +170,6 @@ from app.github_contributions import (
   _settle_personal_pr_ready,
   _release_personal_pr_ready,
   _note_personal_pr_ready_unconfirmed,
-  _mark_stack_submit_failure,
-  _stack_record_snapshots,
   _parse_pr_number,
   _reviewed_pr_labels,
   _apply_reviewed_pr_labels,
@@ -209,10 +189,7 @@ from app.github_contributions import (
   _inspect_owner_fork_default_branch,
   _sync_owner_fork,
   _submit_prepared_pr,
-  _preflight_prepared_stack,
-  _push_stack_tip_with_lease,
   _advance_merged_parent_successor,
-  _land_reviewed_stack,
 )
 from app.deps import (
   Principal,
@@ -563,7 +540,7 @@ def _personal_claim_owners(
   dict[str, _PersonalAttemptOwner],
   Callable[[dict, Path, bool, dict], None],
 ]:
-  """Build the one claim callback shared by single and stacked publications."""
+  """Build the claim callback that arms one publication's attempt receipt."""
   owners: dict[str, _PersonalAttemptOwner] = {}
 
   def own_claim(
@@ -633,6 +610,25 @@ def _assert_personal_publication_source(
   if owner.replay_phase() in _POST_PUSH_ATTEMPT_PHASES:
     return _assert_pending_equivalence_before_publication(record)
   return _publication_source_mode(record, _assert_pending_equivalence_preflight)
+
+
+def interrupted_attempt_phase(app_id: int, record: dict, action_input: dict) -> str | None:
+  """How far a send that stopped mid-way got, when sending ``action_input`` again resumes exactly it; else None.
+
+  What the route itself needs before it resumes: the record still holds the claim, and the server's signed receipt
+  names this record, action and choices. A finished or observed attempt has nothing left to send.
+  """
+  record_id = str(record.get("id") or "")
+  record_path, _ = _record_paths(app_id, record_id)
+  try:
+    receipt = _PersonalAttemptOwner(app_id=app_id, record_id=record_id, record_path=record_path, claimed=record,
+                                    action_input=action_input).receipt()
+  except ContributionSubmitError:  # the record no longer holds the claim it was sent under
+    return None
+  if (record.get("status") != "submitting" or receipt is None or receipt.get("observation_settlement") is not None
+      or receipt["phase"] in {"complete", _PROVEN_PREUPLOAD_REFUSAL}):
+    return None
+  return receipt["phase"]
 
 
 def _personal_resume_allowed(
@@ -967,11 +963,6 @@ def _retire_settled_attempt(owner: "_PersonalAttemptOwner") -> None:
                 owner.app_id, owner.record_id, exc_info=True)
 
 
-def _open_attempts(owners: dict) -> list["_PersonalAttemptOwner"]:
-  # Layers that already settled have no receipt and no outstanding effect.
-  return [owner for owner in owners.values() if _attempt_phase(owner) is not None]
-
-
 def _release_unpublished_attempts(owners: Iterable["_PersonalAttemptOwner"]) -> bool:
   """The one rule for retiring receipts on a failed publication.
 
@@ -997,7 +988,8 @@ def _known_publication_failure(
   PR's screenshots can be public while its receipt is still armed. Errors
   from later phases are raised with the push already witnessed and say so
   (for example, that the branch was pushed); they keep their own answer, and
-  their receipts are never released. The original code is kept as the cause,
+  their receipts are never released. An approval that ended keeps its own
+  words, because the owner's Stop did hold. The original code is kept as the cause,
   and its record patch (such as an uploaded image witness) for the retry.
   """
   if not any(
@@ -1006,19 +998,13 @@ def _known_publication_failure(
   ):
     return exc, None
   cause = exc.code or "unrecorded"
+  message = _PUBLICATION_UNCONFIRMED
+  if cause == "set_card_ended":  # raised by the card itself, so its reason holds; these phases precede the code push
+    message = f"{exc.message} The code was not sent. Only its screenshots may already be public."
   return ContributionSubmitError(
-    _PUBLICATION_UNCONFIRMED, status_code=503, code="publication_unconfirmed",
+    message, status_code=503, code="publication_unconfirmed",
     detail=f"Cause: {cause}. {exc.detail}".strip(), record_patch=exc.record_patch,
   ), cause
-
-
-def _log_open_attempt_outcomes(
-  owners: Iterable["_PersonalAttemptOwner"], **fields,
-) -> None:
-  # A layer that already settled logged its own outcome; never count it twice.
-  for owner in owners:
-    if _attempt_phase(owner) is not None:
-      _log_publication_outcome(owner, **fields)
 
 
 def _unexpected_publication_failure(
@@ -1136,18 +1122,6 @@ async def _retire_superseded_attempt(app_id: int, record_id: str) -> None:
       _remove_personal_attempt(app_id, record_id)
 
 
-def _assert_active_stack_attempts_current(
-  attempt_owners: dict[str, _PersonalAttemptOwner],
-) -> None:
-  for owner in attempt_owners.values():
-    try:
-      current = _read_record(owner.record_path)
-    except HTTPException:
-      owner.assert_current()
-      continue
-    if current.get("status") == "submitting":
-      owner.assert_current()
-
 _GITHUB_REPO = re.compile(
   r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
 )
@@ -1157,16 +1131,6 @@ _SUBMIT_TIMEOUT = 90
 _PUSH_RETRIES = 3
 _PUSH_RETRY_BASE_SECONDS = 0.5
 _PREPARED_PR_ACTIONS = frozenset(("pr", "pr_update"))
-
-class ContributionStackSubmitRequest(BaseModel):
-  record_ids: list[str]
-  publication_stage: Literal["draft", "ready"] = "draft"
-  # The frozen records the owner confirmed, one per record id, including the
-  # chain's public and deferred context. Publication refuses missing or
-  # changed records before its first write (confirmed_publication_records);
-  # the field is optional only so a missing one is a plain 400, not a 422.
-  expected_records: list[dict] | None = None
-
 
 class ContributionSubmitBody(BaseModel):
   # The one-click grant: when true a successful submit stamps the
@@ -1183,6 +1147,9 @@ class ContributionSubmitBody(BaseModel):
   # The frozen record the owner confirmed. Publication refuses a missing or
   # changed proposal before its first write (confirmed_publication_records).
   expected_record: dict | None = None
+  # The owner's live set card in the calling conversation that lists this
+  # prepared pull request (pull_set_approval.require_push_approved).
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ContributionUpdateBody(BaseModel):
@@ -1190,6 +1157,8 @@ class ContributionUpdateBody(BaseModel):
   # provenance as first publication.
   submitter: Literal["contribute-update-button"] = "contribute-update-button"
   expected_record: dict | None = None
+  # As on ContributionSubmitBody: the set card covering the pull request updated.
+  set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _assert_confirmed_publication(
@@ -1199,7 +1168,6 @@ def _assert_confirmed_publication(
   expected_nonce: str | None,
   record_ids: list[str],
   confirmed: dict[str, dict],
-  stack: bool,
   phase_actions: frozenset[str],
   submitter: str,
 ) -> None:
@@ -1208,11 +1176,6 @@ def _assert_confirmed_publication(
   ``phase_actions`` and ``submitter`` are exactly the values the caller's
   claim uses, so a refusal certifies the same write phase it would claim.
   """
-  if stack and not 2 <= len(record_ids) <= 12:
-    raise HTTPException(
-      status_code=400,
-      detail="Choose one complete PR stack of 2 to 12 unique records.",
-    )
   _recheck_submit_app(db, app_id, expected_nonce)
   db.close()
   records = [
@@ -1220,7 +1183,7 @@ def _assert_confirmed_publication(
     for record_id in record_ids
   ]
   _assert_publication_approval(
-    app_id=app_id, records=records, expected=confirmed, stack=stack,
+    app_id=app_id, records=records, expected=confirmed,
     phase_actions=phase_actions, submitter=submitter,
   )
 
@@ -1241,7 +1204,7 @@ class ContributionStageBody(BaseModel):
   text. For an open PR, omitted text copies GitHub's current text while an
   explicit title or description is reviewed as the desired replacement.
   ``base_sha`` overrides the accepted base (normally the merge base with the
-  target's freshly fetched default branch; a stack layer uses its parent).
+  target's freshly fetched default branch).
   ``chat_id`` names the source conversation the work belongs to when a helper
   stages it; it defaults to the calling chat.
   """
@@ -1378,14 +1341,130 @@ class AutopilotToggleBody(BaseModel):
   picks: contribution_choices.Picks | None = None
 
 
-class ContributionStackLandRequest(BaseModel):
-  record_ids: list[str]
-
-
 class ContributionReadyBody(BaseModel):
   # The public head shown by the owner-facing confirmation. The server also
   # derives it independently from the durable reviewed record and GitHub.
   expected_head_sha: str
+
+
+class PublishApproval(BaseModel):
+  """What one owner approval of a publication covers, beside the app and record.
+
+  The app's confirm sheet mints it as ``publish``; a chat's publish card mints
+  it as ``chat_publish`` for that chat only. The route rebuilds it from its own
+  request (``publish_approval``), so preview, mint and spend cannot drift.
+  ``approval_sha256`` is publication_approval_sha256 of the confirmed record:
+  target, branch, base, head, diff, title, description, labels, screenshots
+  and update target. A Ready has no confirmed record in its body, so it
+  binds the record as it stands and its own exact head.
+  """
+  model_config = ConfigDict(extra="forbid")
+  operation: Literal["submit", "ready", "update_existing"]
+  approval_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+  # Draft or ready for review, and whether follow-ups start: a new pull request's choices only.
+  publication_stage: Literal["draft", "ready"] | None = None
+  autopilot: bool = False
+  # Where a new pull request goes, as the owner was shown it (git_ops.PublicationTarget).
+  to_target: bool | None = None
+  base_branch: str | None = None
+  expected_head_sha: str | None = None
+  # The connected GitHub account the owner approved; each public write checks it again.
+  account_id: str = Field(min_length=1)
+  chat_id: str | None = None
+
+
+def publish_approval(
+  operation: str, confirmed: object, *, account_id: str, chat_id: str | None = None,
+  publication_stage: str | None = None, autopilot: bool = False, expected_head_sha: str | None = None,
+  target: PublicationTarget | None = None,
+) -> PublishApproval:
+  """The one binding a publication approval and its route agree on."""
+  return PublishApproval(
+    operation=operation, approval_sha256=publication_approval_sha256(confirmed),
+    publication_stage=publication_stage if operation == "submit" else None,
+    autopilot=autopilot if operation == "submit" else False,
+    to_target=target.to_target if target else None, base_branch=target.base_branch if target else None,
+    expected_head_sha=expected_head_sha if operation == "ready" else None,
+    account_id=account_id, chat_id=chat_id)
+
+
+def publish_action(principal: Principal) -> str | None:
+  """The approval this caller spends to publish, chosen from the caller and never the request.
+
+  The owner's own session spends none. An app token spends the app's sheet
+  (``publish``); anything else, the publish card its own chat's owner ticked
+  (``chat_publish``), which consume_owner_grant refuses to a helper, an app
+  token an agent minted, or a run of another chat.
+  """
+  if owner_grants.is_owner_hands(principal):
+    return None
+  return "publish" if principal.app_id is not None else "chat_publish"
+
+
+def _spend_publish_approval(
+  db: Session, principal: Principal, app_id: int, record_id: str, operation: str, confirmed: object,
+  **choices,
+) -> None:
+  """Spend the owner's approval for exactly this publication, or refuse 403 owner_grant_required.
+
+  Called at the start of the request, before anything is cleaned up, claimed
+  or sent, so a request refused later has burned it and needs a fresh tick;
+  and holds the request to the approved account, whose token every command of
+  it then uses. The owner's own session spends nothing and is held to none.
+  """
+  action = publish_action(principal)
+  account = github_auth.connected_account() if action else None
+  approved_account.set(account)
+  if action is None:
+    return
+  owner_grants.consume_owner_grant(db, principal, app_id, action, publish_approval(
+    operation, confirmed, account_id=account[0] if account else "-",
+    chat_id=principal.chat_id if action == "chat_publish" else None, **choices,
+  ), record_id=record_id)
+
+
+async def _accept_set_card(
+  db: Session, principal: Principal, card_id: str, app_id: int, record_id: str, confirmed: dict,
+) -> Callable[[], None]:
+  """Take a live set card as the owner's approval of exactly this publication, in place of its own tick, or refuse.
+
+  Checked on the frozen record the claim is bound to, before anything is sent. The request is then held to the
+  account the owner approved, whose token every command of it uses, as _spend_publish_approval does. Returns the
+  check of the card to repeat right before each public write.
+  """
+  covered = await pull_set_approval.require_push_approved(
+    db, principal, card_id, app_id=app_id, record_id=record_id, record=confirmed)
+  account = github_auth.connected_account()
+  if account is None or account[0] != covered["actor_id"]:
+    raise HTTPException(status_code=403, detail=pull_set_approval.ACCOUNT_CHANGED)
+  approved_account.set(account)
+  return pull_set_approval.push_recheck(
+    principal.chat_id, card_id, app_id=app_id, record_id=record_id, record=confirmed)
+
+
+async def submit_target(record: dict) -> PublicationTarget:
+  """Where sending this prepared record opens its pull request, read from GitHub, or a refusal before anything is spent."""
+  plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
+  try:
+    repo = _validate_repo_slug(plan.get("repo") or record.get("repo"))
+    login = str((github_auth.read_state() or {}).get("login") or "")
+    target = await asyncio.to_thread(publication_target, repo, login)
+  except (ContributionSubmitError, OSError, subprocess.SubprocessError) as exc:
+    message = exc.message if isinstance(exc, ContributionSubmitError) else "GitHub could not be asked."
+    raise HTTPException(409, f"{message} Nothing was sent.") from exc
+  if target is None:
+    raise HTTPException(409, f"GitHub did not say where a pull request on {repo} would go. Try again. Nothing was sent.")
+  return target
+
+
+class AssignReviewApproval(ContributionAssignReviewBody):
+  """An assignment the owner confirmed: the request and the account "yourself" means."""
+  account_id: str = Field(min_length=1)
+
+
+ASSIGN_REVIEW_APPS_ONLY = (
+  "Assigning a pull request is done with Assign in Contribute, which asks you to confirm it in Möbius. "
+  "An agent cannot assign one; to ask someone to review, use the request-review card. Nothing was changed.")
 
 
 _ready_action_locks: "WeakValueDictionary[str, asyncio.Lock]" = (
@@ -1418,34 +1497,6 @@ def _release_publication_auth_session(db: Session = Depends(get_db)):
 
 async def _serialize_ready_action(app_id: int, record_id: str):
   async with _ready_action_lock(app_id, record_id):
-    yield
-
-
-@asynccontextmanager
-async def _publication_action_locks(app_id: int, record_ids: list[str]):
-  # Every public owner and the observer use this same order, before storage or
-  # source locks. CAS alone cannot see a sender between its effect and write.
-  async with AsyncExitStack() as locks:
-    for record_id in sorted(set(record_ids)):
-      await locks.enter_async_context(_ready_action_lock(app_id, record_id))
-    yield
-
-
-async def _serialize_stack_action(app_id: int, request: Request):
-  # Read only the lock keys here; the owning route retains all admission and
-  # exact confirmation validation. Never acquire a partial or duplicate set.
-  try:
-    payload = await request.json()
-    record_ids = payload.get("record_ids") if isinstance(payload, dict) else None
-  except ValueError:
-    record_ids = None
-  if (
-    not isinstance(record_ids, list) or not 2 <= len(record_ids) <= 12
-    or any(not isinstance(value, str) or not _CONTRIBUTION_ID.fullmatch(value)
-           for value in record_ids)
-  ):
-    raise HTTPException(status_code=400, detail="Choose a complete PR stack.")
-  async with _publication_action_locks(app_id, record_ids):
     yield
 
 
@@ -1485,11 +1536,7 @@ _REVIEW_STATUS_MESSAGES = {
     "Whether this still merges with the branch it targets could not be "
     "checked locally."
   ),
-  "invalid_stack": "The linked PR chain no longer matches its reviewed order.",
-  "parent_merged": (
-    "A parent PR has merged, so the remaining private layer must be refreshed "
-    "onto the repository's main branch."
-  ),
+  "retired_stack": RETIRED_STACK_MESSAGE,
   "invalid_plan": "This older card needs a fresh agent review before it can send.",
   "missing_checkout": "The staged checkout is no longer available.",
   "invalid_checkout": "The staged checkout can no longer be verified safely.",
@@ -1585,8 +1632,8 @@ def _recent_contribution_record_paths(
   """Return the bounded ledger window most likely to contain active work.
 
   Contribution ids are descriptive, not chronological. Selecting a bounded
-  window by filename can split a freshly prepared stack merely because one
-  layer sorts after the cutoff. Modification time keeps independently named
+  window by filename can leave out a freshly prepared record merely because
+  its id sorts after the cutoff. Modification time keeps independently named
   records from the same recent review in the same inspection window.
   """
   paths_with_mtime = []
@@ -1616,58 +1663,17 @@ def _read_recent_contribution_records(contribution_dir: Path) -> list[dict]:
   return records
 
 
-_LITERAL_JSON_ID = re.compile(r"[A-Za-z0-9._-]+")
-
-
 def _read_addressed_contribution_records(
-  app_id: int, contribution_dir: Path, record_ids: list[str],
+  app_id: int, record_ids: list[str],
 ) -> list[dict]:
-  """Read requested rows directly, plus every ledger row in their stacks.
-
-  A standalone card needs no workspace scan. A stack does: its parent links,
-  total, and merged/public layers must be validated as a complete unit even
-  when only one prepared layer is being displayed.
-  """
+  """Read exactly the requested rows; a card needs no workspace scan."""
   addressed = []
   for record_id in dict.fromkeys(record_ids):
     path, _ = _record_paths(app_id, record_id)
     record = _read_record_tolerant(path)
     if record is not None and record.get("id") == record_id:
       addressed.append(record)
-  stack_ids = {
-    str(((record.get("plan") or {}).get("stack") or {}).get("id") or "")
-    for record in addressed
-    if isinstance(record.get("plan"), dict)
-    and isinstance((record.get("plan") or {}).get("stack"), dict)
-  } - {""}
-  if not stack_ids:
-    return addressed
-  records = list(addressed)
-  seen = {record["id"] for record in addressed}
-  # This scan holds the storage lock that publication waits on. A row of one
-  # of these stacks must contain its id verbatim (JSON escapes none of these
-  # characters), so parse only those rows instead of the whole ledger.
-  needles = (
-    [stack_id.encode() for stack_id in stack_ids]
-    if all(_LITERAL_JSON_ID.fullmatch(stack_id) for stack_id in stack_ids)
-    else None
-  )
-  for path in contribution_dir.glob("*.json"):
-    if path.name.startswith(".") or path.stem in seen:
-      continue
-    raw = _read_record_bytes(path)
-    if raw is None or (
-      needles is not None and not any(needle in raw for needle in needles)
-    ):
-      continue
-    record = _record_from_bytes(raw)
-    if not isinstance(record, dict) or record.get("id") != path.stem:
-      continue
-    plan = record.get("plan")
-    stack = plan.get("stack") if isinstance(plan, dict) else None
-    if isinstance(stack, dict) and str(stack.get("id") or "") in stack_ids:
-      records.append(record)
-  return records
+  return addressed
 
 
 def _publication_status(
@@ -1752,7 +1758,6 @@ def _review_destination_binding(record: dict, github_state: dict) -> tuple:
     str(plan.get("repo") or record.get("repo") or ""),
     str(plan.get("action") or ""),
     str(record.get("head_repository") or plan.get("head_repository") or ""),
-    isinstance(plan.get("stack"), dict),
     str(plan.get("head_sha") or record.get("head_sha") or ""),
     str(plan.get("diff_sha256") or ""),
   )
@@ -1775,11 +1780,10 @@ def _review_publishes_directly(
     )
   except ContributionSubmitError:
     return None
-  # Stack routes push every layer to the target with an explicit base branch.
   return publishes_to_target_repository(
     upstream_repo,
     login,
-    direct_base=isinstance(plan.get("stack"), dict),
+    direct_base=False,
     existing_head_repository=existing_head_repository,
     push_permission=push_permission,
   )
@@ -2083,12 +2087,11 @@ async def contribution_review_status(
 
   The route never checks out a branch, writes a ledger record, or weakens
   submit-time validation. It snapshots the ledger under its storage lock,
-  validates stack shape as one unit, then takes the same per-repository locks
-  used by submit while comparing each prepared branch and stored diff. Only
-  after every local lock and DB lease is released does it make one read-only,
-  de-duplicated GitHub request for current default-branch heads. Repeated
-  ``record_id`` query fields scope the returned checks to those cards, while
-  their complete linked-stack ledger context remains in the snapshot.
+  then takes the same per-repository locks used by submit while comparing
+  each prepared branch and stored diff. Only after every local lock and DB
+  lease is released does it make one read-only, de-duplicated GitHub request
+  for current default-branch heads. Repeated ``record_id`` query fields scope
+  the snapshot and the returned checks to those cards.
   """
   _validate_submit_app(app_id, principal, db)
   if record_ids is not None:
@@ -2110,9 +2113,8 @@ async def contribution_review_status(
         _read_recent_contribution_records, contribution_dir,
       )
     else:
-      records = await asyncio.to_thread(  # unsettled: read-only (addressed ledger rows and their stacks)
-        _read_addressed_contribution_records,
-        app_id, contribution_dir, record_ids,
+      records = await asyncio.to_thread(  # unsettled: read-only (addressed ledger rows)
+        _read_addressed_contribution_records, app_id, record_ids,
       )
 
   # Include malformed/legacy PR rows as well: the inspector below owns the
@@ -2127,53 +2129,14 @@ async def contribution_review_status(
     and (record_ids is None or record.get("id") in record_ids)
   ]
   # The credential metadata is a file-backed resource shared by every review;
-  # snapshot it once instead of reopening it for each prepared stack layer.
+  # snapshot it once instead of reopening it for each prepared record.
   github_state = github_auth.read_state() or {}
-  structural_problems: dict[str, dict] = {}
-  publication_bases: dict[str, str] = {}
-  stack_ids = {
-    str(((record.get("plan") or {}).get("stack") or {}).get("id") or "")
-    for record in prepared
-    if isinstance(record.get("plan"), dict)
-    and isinstance((record.get("plan") or {}).get("stack"), dict)
+  structural_problems = {
+    str(record.get("id") or ""): _review_status_problem(
+      str(record.get("id") or ""), code="retired_stack",
+    )
+    for record in prepared if in_retired_stack(record)
   }
-  for stack_id in {value for value in stack_ids if value}:
-    stack_records = [
-      record for record in records
-      if str((((record.get("plan") or {}).get("stack") or {}).get("id")) or "")
-      == stack_id
-    ]
-    try:
-      validated = _validate_stack_records(
-        stack_records,
-        allowed_actions=_PREPARED_PR_ACTIONS,
-      )
-      root_plan = validated[0]["record"].get("plan") or {}
-      root_base = str(root_plan.get("base_sha") or "")
-      for index, item in enumerate(validated):
-        record = item["record"]
-        if record.get("status") == "prepared":
-          publication_bases[str(record.get("id") or "")] = root_base
-        if (
-          index > 0
-          and record.get("status") == "prepared"
-          and validated[index - 1]["record"].get("status") == "merged"
-        ):
-          record_id = str(record.get("id") or "")
-          structural_problems[record_id] = _review_status_problem(
-            record_id,
-            code="parent_merged",
-          )
-    except ContributionSubmitError as exc:
-      for record in stack_records:
-        if record.get("status") == "prepared":
-          record_id = str(record.get("id") or "")
-          structural_problems[record_id] = _review_status_problem(
-            record_id,
-            code="invalid_stack",
-            detail=exc.message,
-          )
-
   destinations = await asyncio.to_thread(  # unsettled: read-only (commit identity and GitHub push permission)
     _resolve_review_destinations,
     [
@@ -2199,16 +2162,15 @@ async def contribution_review_status(
   # Local validity is deliberately complete before this remote read. No DB,
   # app-storage, or source-tree lock crosses the network boundary. One query
   # field per distinct target repository is enough even when several prepared
-  # reviews (or stack layers) share it; the app's open-PR lifecycle refresh is
-  # a separate query with a separate purpose.
+  # reviews share it; the app's open-PR lifecycle refresh is a separate query
+  # with a separate purpose.
   repos: list[str] = []
+  publication_bases: dict[str, str] = {}
   for record in prepared:
     plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
     repo = str(plan.get("repo") or record.get("repo") or "")
     repos.append(repo)
-    publication_bases.setdefault(
-      str(record.get("id") or ""), str(plan.get("base_sha") or ""),
-    )
+    publication_bases[str(record.get("id") or "")] = str(plan.get("base_sha") or "")
   query, variables, aliases = _build_repository_heads_query(repos)
   token = github_auth.get_token()
   remote_data = (
@@ -2473,9 +2435,7 @@ def _stage_error(exc: ContributionSubmitError) -> HTTPException:
   )
 
 
-def _stage_inputs(
-  previous: dict | None, body: ContributionStageBody, parent_head: str,
-) -> dict:
+def _stage_inputs(previous: dict | None, body: ContributionStageBody) -> dict:
   """Validate one staging request and read the remote facts it depends on.
 
   Runs before any lock is taken: it may fetch the target's default branch and
@@ -2497,6 +2457,8 @@ def _stage_inputs(
     action = "pr"
   else:
     plan = previous.get("plan") if isinstance(previous.get("plan"), dict) else {}
+    if in_retired_stack(previous):
+      raise ContributionSubmitError(RETIRED_STACK_MESSAGE, code="retired_stack")
     if (
       previous.get("type") != "pr"
       or previous.get("status") not in _STAGEABLE_STATUSES
@@ -2553,7 +2515,7 @@ def _stage_inputs(
         "The open pull request could not be read, so nothing was staged.",
         code="pr_unavailable", detail=str(live["error"]),
       )
-  base_ref = body.base_sha or parent_head
+  base_ref = body.base_sha
   if not base_ref:
     upstream_branch = _upstream_default_branch(repo_path, repo_slug)
     upstream_sha = fetch_upstream_head(repo_path, repo_slug, upstream_branch)
@@ -2802,25 +2764,18 @@ async def stage_contribution(
   db.close()
   record_path, diff_path = _record_paths(app_id, record_id)
 
-  async def snapshot() -> tuple[dict | None, str]:
-    previous = _read_record(record_path) if record_path.exists() else None
-    stack = ((previous or {}).get("plan") or {}).get("stack")
-    parent_id = str(stack.get("parent_record_id") or "") if isinstance(stack, dict) else ""
-    parent_head = ""
-    if parent_id:
-      parent_path, _ = _record_paths(app_id, parent_id)
-      parent_head = str((_read_record(parent_path).get("plan") or {}).get("head_sha") or "")
-    return previous, parent_head
+  def snapshot() -> dict | None:
+    return _read_record(record_path) if record_path.exists() else None
 
   async with fs_locks.app_storage_lock(app_id):
-    previous, parent_head = await snapshot()
+    previous = snapshot()
   try:
-    inputs = await asyncio.to_thread(_stage_inputs, previous, body, parent_head)
+    inputs = await asyncio.to_thread(_stage_inputs, previous, body)
   except ContributionSubmitError as exc:
     raise _stage_error(exc) from exc
 
   async with fs_locks.app_storage_lock(app_id):
-    if await snapshot() != (previous, parent_head):
+    if snapshot() != previous:
       raise HTTPException(
         status_code=409,
         detail={
@@ -3348,8 +3303,8 @@ def _observation_claim_matches(record: dict, attempt: dict) -> bool:
   plan = claim.get("plan")
   plan_action = plan.get("action") if isinstance(plan, dict) else None
   if action.get("action") not in {
-    "pr": {"submit", "submit_stack"},
-    "pr_update": {"update_existing", "update_stack"},
+    "pr": {"submit"},
+    "pr_update": {"update_existing"},
   }.get(plan_action, set()):
     return False
   # Failure marking returns submitting -> prepared. Successful owner writes
@@ -3377,7 +3332,7 @@ def _observed_pr_record(record: dict, attempt: dict, result: dict) -> dict:
     "last_submit_screenshots",
   }
   now = _now_iso()
-  submitted = (attempt.get("action_input") or {}).get("action") in {"submit", "submit_stack"}
+  submitted = (attempt.get("action_input") or {}).get("action") == "submit"
   settled = {
     **record, **{key: value for key, value in patch.items() if key in allowed},
     "url": result["url"], "number": result["number"],
@@ -3535,6 +3490,11 @@ async def observe_contribution_publication(
         # pushed head in the grant, and the receipt is its only witness.
         return response("not_eligible", record, "Autopilot recovers its own update; checking never settles or retires it.")
       if attempt.get("observation_settlement") is not None:
+        journal = _observation_journal(attempt)
+        if journal is not None and (attempt.get("action_input") or {}).get("action") == "submit":
+          # The server-signed settlement resumed: bind as its first pass would have.
+          opened = journal[1]
+          pull_set_approval.bind_opened(db, app_id, record_id, opened.get("url"), opened.get("number"))
         settled = _finish_observation_settlement(app_id, record_id, attempt)
         if settled is not None:
           log_settled(attempt)
@@ -3575,6 +3535,10 @@ async def observe_contribution_publication(
         contribution_runtime.personal_attempt_path(app_id, record_id),
         json.dumps(settled_attempt, ensure_ascii=False, separators=(",", ":")),
       )
+      if (attempt.get("action_input") or {}).get("action") == "submit":
+        # A lost submit response settled: bind its set card row to the pull request GitHub shows, while the
+        # signed receipt still stands, so a failed binding is retried by the next observation.
+        pull_set_approval.bind_opened(db, app_id, record_id, proof["result"]["url"], proof["result"]["number"])
       saved = _finish_observation_settlement(app_id, record_id, settled_attempt)
       if saved is None:
         return response("changed", current, "The settlement changed before its ledger write.", attempt)
@@ -3607,7 +3571,9 @@ async def submit_contribution(
   pushes the already-prepared branch to the owner's fork, creates the PR, then
   writes the GitHub URL back to the ledger. It does not expose the GitHub token
   to the app, and an app-scoped token can only submit a record from that app's
-  own storage after the same server-side freshness checks pass.
+  own storage after the same server-side freshness checks pass. Any caller but
+  the owner's own session spends the owner's approval of exactly this send
+  first (``_spend_publish_approval``).
   """
   expected_nonce = _validate_submit_app(app_id, principal, db)
   confirmed = confirmed_publication_records(
@@ -3615,13 +3581,31 @@ async def submit_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  # What the owner approved names the destination, so it is read before the approval is spent and then kept.
+  # A caller with no approval at all is refused first, so it never reaches GitHub. A set card is its own approval.
+  action = publish_action(principal)
+  if action and (body is None or body.set_card is None) and not owner_grants.any_live(db, principal.owner, app_id, action):
+    raise HTTPException(403, owner_grants.OWNER_GRANT_REQUIRED)
+  target = await submit_target(confirmed[record_id]) if action else None
+  before_write = None
+  if body is not None and body.set_card is not None:
+    if body.autopilot:
+      # Following lets agents answer reviews in the owner's name, which no set card allows.
+      raise HTTPException(status_code=403, detail="A set card does not switch on following. Nothing was sent.")
+    before_write = await _accept_set_card(db, principal, body.set_card, app_id, record_id, confirmed[record_id])
+  else:
+    _spend_publish_approval(
+      db, principal, app_id, record_id, "submit", confirmed[record_id],
+      publication_stage=body.publication_stage if body is not None else "draft",
+      autopilot=bool(body.autopilot) if body is not None else False, target=target,
+    )
   # Never wait for the storage lock while retaining the authorization query's
   # connection. The nonce is rechecked inside the lock before the claim.
   submitter = body.submitter if body is not None else "contribute-button"
   db.close()
   approval = dict(
     app_id=app_id, expected_nonce=expected_nonce, record_ids=[record_id],
-    confirmed=confirmed, stack=False, phase_actions=frozenset({"pr"}),
+    confirmed=confirmed, phase_actions=frozenset({"pr"}),
     submitter=submitter,
   )
   claim = functools.partial(
@@ -3686,6 +3670,10 @@ async def submit_contribution(
         publication_stage=(
           body.publication_stage if body is not None else "draft"
         ),
+        approved_target=target,
+        # A set card names no branch, so its push may only create one.
+        new_branch_only=body is not None and body.set_card is not None,
+        before_write=before_write,
         attempt_event=attempt_owner.event,
         prior_attempt_phase=attempt_owner.replay_phase(),
         prior_attempt_receipt=attempt_owner.receipt(),
@@ -3694,6 +3682,12 @@ async def submit_contribution(
           attempt_owner,
         ),
       )
+      try:
+        # As soon as GitHub names the pull request, a set card row naming this
+        # prepared record names it too, before any later step can fail.
+        pull_set_approval.bind_opened(db, app_id, record_id, pr_url, number)
+      except Exception:
+        log.warning("set card binding failed %s/%s", app_id, record_id, exc_info=True)
       try:
         await _record_pending_equivalence_locked(
           {**publication_record, **record_patch},
@@ -3809,11 +3803,9 @@ async def submit_contribution(
   # trust anchor for the background loop and lives in the DB (never the
   # agent-writable ledger), written only here on the owner's Send. Best-effort:
   # a grant-write failure degrades to the classic manual flow, never fails the
-  # submit that already opened the PR. Stack members never get a grant.
+  # submit that already opened the PR.
   want_autopilot = body.autopilot if body is not None else False
-  if want_autopilot and not isinstance(
-    (submitted.get("plan") or {}).get("stack"), dict
-  ):
+  if want_autopilot:
     try:
       from app import contribution_autopilot as autopilot
       autopilot.stamp_grant(
@@ -3854,6 +3846,15 @@ async def mark_contribution_ready(
   reopens the action; it never repeats an ambiguously acknowledged mutation.
   """
   expected_nonce = _validate_submit_app(app_id, principal, db)
+  # A Ready approval binds the record as it stands; the claim requires it unchanged.
+  standing = _read_record(_record_paths(app_id, record_id)[0])
+  # A saved claim holds an earlier approval, and repeating it only reads GitHub: nothing to approve again.
+  recover_only = isinstance(standing.get("readying"), dict)
+  if not recover_only:
+    _spend_publish_approval(
+      db, principal, app_id, record_id, "ready", standing, expected_head_sha=body.expected_head_sha,
+    )
+  approved = publication_approval_sha256(standing) if publish_action(principal) else None
   db.close()
   async with fs_locks.app_storage_lock(app_id):
     _assert_no_observation_settlement(app_id, [record_id])
@@ -3863,6 +3864,8 @@ async def mark_contribution_ready(
       expected_head_sha=body.expected_head_sha,
       db=db,
       expected_nonce=expected_nonce,
+      approval_sha256=approved,
+      recover_only=recover_only,
     )
   db.close()
 
@@ -4055,15 +4058,13 @@ async def update_existing_contribution(
   merged-parent successor carries an additional reviewed journal and uses the
   exact lease-rewrite + base-retarget state machine instead. Normal Send keeps
   refusing existing branches, so an agent cannot turn an ordinary PR card into
-  a silent rewrite. A pull request followed in ask-before-push mode is
-  published only by the owner's own press, never by an agent.
+  a silent rewrite. Any caller but the owner's own session spends the owner's
+  approval of exactly this update first (``_spend_publish_approval``), whatever
+  the pull request's follow-up mode.
   """
   expected_nonce = _validate_submit_app(app_id, principal, db)
   from app import contribution_autopilot as autopilot
   row = autopilot.get_row(db, app_id, record_id)
-  await _require_owner_press_in_ask_mode(
-    row, principal, db=db, app_id=app_id, record_id=record_id, body=body,
-  )
   if row is not None and row.enabled and row.state == "responding":
     raise HTTPException(
       status_code=409,
@@ -4074,13 +4075,18 @@ async def update_existing_contribution(
     [body.expected_record]
     if body is not None and body.expected_record is not None else None,
   )
+  before_write = None
+  if body is not None and body.set_card is not None:
+    before_write = await _accept_set_card(db, principal, body.set_card, app_id, record_id, confirmed[record_id])
+  else:
+    _spend_publish_approval(db, principal, app_id, record_id, "update_existing", confirmed[record_id])
   submitter = (
     body.submitter if body is not None else "contribute-update-button"
   )
   db.close()
   approval = dict(
     app_id=app_id, expected_nonce=expected_nonce, record_ids=[record_id],
-    confirmed=confirmed, stack=False, phase_actions=frozenset({"pr_update"}),
+    confirmed=confirmed, phase_actions=frozenset({"pr_update"}),
     submitter=submitter,
   )
   claim = functools.partial(
@@ -4261,6 +4267,7 @@ async def update_existing_contribution(
           attempt_event=attempt_owner.event,
           prior_attempt_phase=attempt_owner.replay_phase(),
           prior_attempt_receipt=attempt_owner.receipt(),
+          before_write=before_write,
           source_preflight=lambda candidate: _assert_personal_publication_source(
             candidate,
             attempt_owner,
@@ -4454,30 +4461,6 @@ async def update_existing_contribution(
   return {"record": updated, "url": pr_url, "number": number}
 
 
-def _stack_publication_lock_paths(rows: list[dict]) -> list[str]:
-  """Canonical review/source locks needed by the stack's private layers."""
-  paths: set[str] = set()
-  for row in rows:
-    record = row["record"]
-    if record.get("status") != "submitting":
-      continue
-    plan = record.get("plan") or {}
-    paths.add(str(_safe_repo_path(plan.get("repo_path"))))
-    repos = _equivalence_source_repo(record)
-    if repos is not None:
-      paths.add(str(repos[0]))
-  return sorted(paths)
-
-
-@asynccontextmanager
-async def _stack_publication_source_locks(rows: list[dict]):
-  """Hold stack source locks without ever nesting the app-storage lock."""
-  async with AsyncExitStack() as locks:
-    for path in _stack_publication_lock_paths(rows):
-      await locks.enter_async_context(fs_locks.source_dir_lock(path))
-    yield
-
-
 @router.get("/contributions/{app_id}/assignees")
 async def contribution_assignees(
   app_id: int, repo: str, page: int = 1,
@@ -4519,8 +4502,21 @@ async def assign_contribution_review(
   db: Session = Depends(get_db),
   principal: Principal = Depends(get_principal),
 ):
-  """Add one GitHub-eligible assignee to an open PR, defaulting to self."""
+  """Add one GitHub-eligible assignee to an open PR, defaulting to self.
+
+  An app token spends the owner's approval of exactly this assignment, for
+  the account it was confirmed with; no chat card covers assigning, so an
+  agent is refused. The owner's own session needs neither.
+  """
   expected_nonce = _validate_submit_app(app_id, principal, db)
+  account = None
+  if not owner_grants.is_owner_hands(principal):
+    if principal.app_id is None:
+      raise HTTPException(status_code=403, detail=ASSIGN_REVIEW_APPS_ONLY)
+    account = github_auth.connected_account()
+    approved_account.set(account)
+    owner_grants.consume_owner_grant(db, principal, app_id, "assign_review", AssignReviewApproval(
+      **body.model_dump(), account_id=account[0] if account else "-"))
   db.close()
   try:
     repo = _validate_repo_slug(body.repo)
@@ -4536,6 +4532,9 @@ async def assign_contribution_review(
     with SessionLocal() as write_db:
       _recheck_submit_app(write_db, app_id, expected_nonce)
       _require_github_access_principal(principal, write_db)
+    if account is not None and github_auth.connected_user_id() != account[0]:
+      raise HTTPException(status_code=409, detail=(
+        "The connected GitHub account changed after you confirmed this. Nothing was changed."))
 
   try:
     result = await asyncio.to_thread(
@@ -4557,760 +4556,6 @@ async def assign_contribution_review(
       detail="GitHub could not assign this review. Check your repository access.",
     ) from exc
   return result
-
-
-@router.post(
-  "/contributions/{app_id}/update-stack",
-  dependencies=[
-    Depends(reject_cross_site),
-    Depends(require_account_owner_control),
-    Depends(_release_publication_auth_session),
-    Depends(_serialize_stack_action),
-  ],
-)
-@_limiter.limit("5/minute")
-async def update_contribution_stack(
-  request: Request,
-  app_id: int,
-  body: ContributionStackSubmitRequest,
-  db: Session = Depends(get_db),
-  principal: Principal = Depends(get_principal),
-):
-  """Advance one complete, reviewed chain of already-open PRs.
-
-  Stack members cannot use the standalone update route because advancing a
-  parent changes the commit exposed through every child's base branch. Claim
-  the immutable chain once, then update parent-first so each child is verified
-  against the parent GitHub now exposes. Roots remain fast-forward-only; a
-  reviewed child may restack only while exact public-head and parent leases
-  still hold. Successful parents remain durable if a later layer fails; every
-  untouched child returns to prepared review.
-  """
-  expected_nonce = _validate_submit_app(app_id, principal, db)
-  from app import contribution_autopilot as autopilot
-  for record_id in body.record_ids:
-    autopilot_row = autopilot.get_row(db, app_id, record_id)
-    if (
-      autopilot_row is not None
-      and autopilot_row.enabled
-      and autopilot_row.state == "responding"
-    ):
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "Autopilot is already updating a pull request in this stack. "
-          "Try again when it finishes."
-        ),
-      )
-  confirmed = confirmed_publication_records(
-    body.record_ids, body.expected_records,
-  )
-  phase_actions = frozenset({"pr_update"})
-  submitter = "contribute-stack-update-button"
-  db.close()
-  approval = dict(
-    app_id=app_id, expected_nonce=expected_nonce, record_ids=body.record_ids,
-    confirmed=confirmed, stack=True, phase_actions=phase_actions,
-    submitter=submitter,
-  )
-  claim = functools.partial(
-    _claim_stack_records,
-    app_id=app_id,
-    record_ids=body.record_ids,
-    db=db,
-    expected_nonce=expected_nonce,
-    # Public parents may retain their original `pr` provenance. They are
-    # validated but never claimed; every private layer must still be an
-    # explicitly reviewed `pr_update`.
-    allowed_actions=_PREPARED_PR_ACTIONS,
-    prepared_actions=phase_actions,
-    deferred_prepared_actions=frozenset({"pr"}),
-    submitter=submitter,
-    already_detail="Every PR in this stack already has the reviewed update.",
-    confirmed=confirmed,
-  )
-  await _retire_superseded_attempts(db, approval, claim)
-  async with fs_locks.app_storage_lock(app_id):
-    _assert_no_observation_settlement(app_id, body.record_ids)
-    _assert_confirmed_publication(db, **approval)
-    action_input = {"action": "update_stack", "record_ids": body.record_ids}
-    for cleanup_id in body.record_ids:
-      cleanup_path, _ = _record_paths(app_id, cleanup_id)
-      _cleanup_durable_complete_attempt(
-        cleanup_path, app_id=app_id, record_id=cleanup_id,
-      )
-      await settled.run_settled(
-        _personal_resume_allowed,
-        app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
-        action_input=action_input,
-      )
-    attempt_owners, own_stack_claim = _personal_claim_owners(
-      app_id=app_id, action_input=action_input,
-    )
-
-    rows = claim(before_claim_write=own_stack_claim)
-    for row in rows:
-      if row["record"].get("status") == "submitting":
-        row["record"] = attempt_owners[
-          str(row["record"].get("id") or "")
-        ].recovery_record(row["record"])
-  db.close()
-  updated_rows = []
-
-  try:
-    # Prove the complete chain before its first mutation, then release every
-    # source lock before any durable ledger write. Each layer repeats its own
-    # proof while holding its source through the public mutation; this preserves
-    # partial parent success without reversing app -> source lock order.
-    async with _stack_publication_source_locks(rows):
-      await settled.run_settled(
-        _preflight_prepared_stack,
-        rows,
-        source_preflight=lambda record: _assert_personal_publication_source(
-          record, attempt_owners[str(record.get("id") or "")],
-        ),
-      )
-
-    for row in rows:
-      record = row["record"]
-      if record.get("status") != "submitting":
-        continue
-      try:
-        attempt_owner = attempt_owners[str(record.get("id") or "")]
-        row_lock_paths = _stack_publication_lock_paths([row])
-        async with _stack_publication_source_locks([row]):
-          await settled.run_settled(
-            _assert_personal_publication_source,
-            record,
-            attempt_owner,
-          )
-          repo, number, head_repository, branch = _prepared_existing_pr_target(record)
-          live_target = await settled.run_settled(
-            _autopilot_live_target,
-            repo,
-            number,
-            head_repository,
-            branch,
-          )
-          target_error = live_target.get("error")
-          if target_error:
-            raise ContributionSubmitError(
-              "The open pull request changed since this stack update was "
-              "prepared. Nothing was pushed for this layer.",
-              code="review_refresh_needed",
-              detail=target_error,
-            )
-          _assert_reviewed_existing_pr_metadata(
-            record,
-            live_title=live_target.get("title"),
-            live_body=live_target.get("body"),
-          )
-          plan = record.get("plan") or {}
-          repo_path = _safe_repo_path(plan.get("repo_path"))
-          live_base_branch = str(live_target.get("base_branch") or "")
-          live_base_sha = ""
-          if int(row["stack"].get("position") or 0) > 1:
-            try:
-              live_base_sha = str(await settled.run_settled(
-                _upstream_branch_sha, repo_path, repo, live_base_branch,
-              ) or "")
-            except (ContributionSubmitError, subprocess.TimeoutExpired, OSError):
-              live_base_sha = ""
-            if not live_base_sha:
-              raise ContributionSubmitError(
-                "GitHub could not verify the current stack base. Nothing was "
-                "pushed for this layer.",
-                code="review_refresh_needed",
-                detail="The current base branch tip could not be verified.",
-              )
-          branch_lease_sha = await settled.run_settled(
-            _reviewed_stack_update_lease,
-            record,
-            row["stack"],
-            live_base_branch,
-            live_base_sha,
-            repo_path,
-            str(live_target.get("head_sha") or ""),
-            str(plan.get("head_sha") or ""),
-          )
-          pr_url, returned_number, record_patch = await settled.run_settled(
-            _submit_prepared_pr,
-            record,
-            row["diff_path"],
-            direct_base_branch=live_base_branch,
-            expected_existing_pr_number=number,
-            expected_existing_head_repository=head_repository,
-            expected_existing_head_sha=str(live_target.get("head_sha") or ""),
-            expected_existing_base_sha=(
-              str(plan.get("base_sha") or "")
-              if int(row["stack"].get("position") or 0) > 1
-              else None
-            ),
-            existing_branch_lease_sha=branch_lease_sha,
-            attempt_event=attempt_owner.event,
-            prior_attempt_phase=attempt_owner.replay_phase(),
-            prior_attempt_receipt=attempt_owner.receipt(),
-
-          )
-          if returned_number != number:
-            raise ContributionSubmitError(
-              "GitHub returned a different pull request for this reviewed stack update."
-            )
-          try:
-            await _record_pending_equivalence_locked(
-              {**record, **(record_patch or {})},
-              already_locked=frozenset(row_lock_paths),
-            )
-          except Exception:
-            log.warning(
-              "stack update equivalence witness failed %s/%s",
-              app_id,
-              record.get("id"),
-              exc_info=True,
-            )
-      except ContributionSubmitError as exc:
-        async with fs_locks.app_storage_lock(app_id):
-          _recheck_submit_app(db, app_id, expected_nonce)
-          db.close()
-          try:
-            attempt_owner.assert_current()
-          except ContributionSubmitError:
-            current = _read_record(row["record_path"])
-            raise HTTPException(
-              status_code=409,
-              detail={
-                "message": "A PR stack record changed during publication.",
-                "record": current,
-                "code": "publication_claim_changed",
-              },
-            ) from None
-          _assert_active_stack_attempts_current(attempt_owners)
-          exc, cause = _known_publication_failure(_open_attempts(attempt_owners), exc)
-          snapshots = _mark_stack_submit_failure(
-            rows,
-            exc.message,
-            failed_id=str(record.get("id") or ""),
-            record_patch=exc.record_patch,
-            code=exc.code or "",
-            detail=exc.detail,
-          )
-          _log_open_attempt_outcomes(
-            attempt_owners.values(), action=action_input["action"],
-            status=exc.status_code, code=exc.code or "",
-          )
-          _release_unpublished_attempts(attempt_owners.values())
-        raise HTTPException(
-          status_code=exc.status_code,
-          detail={
-            "message": exc.message,
-            "detail": exc.detail,
-            "records": snapshots,
-            "updated": updated_rows,
-            **({"code": exc.code} if exc.code else {}),
-            **({"cause_code": cause} if cause else {}),
-          },
-        ) from exc
-
-      async with fs_locks.app_storage_lock(app_id):
-        _recheck_submit_app(db, app_id, expected_nonce)
-        db.close()
-        current = _read_record(row["record_path"])
-        try:
-          attempt_owner.assert_current()
-        except ContributionSubmitError:
-          raise HTTPException(
-            status_code=409,
-            detail="A PR stack record changed; its signed recovery receipt was retained.",
-          ) from None
-        if current.get("status") != "submitting":
-          raise ContributionSubmitError(
-            "This PR stack changed while it was being updated."
-          )
-        updated = _mark_existing_pr_update_success(
-          record_path=row["record_path"],
-          record=current,
-          pr_url=pr_url,
-          number=number,
-          record_patch=record_patch,
-        )
-        _log_publication_outcome(
-          attempt_owner, action=action_input["action"], status=200, settled_effect=True,
-        )
-        _retire_settled_attempt(attempt_owner)
-      updated_rows.append({
-        "id": updated.get("id"),
-        "url": pr_url,
-        "number": number,
-      })
-      pushed_head = str(
-        (record_patch or {}).get("last_submit_push_sha")
-        or ((updated.get("plan") or {}).get("head_sha"))
-        or ""
-      )
-      if pushed_head:
-        try:
-          if autopilot.refresh_granted_head(
-            db,
-            app_id,
-            str(updated.get("id") or ""),
-            head_sha=pushed_head,
-          ):
-            await autopilot.mirror_to_ledger(
-              app_id,
-              str(updated.get("id") or ""),
-            )
-        except Exception:
-          log.warning(
-            "autopilot grant refresh failed after stack update %s/%s",
-            app_id,
-            updated.get("id"),
-            exc_info=True,
-          )
-  except HTTPException:
-    raise
-  except ContributionSubmitError as exc:
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      _assert_active_stack_attempts_current(attempt_owners)
-      exc, cause = _known_publication_failure(_open_attempts(attempt_owners), exc)
-      snapshots = _mark_stack_submit_failure(
-        rows,
-        exc.message,
-        record_patch=exc.record_patch,
-        code=exc.code or "",
-        detail=exc.detail,
-      )
-      _log_open_attempt_outcomes(
-        attempt_owners.values(), action=action_input["action"],
-        status=exc.status_code, code=exc.code or "",
-      )
-      _release_unpublished_attempts(attempt_owners.values())
-    raise HTTPException(
-      status_code=exc.status_code,
-      detail={
-        "message": exc.message,
-        "detail": exc.detail,
-        "records": snapshots,
-        "updated": updated_rows,
-        **({"code": exc.code} if exc.code else {}),
-        **({"cause_code": cause} if cause else {}),
-      },
-    ) from exc
-  except Exception as exc:
-    log.exception("Contribution stack update failed for app %s", app_id)
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      _assert_active_stack_attempts_current(attempt_owners)
-      open_owners = [
-        owner for owner in attempt_owners.values() if _attempt_phase(owner) is not None
-      ]
-      message, code, status = _unexpected_publication_failure(
-        open_owners,
-        "Could not update this PR stack. Every untouched layer remains privately prepared.",
-      )
-      snapshots = _mark_stack_submit_failure(rows, message, code=code)
-      _log_open_attempt_outcomes(
-        open_owners, action=action_input["action"], status=status, code=code,
-      )
-      _release_unpublished_attempts(open_owners)
-    raise HTTPException(
-      status_code=status,
-      detail={"message": message, "records": snapshots, "code": code, "updated": updated_rows},
-    ) from exc
-
-  async with fs_locks.app_storage_lock(app_id):
-    _recheck_submit_app(db, app_id, expected_nonce)
-    db.close()
-    snapshots = _stack_record_snapshots(rows)
-  return {"records": snapshots, "updated": updated_rows}
-
-
-@router.post(
-  "/contributions/{app_id}/submit-stack",
-  dependencies=[
-    Depends(reject_cross_site),
-    Depends(require_account_owner_control),
-    Depends(_release_publication_auth_session),
-    Depends(_serialize_stack_action),
-  ],
-)
-@_limiter.limit("5/minute")
-async def submit_contribution_stack(
-  request: Request,
-  app_id: int,
-  body: ContributionStackSubmitRequest,
-  db: Session = Depends(get_db),
-  principal: Principal = Depends(get_principal),
-):
-  """Publish one explicitly reviewed parent-to-child PR stack.
-
-  The request names every record shown in the batch confirmation. The server
-  validates the complete immutable chain, claims only its still-private
-  layers, and preflights every reviewed diff before the first public push.
-  True stacked PR bases must exist in the upstream repository, so this path is
-  deliberately limited to connected owners with upstream push permission.
-  """
-  expected_nonce = _validate_submit_app(app_id, principal, db)
-  confirmed = confirmed_publication_records(
-    body.record_ids, body.expected_records,
-  )
-  phase_actions = frozenset({"pr"})
-  submitter = "contribute-stack-button"
-  db.close()
-  approval = dict(
-    app_id=app_id, expected_nonce=expected_nonce, record_ids=body.record_ids,
-    confirmed=confirmed, stack=True, phase_actions=phase_actions,
-    submitter=submitter,
-  )
-  claim = functools.partial(
-    _claim_stack_records, app_id=app_id, record_ids=body.record_ids, db=db,
-    expected_nonce=expected_nonce, allowed_actions=_PREPARED_PR_ACTIONS,
-    prepared_actions=phase_actions, submitter=submitter, confirmed=confirmed,
-  )
-  await _retire_superseded_attempts(db, approval, claim)
-  async with fs_locks.app_storage_lock(app_id):
-    _assert_no_observation_settlement(app_id, body.record_ids)
-    _assert_confirmed_publication(db, **approval)
-    action_input = {
-      "action": "submit_stack", "record_ids": body.record_ids,
-      "publication_stage": body.publication_stage,
-    }
-    for cleanup_id in body.record_ids:
-      cleanup_path, _ = _record_paths(app_id, cleanup_id)
-      _cleanup_durable_complete_attempt(
-        cleanup_path, app_id=app_id, record_id=cleanup_id,
-      )
-      await settled.run_settled(
-        _personal_resume_allowed,
-        app_id=app_id, record_id=cleanup_id, record_path=cleanup_path,
-        action_input=action_input,
-      )
-    attempt_owners, own_stack_claim = _personal_claim_owners(
-      app_id=app_id, action_input=action_input,
-    )
-
-    rows = claim(before_claim_write=own_stack_claim)
-    for row in rows:
-      if row["record"].get("status") == "submitting":
-        row["record"] = attempt_owners[
-          str(row["record"].get("id") or "")
-        ].recovery_record(row["record"])
-  # Every private layer now has a durable `submitting` claim. The remaining
-  # preflight and GitHub operations are slow and own no database state.
-  db.close()
-
-  try:
-    async with _stack_publication_source_locks(rows):
-      await settled.run_settled(
-        _preflight_prepared_stack,
-        rows,
-        source_preflight=lambda record: _assert_personal_publication_source(
-          record, attempt_owners[str(record.get("id") or "")],
-        ),
-      )
-
-    submitted_urls = []
-    for row in rows:
-      record = row["record"]
-      if record.get("status") != "submitting":
-        continue
-      try:
-        attempt_owner = attempt_owners[str(record.get("id") or "")]
-        row_lock_paths = _stack_publication_lock_paths([row])
-        async with _stack_publication_source_locks([row]):
-          await settled.run_settled(
-            _assert_personal_publication_source,
-            record,
-            attempt_owner,
-          )
-          pr_url, number, record_patch = await settled.run_settled(
-            _submit_prepared_pr,
-            record,
-            row["diff_path"],
-            direct_base_branch=row["stack"]["base_branch"],
-            publication_stage=body.publication_stage,
-            attempt_event=attempt_owner.event,
-            prior_attempt_phase=attempt_owner.replay_phase(),
-            prior_attempt_receipt=attempt_owner.receipt(),
-          )
-          try:
-            await _record_pending_equivalence_locked(
-              {**record, **record_patch},
-              already_locked=frozenset(row_lock_paths),
-            )
-          except Exception:
-            log.warning(
-              "stack contribution equivalence witness failed %s/%s",
-              app_id, record.get("id"), exc_info=True,
-            )
-      except ContributionSubmitError as exc:
-        async with fs_locks.app_storage_lock(app_id):
-          _recheck_submit_app(db, app_id, expected_nonce)
-          db.close()
-          try:
-            attempt_owner.assert_current()
-          except ContributionSubmitError:
-            current = _read_record(row["record_path"])
-            raise HTTPException(
-              status_code=409,
-              detail={
-                "message": "A PR stack record changed during publication.",
-                "record": current,
-                "code": "publication_claim_changed",
-              },
-            ) from None
-          _assert_active_stack_attempts_current(attempt_owners)
-          exc, cause = _known_publication_failure(_open_attempts(attempt_owners), exc)
-          snapshots = _mark_stack_submit_failure(
-            rows,
-            exc.message,
-            failed_id=str(record.get("id") or ""),
-            record_patch=exc.record_patch,
-            code=exc.code or "",
-            detail=exc.detail,
-          )
-          _log_open_attempt_outcomes(
-            attempt_owners.values(), action=action_input["action"],
-            status=exc.status_code, code=exc.code or "",
-          )
-          _release_unpublished_attempts(attempt_owners.values())
-        raise HTTPException(
-          status_code=exc.status_code,
-          detail={
-            "message": exc.message,
-            "detail": exc.detail,
-            "records": snapshots,
-            "submitted": submitted_urls,
-            **({"code": exc.code} if exc.code else {}),
-            **({"cause_code": cause} if cause else {}),
-          },
-        ) from exc
-
-      async with fs_locks.app_storage_lock(app_id):
-        _recheck_submit_app(db, app_id, expected_nonce)
-        db.close()
-        current = _read_record(row["record_path"])
-        try:
-          attempt_owner.assert_current()
-        except ContributionSubmitError:
-          raise HTTPException(
-            status_code=409,
-            detail="A PR stack record changed; its signed recovery receipt was retained.",
-          ) from None
-        if current.get("status") != "submitting":
-          raise ContributionSubmitError(
-            "This PR stack changed while it was being published."
-          )
-        opened = _mark_submit_success(
-          record_path=row["record_path"],
-          record=current,
-          pr_url=pr_url,
-          number=number,
-          record_patch=record_patch,
-        )
-        _log_publication_outcome(
-          attempt_owner, action=action_input["action"], status=200, settled_effect=True,
-        )
-        _retire_settled_attempt(attempt_owner)
-      submitted_urls.append({
-        "id": opened.get("id"),
-        "url": pr_url,
-        "number": number,
-      })
-  except HTTPException:
-    raise
-  except ContributionSubmitError as exc:
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      _assert_active_stack_attempts_current(attempt_owners)
-      exc, cause = _known_publication_failure(_open_attempts(attempt_owners), exc)
-      snapshots = _mark_stack_submit_failure(
-        rows,
-        exc.message,
-        record_patch=exc.record_patch,
-        code=exc.code or "",
-        detail=exc.detail,
-      )
-      _log_open_attempt_outcomes(
-        attempt_owners.values(), action=action_input["action"],
-        status=exc.status_code, code=exc.code or "",
-      )
-      _release_unpublished_attempts(attempt_owners.values())
-    raise HTTPException(
-      status_code=exc.status_code,
-      detail={
-        "message": exc.message,
-        "detail": exc.detail,
-        "records": snapshots,
-        **({"code": exc.code} if exc.code else {}),
-        **({"cause_code": cause} if cause else {}),
-      },
-    ) from exc
-  except Exception as exc:
-    log.exception("Contribution stack submit failed for app %s", app_id)
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      _assert_active_stack_attempts_current(attempt_owners)
-      open_owners = [
-        owner for owner in attempt_owners.values() if _attempt_phase(owner) is not None
-      ]
-      message, code, status = _unexpected_publication_failure(
-        open_owners, "Could not submit this PR stack. Leave feedback so your agent can retry.",
-      )
-      snapshots = _mark_stack_submit_failure(rows, message, code=code)
-      _log_open_attempt_outcomes(
-        open_owners, action=action_input["action"], status=status, code=code,
-      )
-      _release_unpublished_attempts(open_owners)
-    raise HTTPException(
-      status_code=status,
-      detail={"message": message, "records": snapshots, "code": code},
-    ) from exc
-
-  async with fs_locks.app_storage_lock(app_id):
-    _recheck_submit_app(db, app_id, expected_nonce)
-    db.close()
-    snapshots = _stack_record_snapshots(rows)
-  return {"records": snapshots, "submitted": submitted_urls}
-
-
-@router.post(
-  "/contributions/{app_id}/land-stack",
-  dependencies=[
-    Depends(reject_cross_site),
-    Depends(require_account_owner_control),
-    Depends(_release_publication_auth_session),
-    Depends(_serialize_stack_action),
-  ],
-)
-@_limiter.limit("5/minute")
-async def land_contribution_stack(
-  request: Request,
-  app_id: int,
-  body: ContributionStackLandRequest,
-  db: Session = Depends(get_db),
-  principal: Principal = Depends(get_principal),
-):
-  """Atomically fast-forward one unchanged, unprotected app stack.
-
-  The partner's confirmation enumerates the complete public stack. Before the
-  single upstream ref update, the server rechecks every stored review diff,
-  public branch tip, PR topology, and CI result. Protected branches are never
-  bypassed, even when the connected owner is an administrator.
-  """
-  expected_nonce = _validate_submit_app(app_id, principal, db)
-  db.close()
-  async with fs_locks.app_storage_lock(app_id):
-    _assert_no_observation_settlement(app_id, body.record_ids)
-    rows, landing_mode = _claim_stack_landing(
-      app_id=app_id,
-      record_ids=body.record_ids,
-      db=db,
-      expected_nonce=expected_nonce,
-    )
-  db.close()
-
-  try:
-    lock_paths = {
-      str(_safe_repo_path((row["record"].get("plan") or {}).get("repo_path")))
-      for row in rows
-    }
-    for row in rows:
-      repos = _equivalence_source_repo(row["record"])
-      if repos is not None:
-        lock_paths.add(str(repos[0]))
-    repo_paths = sorted(lock_paths)
-    async with AsyncExitStack() as source_locks:
-      for repo_path in repo_paths:
-        await source_locks.enter_async_context(
-          fs_locks.source_dir_lock(repo_path)
-        )
-      if landing_mode == "merged":
-        target_branch = str(rows[0]["record"].get("last_land_target_branch") or "")
-        landed_sha = str(rows[0]["record"].get("last_land_head_sha") or "")
-      elif landing_mode == "recover":
-        target_branch, landed_sha = await settled.run_settled(
-          _reconcile_stack_landing, rows,
-        )
-      else:
-        # Landing is the final code mutation. A source revert after Send must
-        # not reintroduce reviewed behavior that the installed source no longer
-        # contains, so repeat the exact proof under the same complete lock set.
-        for row in rows:
-          await settled.run_settled(
-            _assert_pending_equivalence_preflight,
-            row["record"],
-          )
-        target_branch, landed_sha = await settled.run_settled(
-          _land_reviewed_stack, rows,
-        )
-      # Atomic app-stack landing already knows the exact upstream commit; do
-      # not wait for a later cron cleanup to promote the pending witnesses.
-      for row in rows:
-        record = row["record"]
-        plan = record.get("plan") if isinstance(record.get("plan"), dict) else {}
-        try:
-          repos = _equivalence_source_repo(record)
-          if repos is None:
-            continue
-          # repo_paths holds every row's source, so it is already locked.
-          await settled.run_settled(
-            app_git.mark_equivalent_change_landed,
-            repos[0],
-            str(plan.get("diff_sha256") or ""),
-            upstream_sha=landed_sha,
-          )
-        except Exception:
-          log.warning(
-            "landed stack equivalence promotion failed %s/%s",
-            app_id, record.get("id"), exc_info=True,
-          )
-  except ContributionSubmitError as exc:
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      snapshots = (
-        _stack_record_snapshots(rows)
-        if exc.code == "landing_unconfirmed"
-        else _mark_stack_land_failure(rows, exc.message)
-      )
-    raise HTTPException(
-      status_code=exc.status_code,
-      detail={
-        "message": exc.message,
-        "records": snapshots,
-        **({"code": exc.code} if exc.code else {}),
-      },
-    ) from exc
-  except Exception as exc:
-    log.exception("Contribution stack landing failed for app %s", app_id)
-    message = "Could not land this PR stack. Nothing was intentionally changed."
-    async with fs_locks.app_storage_lock(app_id):
-      _recheck_submit_app(db, app_id, expected_nonce)
-      db.close()
-      snapshots = _mark_stack_land_failure(rows, message)
-    raise HTTPException(
-      status_code=500,
-      detail={"message": message, "records": snapshots},
-    ) from exc
-
-  async with fs_locks.app_storage_lock(app_id):
-    _recheck_submit_app(db, app_id, expected_nonce)
-    db.close()
-    snapshots = _mark_stack_land_success(
-      rows,
-      target_branch=target_branch,
-      landed_sha=landed_sha,
-    )
-  return {
-    "records": snapshots,
-    "target_branch": target_branch,
-    "landed_sha": landed_sha,
-  }
 
 
 def _relay_merge_authority(
@@ -6097,46 +5342,6 @@ def _autopilot_refuse_push_in_ask_mode(
     raise HTTPException(status_code=409, detail=autopilot.ASK_MODE_REFUSAL)
 
 
-async def _require_owner_press_in_ask_mode(
-  row: models.ContributionAutopilot | None, principal: Principal, *,
-  db: Session | None = None, app_id: int | None = None,
-  record_id: str | None = None, body: "ContributionUpdateBody | None" = None,
-) -> None:
-  """Under ask-before-push the owner's own Update PR press publishes the
-  prepared update; an agent bearer, or an app token an agent minted, cannot.
-
-  The one exception is the owner's tick on this conversation's chat card for
-  exactly this prepared update (contribution_owner_grants.grant_chat_update):
-  its agent may then send that update once, spending the ``ask_update`` grant
-  the tick minted, bound to this chat, the exact record it confirms and the
-  GitHub account the card pinned, which is read again here.
-  """
-  from app import contribution_autopilot as autopilot
-  from app.routes.contribution_reviews import _require_owner_hands
-
-  if row is None or row.push_mode != "ask":
-    return
-  try:
-    _require_owner_hands(principal, autopilot.ASK_MODE_OWNER_ONLY)
-    return
-  except HTTPException:
-    expected = body.expected_record if body is not None else None
-    if db is None or app_id is None or not principal.chat_id or not isinstance(expected, dict):
-      raise
-  from app.github_contributions import publication_approval_sha256
-  from app.routes.contribution_owner_grants import AskUpdate, connected_actor_id
-  if not owner_grants.any_live(db, principal.owner, app_id, "ask_update"):
-    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY)
-  actor = await connected_actor_id()  # a failed read refuses in its own words, before anything is spent
-  try:
-    owner_grants.consume_owner_grant(db, principal, app_id, "ask_update", AskUpdate(
-      record_id=record_id, approval_sha256=publication_approval_sha256(expected),
-      chat_id=principal.chat_id,
-    ), actor=actor)
-  except HTTPException as exc:
-    raise HTTPException(403, autopilot.ASK_MODE_OWNER_ONLY) from exc
-
-
 def _autopilot_grant_fields(record: dict) -> dict:
   """The grant a published record supports, as ``stamp_grant`` stores it.
 
@@ -6678,82 +5883,6 @@ def _assert_reviewed_update_contains_live_head(
   )
 
 
-def _reviewed_stack_update_lease(
-  record: dict,
-  stack: dict,
-  live_base_branch: str,
-  live_base_sha: str,
-  repo_path: Path,
-  live_head_sha: str,
-  reviewed_head_sha: str,
-) -> str | None:
-  """Return the exact lease for an intentional reviewed child restack.
-
-  A standalone or root PR update must remain a fast-forward. A reviewed child
-  may legitimately stop containing its old public commit when its parent was
-  rebuilt first. In that one complete-stack case, preserve the no-overwrite
-  invariant by requiring the recorded public child head and using it as an
-  exact force-with-lease compare-and-swap.
-  """
-  expected_base_branch = str(stack.get("base_branch") or "")
-  if live_base_branch != expected_base_branch:
-    raise ContributionSubmitError(
-      "This pull request changed after the stack update was reviewed. Nothing "
-      "was pushed for this layer.",
-      code="review_refresh_needed",
-      detail="The pull request now targets a different base branch.",
-    )
-  if int(stack.get("position") or 0) > 1:
-    reviewed_base_sha = str((record.get("plan") or {}).get("base_sha") or "")
-    if (
-      not _GIT_SHA.fullmatch(reviewed_base_sha)
-      or live_base_sha != reviewed_base_sha
-    ):
-      raise ContributionSubmitError(
-        "This pull request changed after the stack update was reviewed. Nothing "
-        "was pushed for this layer.",
-        code="review_refresh_needed",
-        detail="The pull request's base branch moved from the reviewed parent commit.",
-      )
-  if not (
-    _GIT_SHA.fullmatch(live_head_sha)
-    and _GIT_SHA.fullmatch(reviewed_head_sha)
-  ):
-    _assert_reviewed_update_contains_live_head(
-      repo_path,
-      live_head_sha,
-      reviewed_head_sha,
-    )
-  try:
-    _assert_reviewed_update_contains_live_head(
-      repo_path,
-      live_head_sha,
-      reviewed_head_sha,
-    )
-    return None
-  except ContributionSubmitError as exc:
-    if (
-      exc.code != "review_refresh_needed"
-      or exc.detail
-      != "The reviewed branch does not contain the pull request's current head."
-    ):
-      raise
-  expected_public_head = str(record.get("last_submit_push_sha") or "")
-  if (
-    int(stack.get("position") or 0) > 1
-    and str(stack.get("parent_record_id") or "")
-    and _GIT_SHA.fullmatch(expected_public_head)
-    and live_head_sha == expected_public_head
-  ):
-    return expected_public_head
-  raise ContributionSubmitError(
-    "This pull request changed after the update was reviewed. Nothing was pushed. "
-    "Ask the agent to refresh and review it against the current pull request.",
-    code="review_refresh_needed",
-    detail="The reviewed branch does not contain the pull request's current head.",
-  )
-
-
 def _autopilot_post_reply(
   repo: str, number: int, text: str, in_reply_to: int | None,
   head_repository: str, branch: str,
@@ -7045,11 +6174,8 @@ def _autopilot_followable_fields(record: dict) -> dict:
       status_code=409,
       detail="Following can be switched on only for an open pull request.",
     )
-  if isinstance(plan.get("stack"), dict):
-    raise HTTPException(
-      status_code=409,
-      detail="A pull request that is part of a stack cannot be followed.",
-    )
+  if in_retired_stack(record):
+    raise HTTPException(status_code=409, detail=RETIRED_STACK_MESSAGE)
   try:
     fields = _autopilot_grant_fields(record)
   except ContributionSubmitError as exc:

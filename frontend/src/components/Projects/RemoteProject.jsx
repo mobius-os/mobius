@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import { leaveReceivedProject, receivedInvitesQuery } from '../../lib/receivedProjectInvites.js'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
-import MemberProject, { MemberProjectChat, useMembership } from './MemberProject.jsx'
+import MemberProject, { useMembership } from './MemberProject.jsx'
 
 // A project that lives on another Möbius, opened inside this one like any
 // project (MemberProject). Nothing is copied here. Its id here is
@@ -33,10 +33,6 @@ export default function RemoteProject({ projectId, invite, ...workspace }) {
     />
   )
 }
-
-// A remote project's chat in a shell tab of its own, from a layout saved
-// before chats opened inside the project.
-export const RemoteProjectChat = MemberProjectChat
 
 // A result of a remote project in its own tab: rebuilding it is for those
 // who may edit the project.

@@ -1,7 +1,7 @@
 """An app's use of the owner's paired devices: what it may see, and the owner's answers.
 
 An app that declares ``permissions.use_devices`` sees the names of the devices
-paired through Connect. It can run nothing on one until the owner allows that
+paired in Settings › Devices. It can run nothing on one until the owner allows that
 device for that app, on the shell's own confirm sheet (owner grant ``device``);
 withdrawing needs no confirmation. Only the app's reviewed service may then run
 commands, and only its own (``routes/connect.get_command_sender``).
@@ -91,7 +91,7 @@ def confirm_sheet(db: Session, app_id: int, choice: DeviceChoice) -> tuple[str |
       "label": "What it allows",
       "value": (f"{app.name} can run commands on {name} with your account there: read and "
                 "change files, and control programs. Allow it only if you trust this app. "
-                "You can turn it off in the app or by removing the device in Connect."),
+                "You can turn it off in the app or by removing the device in Settings › Devices."),
     }],
     "verb": "Allow", "tone": "caution",
   }

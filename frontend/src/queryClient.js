@@ -105,6 +105,28 @@ function persistedCacheEntry(query) {
   return confirmedModelPrefsEntry(query)
 }
 
+// Account photos are a few kilobytes. Every start waits for the saved cache to
+// be read, so an unusually large one is shown but not saved.
+const SAVED_IMAGE_MAX_BYTES = 256 * 1024
+
+/** Keep an account photo only while the account data saved beside it names it,
+ * so a sign-out, a disconnect or a new photo also removes the old one from
+ * disk. Both save paths apply this. */
+export function keepNamedImages(persistedClient) {
+  const queries = persistedClient?.clientState?.queries
+  if (!Array.isArray(queries)) return persistedClient
+  const saved = head => queries.find(query => query?.queryKey?.[0] === head)?.state?.data
+  const named = new Set([saved('identity-summary')?.avatar, saved('github')?.login])
+  return {
+    ...persistedClient,
+    clientState: {
+      ...persistedClient.clientState,
+      queries: queries.filter(({ queryKey, state } = {}) => queryKey?.[0] !== 'authed-image'
+        || (named.has(queryKey[2]) && state?.data?.bytes.byteLength <= SAVED_IMAGE_MAX_BYTES)),
+    },
+  }
+}
+
 /** Bound steady-state IndexedDB growth without changing the live query cache:
  * the most recently updated chats keep their last page of history, older
  * chats' history is left out, and every kept entry is normalised as above.
@@ -182,7 +204,7 @@ export function restorePersistedClient(storedClient) {
 const throttledPersister = createAsyncStoragePersister({
   storage: backgroundSaveStorage,
   throttleTime: 1000,
-  serialize: compactPersistedChatDetails,
+  serialize: persistedClient => compactPersistedChatDetails(keepNamedImages(persistedClient)),
   deserialize: restorePersistedClient,
 })
 
@@ -207,17 +229,19 @@ export const persistOptions = {
 
 // Decide whether a query's cache entry is mirrored to IndexedDB.
 //
-// Top-level domains (chats, messages, theme, apps, app-consent) match on the
-// first key segment. Settings persists what its overview paints, so it opens
+// Top-level domains (chats, chats shared with the owner, messages, theme, apps,
+// app-consent) match on the first key segment. Settings persists what its overview paints, so it opens
 // from disk with every row filled while the live reads revalidate:
 //   - ['settings']                          → provider config + CLI versions
 //   - ['settings','provider-usage',<id>]    → each provider's usage snapshot
+//   - ['settings','row',<name>]             → a row's counts or state (useSavedRow.js)
 //   - ['auth','providers','status']         → canonical provider state
 //   - ['platform','status']                 → last-known release identity
 //   - ['platform','auto-update']            → the automatic update schedule
 //   - ['platform','version']                → release channel and local change counts
 //   - ['github','status']                   → GitHub login and scope flags
 //   - ['identity-summary']                  → Möbius handle, avatar fingerprint, mode
+//   - ['authed-image',<path>,<key>]         → those two accounts' photos (keepNamedImages)
 // The model picker persists what it needs to offer the owner's own choices
 // while the server restarts or after a cold offline open:
 //   - ['models', 'registry']                → the model catalogue
@@ -226,7 +250,7 @@ export const persistOptions = {
 // setup-status gate is short-lived, and the full Möbius identity carries the
 // private email, the avatar address and the account's deployments. A shared-browser guest uses
 // its own memory-only client (App.jsx), so it never reads or writes this cache.
-const PERSISTED_HEADS = new Set(['chats', 'chat-messages', 'theme', 'apps', 'app-consent'])
+const PERSISTED_HEADS = new Set(['chats', 'chat-invites', 'chat-messages', 'theme', 'apps', 'app-consent', 'authed-image'])
 const PERSISTED_FULL_KEYS = new Set([
   JSON.stringify(['settings']),
   JSON.stringify(['auth', 'providers', 'status']),
@@ -241,7 +265,7 @@ const PERSISTED_FULL_KEYS = new Set([
 
 export function shouldPersistQueryKey(queryKey) {
   if (PERSISTED_HEADS.has(queryKey[0])) return true
-  if (queryKey[0] === 'settings' && queryKey[1] === 'provider-usage') return true
+  if (queryKey[0] === 'settings' && ['provider-usage', 'row'].includes(queryKey[1])) return true
   return PERSISTED_FULL_KEYS.has(JSON.stringify(queryKey))
 }
 
@@ -266,11 +290,11 @@ export async function flushPersistedQueryCache(client = queryClient) {
   // Preserve the complete loaded chat window (no transcript compaction) but
   // still keep an unsaved preference edit from being written as the owner's
   // confirmed choice, exactly as the throttled save does.
-  const persistedClient = mapPersistedQueries({
+  const persistedClient = mapPersistedQueries(keepNamedImages({
     buster: QUERY_CACHE_BUSTER,
     timestamp: Date.now(),
     clientState: dehydrate(client, persistOptions.dehydrateOptions),
-  }, confirmedModelPrefsEntry)
+  }), confirmedModelPrefsEntry)
   await writeSavedQueryCache(persistedClient)
 }
 

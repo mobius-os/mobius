@@ -22,9 +22,11 @@ import os
 import shutil
 import time
 import uuid
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,11 @@ _PROVIDER_TIMEOUT_SECONDS = 12.0
 # parallel chats and browsers converge on this read. Claude's usage service
 # rate-limits it; one reading per half minute is ample for a gauge.
 _PROVIDER_USAGE_FRESH_SECONDS = 30.0
+# Reading Codex's allowance starts its whole app-server process, so while
+# nothing here spends it the reading is held longer. Spending it here
+# (`spending_allowance`) or an explicit refresh (`provider_usage_due`) ends
+# the longer hold.
+_PROVIDER_USAGE_IDLE_SECONDS = {"codex": 5 * 60.0}
 _PROVIDER_USAGE_STALE_SECONDS = 10 * 60.0
 # When a provider refuses the read (HTTP 429 without a usable Retry-After), the
 # next probe waits this long, doubling per consecutive refusal up to the stale
@@ -115,6 +122,8 @@ def _refusal_backoff(refusals: int) -> float:
 _provider_usage_cache: dict[tuple[str, str], _CachedProviderUsage] = {}
 _provider_usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _provider_usage_generation: dict[tuple[str, str], int] = {}
+_provider_usage_due_at: dict[tuple[str, str], float] = {}
+_provider_allowance_spenders: dict[tuple[str, str], int] = {}
 _claude_reset_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
 
@@ -124,6 +133,39 @@ def forget_provider_usage(provider_id: str, data_dir: str) -> None:
   _provider_usage_generation[key] = _provider_usage_generation.get(key, 0) + 1
   _provider_usage_cache.pop(key, None)
   _last_reading_path(data_dir, provider_id).unlink(missing_ok=True)
+
+
+def provider_usage_due(provider_id: str, data_dir: str) -> None:
+  """Hold the current reading, or one still in flight, no longer than usual.
+
+  For work that spends allowance, and for a caller that needs the freshest
+  reading. It never shortens the ordinary fresh window or a refusal
+  backoff, so many turns ending together still share one probe.
+  """
+  key = _cache_key(provider_id, data_dir)
+  _provider_usage_due_at[key] = time.monotonic()
+  cached = _provider_usage_cache.get(key)
+  if cached is not None and not cached.stale and cached.snapshot.get("state") == "ready":
+    cached.next_check_at = min(
+      cached.next_check_at, cached.observed_at + _PROVIDER_USAGE_FRESH_SECONDS,
+    )
+
+
+@contextmanager
+def spending_allowance(provider_id: str, data_dir: str) -> Iterator[None]:
+  """Keep readings on the ordinary fresh window while this work spends allowance.
+
+  Wraps every call here that uses the provider's plan: a turn, a compaction
+  or a side question. The longer idle hold returns once none is running.
+  """
+  key = _cache_key(provider_id, data_dir)
+  _provider_allowance_spenders[key] = _provider_allowance_spenders.get(key, 0) + 1
+  provider_usage_due(provider_id, data_dir)
+  try:
+    yield
+  finally:
+    _provider_allowance_spenders[key] -= 1
+    provider_usage_due(provider_id, data_dir)
 
 
 def provider_allowance_changed(provider_id: str, data_dir: str) -> None:
@@ -519,9 +561,60 @@ def _first_units(source: dict[str, Any], keys: tuple[str, ...]) -> float | None:
   return None
 
 
+# What Möbius shows as one credit, in micro-credits: $1 buys 1,000 credits.
+# The same step as frontend/src/lib/creditsMoney.js.
+_MICRO_PER_SHOWN_CREDIT = 1_000
+
+
+def bought_credits_unusable(payload: dict[str, Any]) -> bool:
+  """Whether the owner has bought credits that cannot pay for models now, such
+  as while a card payment is disputed: the gateway then counts none of them in
+  ``spendable_units``, only what it holds itself.
+  """
+  credits, balance = payload.get("credits"), payload.get("balance")
+  if not isinstance(credits, dict) or not isinstance(balance, dict):
+    return False
+  spendable, available = (
+    _units(balance.get(name)) for name in ("spendable_units", "available_units"))
+  if spendable is None or available is None or not _units(credits.get("bought_micro")):
+    return False
+  return spendable <= max(0, available - (_units(balance.get("debt_units")) or 0))
+
+
+def _mobius_credit_balance(payload: dict[str, Any]) -> str | None:
+  """Everything the owner's credits can still pay for, as ``"3640.25 credits"``.
+
+  Unrounded: the screens round it as they round every credit amount. None
+  while the credits they bought cannot be read.
+  """
+  parts = [_units(payload["credits"].get(name)) for name in (
+    "bought_micro", "model_only_micro", "owed_micro")]
+  if None in parts:
+    return None
+  bought, model_only, owed = parts
+  if bought_credits_unusable(payload):
+    bought = 0
+  micro = int(max(0, bought + model_only - owed))
+  return f"{Decimal(micro) / _MICRO_PER_SHOWN_CREDIT:f} credits"
+
+
 def normalize_mobius_usage(payload: Any) -> dict[str, Any]:
-  """Normalize the subscription's API-credit balance into one gauge."""
+  """Normalize the owner's Möbius credit.
+
+  A gateway that reports the one credit balance gives a balance and no gauge:
+  money in a wallet has no "full". An older one's grants fill one gauge.
+  """
   source = payload if isinstance(payload, dict) else {}
+  if isinstance(source.get("credits"), dict):
+    shown = _mobius_credit_balance(source)
+    return {
+      "state": "ready" if shown is not None else "unavailable",
+      "plan_label": "Möbius",
+      "windows": [],
+      "credit_balance": shown,
+      # Credits can be there and not pay, such as while a payment is disputed.
+      "credit_spendable": bool(_units((source.get("balance") or {}).get("spendable_units"))),
+    }
   balance = source.get("balance")
   balance = balance if isinstance(balance, dict) else source
   plan = source.get("plan")
@@ -1230,8 +1323,8 @@ def _restored_reading(
 ) -> _CachedProviderUsage | None:
   """The reading from before a restart, aged by the time since it was taken.
 
-  It is due for a probe at once and served only while the ordinary stale
-  rules allow (recent enough and no reset has passed).
+  It is due for a probe at once and served only as far as the ordinary
+  fallback rules allow (``_fallback_reading``).
   """
   try:
     saved = json.loads(_last_reading_path(data_dir, provider_id).read_text())
@@ -1239,7 +1332,7 @@ def _restored_reading(
     snapshot = saved["snapshot"]
   except (OSError, ValueError, KeyError, TypeError, OverflowError):
     return None
-  if not 0 <= age <= _PROVIDER_USAGE_STALE_SECONDS:
+  if not (math.isfinite(age) and age >= 0):
     return None
   if not isinstance(snapshot, dict) or snapshot.get("state") != "ready":
     return None
@@ -1250,13 +1343,48 @@ def _restored_reading(
   )
 
 
-def _stale_reading_is_servable(cached: _CachedProviderUsage, now: float) -> bool:
-  """A fallback reading never outlives the stale bound or a provider reset."""
-  return (
-    cached.snapshot.get("state") == "ready"
-    and now - cached.observed_at <= _PROVIDER_USAGE_STALE_SECONDS
-    and _snapshot_resets_are_current(cached.snapshot)
-  )
+def _fallback_reading(
+  cached: _CachedProviderUsage, now: float,
+) -> dict[str, Any] | None:
+  """What an older reading may still say while the provider gives no new one.
+
+  A recent reading whose windows are all current is served whole. Past the
+  stale bound, or once any window has reset, only the weekly window is kept,
+  until its own reset: a week moves slowly, so its last figure stays useful,
+  while a short window or an account fact that old would mislead.
+  """
+  snapshot = cached.snapshot
+  if snapshot.get("state") != "ready":
+    return None
+  if (
+    now - cached.observed_at <= _PROVIDER_USAGE_STALE_SECONDS
+    and _snapshot_resets_are_current(snapshot)
+  ):
+    kept = copy.deepcopy(snapshot)
+  else:
+    current = datetime.now(UTC)
+    windows = snapshot.get("windows", [])
+    weekly = [
+      copy.deepcopy(window) for window in windows
+      if window.get("kind") == "weekly"
+      and _reset_iso(window.get("resets_at")) is not None
+      and not _window_has_reset(window, current)
+    ]
+    if not weekly:
+      return None
+    kept = {
+      "state": "ready",
+      "plan_label": snapshot.get("plan_label"),
+      "windows": weekly,
+      # A gauge for one of these reads as unknown, not as absent from the plan.
+      "expired_kinds": sorted(
+        {window.get("kind") or "other" for window in windows} - {"weekly"}
+      ),
+      "credit_balance": None,
+      "observed_at": snapshot.get("observed_at"),
+    }
+  kept["stale"] = True
+  return kept
 
 
 def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
@@ -1270,15 +1398,15 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
     # it refresh under the usual lock, without shortening refusal backoff.
     if not _snapshot_resets_are_current(cached.snapshot):
       return None
-  if cached.stale and not _stale_reading_is_servable(cached, now):
-    # Still inside a refusal backoff, but the old reading has expired.
-    return {
+  if cached.stale:
+    # Still inside a refusal backoff; the old reading may have expired in it.
+    return _fallback_reading(cached, now) or {
       **_unavailable(cached.snapshot.get("plan_label")),
       "stale": False,
       "refused": cached.consecutive_refusals > 0,
     }
   snapshot = copy.deepcopy(cached.snapshot)
-  snapshot["stale"] = cached.stale
+  snapshot["stale"] = False
   return snapshot
 
 
@@ -1383,11 +1511,12 @@ async def read_provider_usage(
 
   A connected provider's usage service is advisory and can fail independently
   from chat authentication. A recent successful observation is safer and more
-  useful than erasing the gauge after one failed probe, but it must never live
-  past either the stale bound or a provider reset. Every answer is held until
-  its entry's ``next_check_at``: the fresh window after a read, or a growing
-  backoff after the provider refuses the read, so parallel chats and browsers
-  never turn one refusal into a sustained rate limit.
+  useful than erasing the gauge after one failed probe, but a window must never
+  live past its own reset, and only the weekly one past the stale bound
+  (``_fallback_reading``). Every answer is held until its entry's
+  ``next_check_at``: the fresh window after a read (longer for an idle Codex),
+  or a growing backoff after the provider refuses the read, so parallel chats
+  and browsers never turn one refusal into a sustained rate limit.
   """
   key = _cache_key(provider_id, data_dir)
   held = None if force_refresh else _held_usage(key)
@@ -1411,6 +1540,7 @@ async def read_provider_usage(
     for attempt in range(2):
       generation = _provider_usage_generation.get(key, 0)
       refusals = 0
+      started_at = time.monotonic()
       try:
         snapshot = await _provider_snapshot(provider_id, data_dir)
         next_check_at = time.monotonic() + _PROVIDER_USAGE_FRESH_SECONDS
@@ -1443,9 +1573,19 @@ async def read_provider_usage(
       # It is still a successful read: even with no gauge left, its account
       # facts supersede the older reading here and on disk. A saved reading
       # that is not ready is never restored, so no fallback revives it.
-      observed = copy.deepcopy(_without_past_reset_windows(snapshot))
+      current = _without_past_reset_windows(snapshot)
+      observed = copy.deepcopy(current)
       observed["observed_at"] = datetime.now(UTC).isoformat()
       observed["stale"] = False
+      # A late answer that lost a window is asked again soon, never held.
+      if (
+        current is snapshot
+        and not _provider_allowance_spenders.get(key)
+        and _provider_usage_due_at.get(key, -math.inf) < started_at
+      ):
+        next_check_at = max(
+          next_check_at, now + _PROVIDER_USAGE_IDLE_SECONDS.get(provider_id, 0.0),
+        )
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,
@@ -1459,18 +1599,15 @@ async def read_provider_usage(
       _last_reading_path(data_dir, provider_id).unlink(missing_ok=True)
       return snapshot
 
-    if (
-      not force_refresh
-      and prior is not None
-      and _stale_reading_is_servable(prior, now)
-    ):
+    fallback = _fallback_reading(prior, now) if prior is not None else None
+    if fallback is not None:
       # Keep the original observation age for the stale ceiling.
       prior.next_check_at = next_check_at
       prior.stale = True
       prior.consecutive_refusals = refusals
-      fallback = copy.deepcopy(prior.snapshot)
-      fallback["stale"] = True
-      return fallback
+      # A forced read wants current evidence only; later displays still have
+      # the older reading.
+      return {**snapshot, "stale": False} if force_refresh else fallback
 
     unavailable = copy.deepcopy(snapshot)
     unavailable["stale"] = False
@@ -1502,6 +1639,8 @@ def usage_confirms_allowance(snapshot: dict[str, Any], model: str | None) -> boo
   """
   if snapshot.get("state") != "ready" or snapshot.get("stale"):
     return False
+  if snapshot.get("credit_spendable") is True:
+    return True  # A balance has no window: it can pay or it cannot.
 
   def limits_model(window: dict[str, Any]) -> bool:
     family = _MODEL_FAMILY_WINDOWS.get(window["id"])

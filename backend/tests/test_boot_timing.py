@@ -1,5 +1,6 @@
 import json
 import logging
+import sys
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -222,3 +223,12 @@ async def test_a_degraded_boot_still_records_how_far_it_got(tmp_path, monkeypatc
   (record,) = boot_timing.read_jsonl_records(boot_timings_path(tmp_path))
   assert record["outcome"] == "degraded"
   assert record["steps"][-1][0] == "start process services"
+
+
+@pytest.mark.asyncio
+async def test_the_server_takes_shorter_thread_turns_than_python_does(tmp_path, monkeypatch):
+  main = _inert_lifespan(monkeypatch, boot=DatabaseBootResult())
+  monkeypatch.setattr(main.settings, "data_dir", str(tmp_path))
+
+  async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
+    assert sys.getswitchinterval() == pytest.approx(0.001)

@@ -1,10 +1,11 @@
 /* App block parts. A static block is a conversation-authored snapshot with
    links into the app; nothing app-owned runs until the reader explicitly
    opens the embedded view. */
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { appFrameVersion } from '../../../lib/appVersion.js'
 import { sharedBrowserShellHref } from '../../../lib/sharedBrowserWorkspace.js'
+import { ChatSurfaceHiddenContext } from '../chatSurfaceHiddenContext.js'
 import { openInternalLink } from '../internalLink.js'
 import { openExistingChat } from '../../../lib/appChatNavigation.js'
 import { appBlockHref, transcriptHostRequest } from './appBlock.js'
@@ -147,15 +148,17 @@ export function BlockItems({ items, onInternalNav, actionFor, listEdgeRefs = nul
 }
 
 /** The app's ordinary visible view, mounted only after the reader asks, with
- *  one pending intent delivered exactly once. */
+ *  one pending intent delivered exactly once. A chat kept off screen hides it,
+ *  so it lets go of the microphone and the screen. */
 export function AppBlockView({ app, intent, height, onHostRequest }) {
+  const hidden = useContext(ChatSurfaceHiddenContext)
   const pending = useMemo(() => ({ intent, nonce: crypto.randomUUID() }), [intent])
   const [delivered, setDelivered] = useState(false)
   return <div className="md-app-block__view" style={{ height }}>
     <Suspense fallback={<p role="status">Opening {app.name}…</p>}>
       <AppCanvas appId={app.id} appName={app.name} appSlug={app.slug} version={appFrameVersion(app)}
         storageGeneration={app.storage_generation} offlineCapable={app.offline_capable === true}
-        capabilityContract={app.capability_contract || null} active={false} visible interactive
+        capabilityContract={app.capability_contract || null} active={false} visible={!hidden} interactive
         navigationTarget={false} pendingIntent={delivered ? null : pending} onIntentDelivered={() => setDelivered(true)}
         onHostRequest={onHostRequest} />
     </Suspense>

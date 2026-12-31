@@ -9,7 +9,6 @@ import { makeChat } from '../../runtime/chat.js'
 import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
 // The chat pane's own layout (.project-share__chat, .remote-project-chat).
 import './ProjectShare.css'
-import { BackTitle } from './BackLink.jsx'
 import ChatGreeting from './ChatGreeting.jsx'
 import { supportsDesktopPaneComposerFocus } from '../Shell/paneChatFocus.js'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
@@ -212,14 +211,12 @@ export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat,
   )
 }
 
-// One chat in the embedded chat frame. In a project tab it is the frame alone:
-// the tab names it, and Share and Delete are in its sidebar row's menu. A
-// shell tab of its own (a layout saved before chats opened in the project)
-// keeps a bar with Back and its title.
+// One chat in the embedded chat frame, alone: its project tab names it, and
+// Share and Delete are in its sidebar row's menu.
 //
 // `owner` opens a chat a member shared, for the project's owner to read.
 // `focus` puts the cursor in the composer once the frame is up (New chat).
-export function GuestChatPane({ projectId, projectName = '', chat, canWrite, focus = false, onBack = null, onError, owner = false }) {
+export function GuestChatPane({ projectId, chat, canWrite, focus = false, onError, owner = false }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
@@ -231,7 +228,7 @@ export function GuestChatPane({ projectId, projectName = '', chat, canWrite, foc
   const [framed, setFramed] = useState(false)
   // The chat as the list last saw it: the server titles a new chat from its
   // first message and may retitle it when that turn ends, so the list is
-  // refetched on both and the header follows it.
+  // refetched on both.
   const chats = useQuery(owner ? memberChatsQuery(projectId) : guestChatsQuery(projectId))
   const current = chats.data?.find(row => row.id === chat.id) || chat
 
@@ -268,12 +265,7 @@ export function GuestChatPane({ projectId, projectName = '', chat, canWrite, foc
   }, [queryClient, projectId, chat.id, chat.mine, canWrite, owner])
 
   return (
-    <section className={`project-share__chat${onBack ? '' : ' project-share__chat--bare'}`}>
-      {onBack && (
-        <div className="project-share__chat-head">
-          <BackTitle to={projectName || 'Project'} onBack={onBack}><h2>{current.title}</h2></BackTitle>
-        </div>
-      )}
+    <section className="project-share__chat">
       <div className="project-share__chat-frame" ref={mountRef} />
       {!framed && current.has_messages === false && <ChatGreeting className="project-share__chat-greeting" />}
     </section>

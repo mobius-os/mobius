@@ -5,7 +5,7 @@ import { deviceId } from '../../lib/sharedFolders/folderStore.js'
 
 async function fetchOtherFolders() {
   const response = await api.sharedFolders.list()
-  if (!response.ok) return []
+  if (!response.ok) throw new Error('shared folders could not be read')
   const { folders = [] } = await response.json()
   const here = deviceId()
   return folders.filter(folder => folder.device?.id !== here)
@@ -15,6 +15,7 @@ async function fetchOtherFolders() {
 // share it, so opening the page shows the folders at once and refreshes them
 // quietly rather than flashing a loading state.
 let lastAnswer = null
+const NO_FOLDERS = []
 
 /** One entry per browser, in the order the server lists their folders. */
 export function groupByDevice(folders) {
@@ -31,13 +32,14 @@ export function groupByDevice(folders) {
 /**
  * `loaded` turns true once the first answer (or failure) has settled and stays
  * true, so a later refresh updates the list quietly instead of blanking it.
+ * `answered` says the list shown came from the server; until then it is empty.
  *
  * Fetched when Settings shows it, when this browser's own folders change, and
  * when the owner comes back to the tab. Never on a timer: whether another
  * browser is online only matters while someone is looking.
  */
 export default function useOtherDeviceFolders(localFolders) {
-  const [folders, setFolders] = useState(lastAnswer ?? [])
+  const [answer, setAnswer] = useState(lastAnswer)
   const [loaded, setLoaded] = useState(lastAnswer !== null)
   const [refreshes, setRefreshes] = useState(0)
   const refresh = useCallback(() => setRefreshes(count => count + 1), [])
@@ -48,7 +50,7 @@ export default function useOtherDeviceFolders(localFolders) {
     fetchOtherFolders()
       .then(list => {
         lastAnswer = list
-        if (current) setFolders(list)
+        if (current) setAnswer(list)
       })
       .catch(() => {})
       .finally(() => { if (current) setLoaded(true) })
@@ -69,6 +71,7 @@ export default function useOtherDeviceFolders(localFolders) {
     refresh()
   }, [refresh])
 
+  const folders = answer ?? NO_FOLDERS
   const devices = useMemo(() => groupByDevice(folders), [folders])
-  return { folders, devices, loaded, pause }
+  return { folders, devices, loaded, answered: answer !== null, pause }
 }

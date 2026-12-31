@@ -63,7 +63,7 @@ Table `owner_input_requests`, one row per request:
 | column | meaning |
 | - | - |
 | `id` | stable identity; answers, drafts, a secret's receipt and a restart's wait key on it |
-| `chat_id`, `goal_id`, `created_by_run_id` | ownership; the creator run is also where the question was asked (served as `asking_run_id`, which owns its one trace mark) |
+| `chat_id`, `goal_id`, `created_by_run_id` | ownership; the creator run is also where the question was asked (served as `asking_run_id`) |
 | `key` | agent-chosen stable name, unique per chat among open rows and the only reference an agent passes; `add` with an existing open key merges exactly like `update`, so a retry or a post-compaction re-ask cannot duplicate, and an identical re-add changes nothing |
 | `revision` | bumps on every *material* edit (prompt, fields, options, action binding) |
 | `spec_json` | kind, prompt, context, fields (below) |
@@ -88,7 +88,8 @@ and what the agent asked (its own `owner_input` tool call).
 Every request has a `kind` (default `question`), settled on its own:
 
 - `question`: options with immutable ids (`multiple: true` for several), free
-  text always allowed; or free text alone.
+  text always allowed; or free text alone. In a shared chat it may name the
+  one person it is `for` (next section).
 - `approval`: `prompt`, two or three options, and `work_key`, the exact action.
 - `restart`: no other fields.
 - `secret`: `title`, `description`, sealed `fields` and the pre-authored
@@ -98,6 +99,40 @@ Every request has a `kind` (default `question`), settled on its own:
 
 An option has a label and an optional description; there is no quiet close:
 every answer reaches the agent.
+
+### Who a question is for
+
+In a shared chat (`ChatShare`) a question is for anyone in it, unless the agent
+names one person with `for`: `"owner"` or a guest's `"@handle"`. The row keeps
+who that is in this chat, as their messages do (`chat_authors`: role, handle,
+member id), so someone invited again later under the same handle is not them.
+
+- **Everyone reads it, one person answers.** Every view is served the entry
+  with `for` (role and handle; `anyone` when nobody is named and others are in
+  the chat). `may_answer` takes an answer only from that person's own session:
+  the owner cannot answer for a guest, nor a guest, an app or a lent browser
+  for the owner. The panel draws someone else's question greyed, with nothing
+  to press (`WAITING`), and the record an answer leaves says who gave it.
+- **Attention follows it.** A question for a guest neither marks the chat as
+  needing the owner nor notifies them. It still fences what it `blocks`, and a
+  Goal waiting on named people only tells the owner so (`waiting_for` on its
+  handoff): "Waiting for @alice". Guests are not sent the Goal.
+- **It never outlives the person.** Their leaving or being removed withdraws
+  the questions only they could answer, with that reason, in the same commit,
+  and a request naming them is refused when they went before it was written.
+  Access that merely ran out does not: they can be let back in as themselves.
+- **Work that waited on nothing else goes on.** An answer starts the turn that
+  uses it, so the withdrawal starts one too, for the Goal or the plain work
+  that asked (`owner_input.continue_without_answer`), told which question
+  closed and why. While a turn runs or the chat is held, it waits in the queue
+  as an answer does, and is dropped there when that work has ended or something
+  else moves it by then (`closed_question_blocker`).
+- **Words typed for it are kept.** When the agent gives a question to someone
+  else, what this person had typed or attached moves to their message box, as
+  for a question that closed.
+- The agent may name someone else, or `"anyone"`, with an ordinary update.
+  Approvals, secrets, restarts and edit mode are always the owner's and take
+  no `for`.
 
 ### One tool
 
@@ -262,14 +297,18 @@ waited-on request is muted keeps its `owner_input` handoff, marked
 `muted: true`, and reads "Waiting (muted)"; the in-chat "Question waiting"
 nudge counts only requests that are not muted.
 
-**Where the block sits.** The server owns the block's site: `chats.owner_block_run_id` (`block_site`) is the latest reply root that no longer runs. Whenever a run leaves `running`, it moves to that run, whichever path did it (a natural end, Stop, a failed start, recovery, supersession, or a park): a `before_flush` listener (`_move_block_site`) watches `ChatRun.status` leave `running` through an ORM assignment (a raw SQL close would bypass it). A parked reply counts: it never grows, because every resume starts a new run. A park's later steps (resume pending, notified, retired) and a late close of an earlier run never move it. Showing requests does not move it. Every move bumps `owner_requests_version`, since the site is part of the versioned projection and a view refuses an equal version that differs: a move left unbumped (the restart drain parking an answer's turn with every shown request answered) would leave a view holding the old site, and requests shown later would be drawn there. The bump is published only while shown requests are open (then the block moves on screen, at a natural end before `done`); otherwise the next read, which every view makes when a run ends, brings it. Boot reconcile's rebuild of `pending_question_id` bumps it too when it changes. Migration 0133 backfilled it from each chat's latest run that is not running. The view places the unpinned block after the last loaded row of that reply through one pure function, `ownerBlockPlacement`, that the panel, the traces, the nudge and the reply footers all read; a site with no loaded reply row (a run that failed before replying, a reply outside the window, none yet) is the end of the window. It never infers the place from its own run state, so a reload and a second tab agree. While the owner is in the block it stays at the reply it was pinned to.
+**Where the block sits.** At the end of the conversation, always: below the last message, the reply being written, the Thinking row and any answer waiting for its turn. Only the current answer's footer line follows it.
+
+**While the agent works** the open requests step aside: from the start of a turn (or the press of the Submit, or the sent message, that starts one) until no turn runs or waits, they are not drawn, and then they come back below the reply. A message queued behind a pause that waits (a provider limit, storage, memory, processes, a busy host or model) is no waiting turn: nothing runs until the pause ends, which can be hours away, so the requests stay to be answered. `useOwnerBlockAside` decides it once per stretch of work, as it starts: if the owner is in the middle of answering (`ownerBlockInUse`: a pick, typed text or a file on an open request, focus in one, or text in a secure input) the block stays for all of it, so nothing is ever taken from under them. Hiding it once shortened the chat and pulled the view up; so the scroll controller first holds the conversation's place (`holdPlaceForQuestions`, contract R1), and the reply fills the room they left. What the owner already pressed or entered is not hidden. Two more things keep the open requests out: a barring card (the projection's `hidden`; a press or secure input the owner already sent stays until its record) and a loaded window of older history (`detached`), whose last row is not the conversation's end. The place needs no server field and no memory of its own, so a reload, a second tab and a return to the chat agree by construction.
+
+The server still stamps `chats.owner_block_run_id` (`block_site`, moved by `_move_block_site` when a `ChatRun` leaves `running`) and each record's `owner_block_run_id`. They place nothing now; a record saved before requests carried `asking_run_id` reads its site as the reply that asked. The move bumps `owner_requests_version`, and boot reconcile's rebuild of `pending_question_id` bumps it too.
 
 - **Shown projection.** A request is on the block from the show step that first shows it (a turn end, a Stop or failed close, a limit park, boot recovery), at its current revision and wording from then on: a reword of a shown request is shown at once (above), a new request only at its turn end. Startup finishes an interrupted show before a new request can be answered. `chats.owner_requests_version` orders detail, runtime and stream projections and advances on settlement and saved-card gating changes; an older response cannot confirm that a drafted request closed.
-- **Answered records.** One builder, `owner_record`, makes every owner record (the hidden continuation the transcript draws a settlement from): answers, a closure without an answer, a secret's settlement, and a Restart now press drawn on the record that shows it. Each carries one site, `owner_block_run_id`; records saved by earlier releases may also carry `answered_during_run`, which nothing writes any more and the view reads only when a record's site is not in its window. An answer's site is `validated_answer_site`: the block site, unless the view claims the reply it keeps the block pinned at (`answer_site_run_id`, sent only while pinned, by an answer and by Restart now alike) and that claim is a saved reply of this chat that no longer runs (finished or parked). Any other claim (unsaved, another chat's, still running, a legacy transcript) is recorded at the block site; placement never refuses an answer. Records appear in saved order after the last segment of that anchor's reply, before the block. An answered entry is drawn only as its record, from the commit that accepts the Submit: the answer response carries both the new projection (without the answered requests) and the record row, which the view commits together, so the record replaces the entries being sent at the same place and size (the foot's "Submitting…" becomes a quiet "Submitted"), and the block keeps nothing of them afterwards (no tab-local held answer). An answer given while a turn runs is saved in the queue and joins the transcript only when its own turn starts: until then the view remembers its record (`savedAnswerRecords`, from the response and from every read's `pending_messages`) and draws it at its place beside the transcript's rows, and only an accepted read with the record in neither the queue nor the transcript drops it. The block minimises on the press itself: from the press until the response, the block's one tab-local machine (`ownerPinReducer`) holds the ids being sent (`sending`); those entries stay drawn in place, greyed as their record is, and the unanswered entries fold into their trace line in the press's own frame, unless the owner is still in one of them. The trace of an unanswered neighbour at the block's reply sits in the row after the block from the press, which is where the record's saved `owner_unanswered` keeps it after the response and after reload, so nothing moves. A failed or refused Submit clears `sending`, and every entry is back as it was, with the error. A failure that is not a refusal (no response: a restart's drain, a dropped connection) first reads the chat once (its detail, with the transcript), as Restart now does, while the entries are still drawn as sent: only the answers' own record (the Submit's `cid`, in the transcript, or its continuation still queued behind a running turn) shows they were recorded; then the Submit counts as accepted (no "not sent" error, nothing left to resend) and that read's record is drawn for them at once. Requests that merely closed meanwhile (another tab's answer, an agent withdrawal) prove nothing: without the record the answers come back unsent, with the error. Those still open keep their drafts; the typed text and files of one that closed meanwhile move to the message box, as any closed request's do, since the read found them not saved. Only when that read itself fails (the outcome unknown) are the unchanged drafts of a closed request left out of the rescue, as answers that most likely landed. The entries being sent stay drawn while `sending` lists them, even after a newer list without them (the server publishes the list on the answers' commit, before the 202 that carries the record), and `sending` is cleared by the response whatever the view's state. A pane hidden meanwhile still applies the response's versioned list, so on return the answered requests never read as open; it reads the record then. A Submit from inside an unanswered entry keeps `sending` but does not fold (`folds: false`). The panel never draws an entry whose request the list dropped while it was being sent. A pressed Restart now and an entered secure input stay in the block, read-only, until a record in the transcript shows them (`recordedSettlementIds`), derived in the same render, so they are never drawn twice. An answer and Restart now picked together go out as one act, though the press is its own request after the answers are accepted: both are drawn as sent from the Submit (the press held with its `cid`), and until the server's projection has the press the view shows it in that Submit's record itself (`withPressesInRecords`), so the one card never splits into the record and the restart. A press made alone beside open questions stays in the block, its own record waiting, while the block still asks at that reply; once the block steps aside or moves on, the press stays where it was made. That is this tab's drawing only: a reload or a second tab draws the press's own record, above the block. Footer and opening rows share a slot below the block or its record. An unstamped legacy record keeps its saved position.
-- **Closed without an answer.** An agent withdrawal or resolution writes a durable unanswered-only record, stamped with the block site. Its folded "asked, not answered here" line survives reload and another pane; no tab-local aside trace is used. A secure-input trace shows its title, never secret values.
-- **A closed request keeps its trace until its record lands.** A projection without messages (a runtime read, the stream's `owner_requests_changed`) can close a shown request before any read brings the record the same commit wrote: an answer's commit publishes before its 202, and a withdrawal mid-run is read with the turn's end. The view keeps each request an applied, unhidden projection closed as a trace source (`closedAwaitingRecord`, read by `traceRequests`) until a record in the transcript names it, then forgets it (`withoutRecorded`), so the trace at the asking reply never blinks out and the reader never moves. The server writes a record for every shown request it closes, so each one lands; a request listed again is open again, and a barring card's hidden list closes nothing.
-- **Trace lines are always labelled.** A question's trace (`AsideTrace`: one line per prompt, "Approval · " before an approval's) always sits under its own "Asked a question" / "Asked N questions" header with the question icon, even at a reply whose saved activity already shows its own ask step line: in a long reply, unlabelled lines read as stray text.
-- **Temporary folding, not placement.** Every running turn hides the open block (an owner message, an answer, a helper result, a timer or a scheduled run alike); it returns at the turn's end. Engagement (focus, a press inside the block, its file chooser) keeps it visible and in place under the owner's finger, with a 30-second grace after leaving it, but never changes history. The pin is one reducer, `ownerPinReducer`: `released`, `pinned` at the reply where the block sits unpinned when a source engages, or `grace` there; its sources are the panel (focus or press, while the page is shown) and the chooser. A pin holds the requests the block drew (`holds`: the live ids at engage, and while pinned any the block draws since) and counts only while one of them is still open or on its way (`ownerPinHolds`, read by the placement, the answer-site claim and stepping aside alike), so requests asked after every one it held closed are placed at the server's site, never at an old pin (otherwise a Submit whose response a restart lost would leave a grace at the old reply, and the requests asked after the restart would be drawn there). Grace runs to a wall-clock deadline (`until`): its one timer is an effect that exists only while the pin is in grace and fires at the deadline, and a page shown again (`visibilitychange`, `pageshow`) checks the deadline itself, since a hidden page may pause timers; an engage after the deadline starts a new pin. An accepted Submit or a recorded Restart now press releases it (a completed answer is no blur to wait out) unless the owner is still in an unanswered entry. A touch that the browser takes for a scroll (`pointercancel`) is no press: it is withdrawn, returning to the grace it interrupted with the same deadline (`resumed`), and otherwise releasing with no grace. A hidden page counts as leaving the block (the chooser still holds it); shown again with focus still in the block, that focus continues a grace not yet past its deadline, and while a turn runs starts no new pin (the owner was away when it started). Reload starts released. The chat view is mounted per chat (`key={chatId}`), so none of this is scoped by chat id.
+- **Answered records.** One builder, `owner_record`, makes every owner record (the hidden continuation the transcript draws a settlement from): answers, a closure without an answer, a secret's settlement, and a Restart now press drawn on the record that shows it. A record is a row of the transcript like any message and is drawn at its saved place. An answered entry is drawn only as its record, from the press of Submit on: the view makes the record itself (`sentRecord`, foot "Submitting…"), draws it directly above what is still open, and the saved row takes its place by `cid` with nothing changed but that word. `unlistedAnswerRecords` is the one place for records the transcript does not hold yet: one whose own turn has started, or is about to, ends the transcript above what that turn writes (`opening`); one given while a turn runs joins that turn as a message sent straight to it does (`join_running_turn`), and what the turn writes next goes below it. The queue keeps answers first, in the order given, and offers the waiting ones again when a turn becomes ready and, on Codex, after each it takes (`offer_waiting_answers`). Until the turn takes it, or when it cannot (an approved restart, a turn on another Goal), it waits below the reply (`waiting`), as the server queues it, until its own turn begins. The saved rows are remembered by `cid` (`savedAnswerRecords`), so a slow read begun before the Submit takes nothing away.
+- **A Submit that fails.** The record goes and every entry is back as it was, with the error. A failure that is not a refusal (no response: a restart's drain, a dropped connection) first reads the chat once, while the record is still drawn: only the answers' own record (the Submit's `cid`, in the transcript, or its continuation still queued) shows they were recorded; then the Submit counts as accepted. Requests that merely closed meanwhile (another tab's answer, an agent withdrawal) prove nothing: without the record the answers come back unsent, with the error, which a record that arrives later takes away. Those still open keep their drafts; the typed text and files of one that closed meanwhile move to the message box, as any closed request's do. Only when that read itself fails (the outcome unknown) are the unchanged drafts of a closed request left out of the rescue, as answers that most likely landed. A pane hidden meanwhile still applies the response's versioned list, so on return the answered requests never read as open.
+- **Restart now.** A press made alone becomes a record of its own above what is still open. One picked with answers goes out as one act, though it is its own request after the answers are accepted: until the server's projection has the press, the view shows it in that Submit's record itself (`withPressesInRecords`), so the one card never splits. An entered secure input stays in the block, read-only, until a record shows it (`recordedSettlementIds`, derived in the same render), so nothing is ever drawn twice.
+- **Closed without an answer.** An agent withdrawal or resolution writes a durable unanswered-only record. It draws nothing in the chat; the asking reply's activity still shows the question.
+- **No line says a request was asked.** The card, open or answered, is the only thing the chat draws for a request; nothing is added at the reply that asked it (an "Asked for approval" line above the card said it twice, and came and went around a Submit). A request withdrawn or closed without an answer leaves no row either: the asking reply's own activity still opens to its question, options and outcome. The one row beside a card is "You approved: …", for an approval given in a message.
 - **Draft rescue.** If another tab, participant or agent closes an entry with typed text or files, those drafts move to the message box as soon as an applied (newer, versioned) projection lacks it; an older response is never applied, so it cannot close anything. A barring card's `hidden` list closes nothing, and a lost answer response is not rescued while the read after it could not tell whether it was saved (it most likely landed); one that read found not saved is. Drafts restored on remount for requests no longer listed are rescued only after the first server projection applied since mount.
 - **Look.** Inside one thin rounded outline, raised a little above the page
   while it is open (an opaque edge brighter than the page, a faint wash in
@@ -339,13 +378,16 @@ nudge counts only requests that are not muted.
 - **Files.** Each question and approval entry's paperclip is a `<label>` of
   one file input the chat view owns (`ownerAnswerFiles.jsx`), so the browser
   opens the chooser by its own activation, and a file chosen while the block
-  moved, stepped aside or was drawn again (a phone's chooser puts the page in
-  the background) lands on its entry by request id and revision, or in the
-  message box when that entry can no longer take it. An open chooser holds
-  the block. A chooser the browser closes by itself at once (within 300 ms,
+  was drawn again (a phone's chooser puts the page in the background) lands on its entry by request id and revision, or in the
+  message box when that entry can no longer take it. A chooser the browser closes by itself at once (within 300 ms,
   the window never losing focus: Chrome with a file dialog already pending
   out of sight) is said on its entry, with what still works.
-- **Scroll.** While the owner works in an entry (a press or focus on it) the
+- **Scroll.** After a send, and after a Submit whose answers are on screen,
+  the reply's end is followed and the questions still open wait below it, as
+  those a reply's end brings do (`ARCHITECTURE.md` R0). A reader at the block
+  as a turn they did not start begins keeps their place in the conversation. A Submit
+  whose answers are all scrolled out of view, or made from inside an entry it
+  leaves open, moves nothing. While the owner works in an entry (a press or focus on it) the
   chat holds their place on that entry, so a reply streamed nearby, a helper
   result, or an entry added or settled around it never moves it on screen.
   Typing in an entry's box holds it even when the view was following; an
@@ -364,8 +406,8 @@ card hides it.
   `[{request_id, revision, selected: [option ids], text}]` and attachments,
   each naming the `request_id` of one answer it carries.
   The writer records the answers and appends one hidden continuation in one
-  commit (`AppendPending.owner_answers`); it starts a turn or waits behind the
-  running one. A submission naming a request no longer offered at that
+  commit (`AppendPending.owner_answers`); it starts a turn, joins the running
+  one or waits behind it. A submission naming a request no longer offered at that
   revision is refused whole (409 `request_changed` with the ids), before
   anything is written; a malformed one is 409 `answer_invalid`. The writer's
   own write is conditional on the revision too, so an agent's reword that
@@ -373,15 +415,25 @@ card hides it.
   same `cid` is acknowledged (`status: duplicate`) without a second answer.
 - Picks and typed text never mix: a pick is an option id, typed text is text.
   An approval is settled only by exactly one of its own option ids; typed
-  text alone reaches the agent as a message and leaves it open. On an
+  text alone reaches the agent as a message and leaves it open. When those
+  words clearly choose, the agent settles it by naming the option (`resolve`,
+  `settle_by_typed_words`): the server checks that the owner typed them, in
+  their own session, on that request at its current wording, and shows them
+  the line with the option they chose. A reply the owner types meanwhile makes
+  that settlement fail. An app's approval and one that sends a review or
+  reply in the owner's name (`tick_only`, saved on every platform card; a card without it is
+  read as one) still need the tick. On an
   approval and a one-choice question a picked option is the whole answer:
   the panel sends a pick or the owner's reply (text and files), never both,
   and the server refuses both together (`answer_invalid`), so a reply never
-  grants an approval; a multiple-choice question takes picks and a reply
+  settles an approval by itself (a guarded GitHub action takes its words as a
+  citation, `owner_typed_messages.py`, only when they approve; words that
+  decline withdraw the card); a multiple-choice question takes picks and a reply
   together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
-  question, and attaches no files.
+  question, one that names a person only when that is them (409
+  `answer_invalid`), and attaches no files.
 - Files are uploaded as for a message and go with a question's or an
   approval's answer: like typed text they answer a question and leave an
   approval open; a restart takes none. They stay on the continuation.
@@ -461,7 +513,9 @@ queued ahead of later input and steered into that turn rather than dropped.
 `POST /api/secure-inputs/{chat}/{request id}/submit` with the
 `request_revision` shown; the pending -> consuming claim delivers them at most
 once, the consumer's fixed outcome answers the row and queues one
-continuation. Cancel names the revision too. A running consumer cannot be
+continuation. A turn running then takes that continuation at its next step
+(`join_running_turn`) when it can; otherwise it starts a turn. Cancel names the
+revision too. A running consumer cannot be
 withdrawn; Stop settles one already claimed as outcome unknown.
 
 **Following from another chat.** A shown question or approval is followable
@@ -472,6 +526,25 @@ registered when first shown and stamped when the request closes.
 
 Legacy Restart cards (a saved `question` block whose `platform_action.type` is `restart`) are history only. Migration `0134_close_legacy_owner_cards` closed every open one: an unanswered `awaiting_owner` card became `expired` and its unpressed armed wait was withdrawn (a wait that had already seen its ready boot was left to deliver); a `restart_requested` or `deferred` card whose wait no longer runs took its outcome (`activated`, `activation_uncertain` or `expired`); a chat whose `pending_question_id` named such a card was released. No code creates, presses or replies to one any more: the send route answers 410 `question_state_changed`, and the view draws it read-only with its status label. One path remains: a pressed or deferred card whose activation wait is still pending is moved to `activated` or `activation_uncertain` by the ready boot that settles that wait, as before.
 
+## Approvals an app asks for
+
+An installed app asks for the owner's yes through one of its own agent tools
+(`app/app_approvals.py`). The tool declares `owner_approval`; its service
+answers a call with `needs_approval`, and the platform records an ordinary
+approval row whose words are the app's, under a heading that opens with the
+app's name. The row's `app_approval` mark binds the app's installed version, the
+tool and the exact arguments. The next identical call from that chat uses the owner's answer once
+(`owner_approved`, `stage_approval_spent`) and hands the service the proof.
+The platform knows no app and no action here: what needs a yes, what to say
+and what to do with it stay in the app. An agent's edit rebuilds the row
+without its mark, so a reworded card approves nothing. Such a row takes no
+work claim, because its action runs inside the approved call.
+
+GitHub's own approvals (`routes/contribution_reviews.py`) use the same row, the
+same check and the same one-time use, and add what only they need: words read
+live from GitHub, a pinned account, and handing back a tick that certainly
+sent nothing.
+
 ## Guarantees
 
 | Guarantee | Mechanism | Test |
@@ -479,7 +552,7 @@ Legacy Restart cards (a saved `question` block whose `platform_action.type` is `
 | Nothing is settled at a revision the owner was not shown | `offered` on every settlement path; the writer's own write asserts that revision (an answer, a reply left open, a press, a secret's claim or Cancel), and a platform withdrawal never overwrites an answer | `test_state_transition_table`, `test_stale_batch_refuses_whole_and_still_waits`, `test_an_answer_never_lands_on_a_reword_committed_after_its_check`, `test_a_secret_is_never_used_or_cancelled_past_an_edit_after_its_check`, `test_a_platform_withdrawal_never_overwrites_an_answer_committed_after_its_read` |
 | Answering some requests leaves the rest answerable | answers per request id, no card to retire | `test_answering_some_requests_leaves_the_rest_answerable_now_and_again`, `test_partial_answers_leave_secret_and_restart_offered` |
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
-| An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
+| An approval is granted only by the owner: an explicit option, or their own words on it that the agent reads as one | option ids and text apart; one id of its own options; `settle_by_typed_words` verifies the words, the session and the wording | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
 | A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other` |
 | A pressed restart reads as restarted once it happened (a press after Stop excepted; see Limits) | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery`, `test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed` |
@@ -494,7 +567,8 @@ Legacy Restart cards (a saved `question` block whose `platform_action.type` is `
 
 ## Limits and failure cases
 
-- **Not covered.** A restart request asked by a turn that parks stays
+- **Not covered.** A guest is not notified of a question for them: they see it
+  in the chat. A restart request asked by a turn that parks stays
   unshown until the resumed turn ends. Every park other than a provider
   limit (`usage_limit`, `rate_limit`) is short and shows nothing of its own:
   the automatic retries (model capacity, memory, processes), a planned
@@ -546,8 +620,8 @@ judge later changes here against them.
    `blocks.tasks` to another Goal's task without moving its `goal_id`. A fix
    needs the request to name its Goal explicitly (or a turn to carry the Goal
    it works for) rather than inferring it from task ids.
-4. **The chat cache is written piecemeal.** The transcript (on `done`) and the
-   owner envelope (after the reveal) are cached separately, so a reload in
-   between can open with the new reply and the old block site, and the block
-   jumps once when the detail read lands. Owner: the chat runtime cache.
-   Fix: persist the transcript and the envelope together from one read.
+4. **The block site outlived its use.** `chats.owner_block_run_id`, the
+   `answer_site_run_id` an older client may still send and
+   `validated_answer_site` place nothing in the interface any more. Owner: the
+   owner-request writer. Fix: drop the claim and the column's moves, keeping
+   the stamp old records need.

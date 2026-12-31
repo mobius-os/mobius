@@ -457,6 +457,42 @@ def test_attic_prunes_to_bounded_rapid_edit_window(fw_dirs):
   assert not (attic / "gen-2").exists()
 
 
+def _publish_generation(fw_dirs, marker):
+  """Build and publish a generation that shares one unchanged chunk."""
+  _fw_build(fw_dirs["staging"], marker)
+  (fw_dirs["staging"] / "assets" / "shared-abc.js").write_text(
+    "// unchanged", encoding="utf-8",
+  )
+  assert fw._publish_built_dir(fw_dirs["staging"], marker) is True
+
+
+def test_unchanged_chunks_are_stored_once_across_retained_generations(fw_dirs):
+  for marker in ("g1", "g2", "g3", "g4"):
+    _publish_generation(fw_dirs, marker)
+
+  gens = sorted(fw_dirs["attic"].glob("gen-*"), key=fw._attic_gen_num)
+  assert len(gens) == 3
+  shared = [gen / "assets" / "shared-abc.js" for gen in gens]
+  assert len({path.stat().st_ino for path in shared}) == 1
+  # Dropping the generation that stored it first leaves the others complete.
+  fw.shutil.rmtree(gens[0])
+  assert [path.read_text() for path in shared[1:]] == ["// unchanged"] * 2
+
+
+def test_same_named_chunk_with_other_bytes_keeps_its_own_copy(fw_dirs):
+  for marker in ("g1", "g2", "g3"):
+    _fw_build(fw_dirs["staging"], marker)
+    (fw_dirs["staging"] / "assets" / "fixed-name.js").write_text(
+      f"// from {marker}", encoding="utf-8",
+    )
+    fw._publish_built_dir(fw_dirs["staging"], marker)
+
+  gens = sorted(fw_dirs["attic"].glob("gen-*"), key=fw._attic_gen_num)
+  assert [
+    (gen / "assets" / "fixed-name.js").read_text() for gen in gens
+  ] == ["// from g1", "// from g2"]
+
+
 def test_publish_reads_only_the_staging_generation(fw_dirs):
   # The source watcher is Vite now; Python publishes only the staging tree.
   # Attic content must never be copied forward into the next live generation.

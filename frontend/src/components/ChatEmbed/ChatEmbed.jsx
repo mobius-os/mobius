@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ChatView from '../ChatView/ChatView.jsx'
 import ErrorBoundary from '../ErrorBoundary/ErrorBoundary.jsx'
 import {
@@ -14,7 +14,7 @@ import {
   INIT, GUIDANCE, DESKTOP, READY, MESSAGE_SENT, TURN_DONE, ERROR, AUTH_EXPIRING,
   BOOTSTRAP_READY,
   CONTEXT_REQUEST, CONTEXT_RESPONSE, CONTEXT_RESPONSE_TIMEOUT_MS,
-  isEmbedMessage, isProjectChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
+  isEmbedMessage, isProjectChatInstance, isShellChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
   whenFrameHasFocus,
 } from '../../lib/chatEmbed.js'
 import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
@@ -23,7 +23,14 @@ import {
   EMPTY_TURN_DONE_GATE,
   advanceTurnDoneGate,
 } from '../../lib/chatRunSignal.js'
+import { OWNER_VIEWER } from '../ChatView/chatPeople.js'
 import './ChatEmbed.css'
+
+// A handle as the directory writes it (@ and up to 40 letters, digits, dots,
+// dashes or underscores), or '' for anything else.
+function guestHandle(value) {
+  return typeof value === 'string' && /^@[A-Za-z0-9._-]{1,40}$/.test(value) ? value : ''
+}
 
 // This document is intentionally inert after navigation. The opaque outer app
 // sandbox propagates inward, so it cannot read owner localStorage and does not
@@ -37,16 +44,22 @@ export default function ChatEmbed() {
   const [quickActions, setQuickActions] = useState(null)
   const [guidance, setGuidance] = useState(null)
   // A project's chat looks like the owner's project chats (lib/chatEmbed.js
-  // `isProjectChatInstance`): the new-chat greeting, and the desktop density
-  // the shell around it reads at.
+  // `isProjectChatInstance`), new-chat greeting included.
   const [projectChat, setProjectChat] = useState(false)
-  // The window around a project's chat decides desktop, not this frame's own
+  // A chat the shell shows as its own (`isShellChatInstance`) reads at the
+  // desktop density and sizes of the shell around it.
+  const [shellChat, setShellChat] = useState(false)
+  // The window around such a chat decides desktop, not this frame's own
   // width (INIT's `desktop`, then DESKTOP); null until the page has said.
   const [parentDesktop, setParentDesktop] = useState(null)
   // What the server-verified session may do: a reader (someone else's shared
   // project chat) may not send; a project member's own chat they pay for may
   // also be condensed and moved to another provider (chat:lifecycle).
   const [operations, setOperations] = useState([])
+  // Who is looking, for a shared chat's author labels: a guest of someone's
+  // shared chat names their own @handle (the session's, else INIT's
+  // `viewerHandle`, which only chooses which bubbles sit on the right).
+  const [viewer, setViewer] = useState(OWNER_VIEWER)
   // A project's New chat asks for the cursor in its composer (INIT's `focus`).
   const [composerRequest, setComposerRequest] = useState(null)
   const authorizedRef = useRef(false)
@@ -166,7 +179,7 @@ export default function ChatEmbed() {
         if (
           session.chat_id !== msg.chatId
           || session.instance_id !== msg.instanceId
-          || !['participant', 'reader'].includes(session.role)
+          || !['participant', 'reader', 'guest'].includes(session.role)
         ) throw new Error('authorization response mismatch')
         // A parent acknowledgement timeout may already have started a newer
         // one-use exchange. Never let a late response overwrite that newer
@@ -188,10 +201,15 @@ export default function ChatEmbed() {
 
         setEphemeralAuthSession(session.token, msg.instanceId)
         setOperations(Array.isArray(session.operations) ? session.operations : [])
+        setViewer(session.role === 'guest'
+          ? { role: 'guest', handle: guestHandle(session.handle) || guestHandle(msg.viewerHandle),
+            ownerHandle: guestHandle(session.owner_handle) }
+          : OWNER_VIEWER)
         chatIdRef.current = session.chat_id
         setChatId(session.chat_id)
         setPicker(typeof msg.picker === 'boolean' ? msg.picker : true)
         setProjectChat(isProjectChatInstance(msg.instanceId))
+        setShellChat(isShellChatInstance(msg.instanceId))
         if (typeof msg.desktop === 'boolean') setParentDesktop(msg.desktop)
         setQuickActions(Array.isArray(msg.quickActions) ? msg.quickActions : null)
         // INIT seeds guidance for a new document. A later session refresh must
@@ -296,20 +314,22 @@ export default function ChatEmbed() {
   }, []) // authorization state is held in refs after the one inert mount
 
   // The shell reads at desktop density, and at its desktop reading sizes, when
-  // its WINDOW is at least 1024px wide (lib/desktopDensity.js); a project's
-  // chat in it does too. This frame sits beside the project sidebar and can be
+  // its WINDOW is at least 1024px wide (lib/desktopDensity.js); its own
+  // chats in frames do too. This frame sits beside a sidebar and can be
   // narrower than 1024px in a desktop window, so the page's decision, not the
-  // frame's own width, decides its 1024px breakpoint.
-  useEffect(() => {
-    if (!projectChat) return undefined
+  // frame's own width, decides its 1024px breakpoint. Both apply before the
+  // chat first paints, or its message box would be drawn at one size and jump
+  // to the other.
+  useLayoutEffect(() => {
+    if (!shellChat) return undefined
     const root = document.documentElement
     root.classList.add(DESKTOP_DENSITY_CLASS)
     return () => root.classList.remove(DESKTOP_DENSITY_CLASS)
-  }, [projectChat])
-  useEffect(() => {
-    if (!projectChat || parentDesktop === null) return undefined
+  }, [shellChat])
+  useLayoutEffect(() => {
+    if (!shellChat || parentDesktop === null) return undefined
     return followDesktopBreakpoint(document, parentDesktop)
-  }, [projectChat, parentDesktop])
+  }, [shellChat, parentDesktop])
 
   // Do not render a chat id, loading text, cached data or any active controls
   // before the server has established the exact scoped principal.
@@ -323,7 +343,7 @@ export default function ChatEmbed() {
       canAskAgent={false}
       onReset={() => postToParent(ERROR, { error: 'render-crash' })}
     >
-      <div className={`chat-embed${projectChat ? ' chat-embed--project' : ''}`}>
+      <div className={`chat-embed${shellChat ? ' chat-embed--project' : ''}`}>
         <ChatView
           key={chatId}
           chatId={chatId}
@@ -331,6 +351,7 @@ export default function ChatEmbed() {
           embedGreeting={projectChat}
           readOnly={!operations.includes('chat:send')}
           embedOperations={operations}
+          viewer={viewer}
           showPicker={picker}
           guidance={guidance}
           quickActions={quickActions}

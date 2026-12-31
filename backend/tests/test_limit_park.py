@@ -836,6 +836,7 @@ def test_owner_message_queues_behind_future_limit_park(
 
   assert response.status_code == 202, response.text
   assert response.json()["status"] == "queued"
+  assert response.json()["running"] is False, "nothing for the page to stream"
   assert scheduled == []
   assert _run_row("rt-park-owner-queue")["status"] == "parked"
   pending = _chat_row(cid)["pending"]
@@ -3954,6 +3955,27 @@ def test_resource_resume_never_revives_an_earlier_stopped_request(
   ], runs=[(stopped, "stopped", False)])
   assert "count from one to twenty" in content
   assert "delete the old backups" not in content
+
+
+def test_resource_resume_delivers_an_answer_given_on_a_request_card(
+  owner_token, monkeypatch,
+):
+  """The turn an answer starts can be held for resources too; without the
+  answer the agent believes it was never given and asks the owner again."""
+  del owner_token
+  cid = "sweep-storage-card-answer"
+  park_token = f"rt-{cid}"
+  asked = f"rt-{cid}-asked"
+  content = _undelivered_resume_content(monkeypatch, cid, park_token, [
+    {"role": "user", "content": "review the SDK updates", "ts": 1},
+    {"role": "assistant", "id": asked, "content": "Which fixes?", "ts": 2},
+    {"role": "user", "hidden": True, "kind": "continuation",
+     "continuation_reason": "question_answer", "cid": "answer-1", "ts": 3,
+     "content": "The owner answered on the requests panel: all three fixes"},
+    _storage_pause(park_token, 4),
+  ], runs=[(asked, "completed", True)])
+  assert "all three fixes" in content
+  assert "review the SDK updates" not in content
 
 
 def test_resource_resume_keeps_a_kept_side_answer_out_of_the_request(

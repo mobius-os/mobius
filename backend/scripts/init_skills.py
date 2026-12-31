@@ -217,7 +217,8 @@ def _write_index() -> None:
     print(f"init_skills: index generation skipped ({exc})")
 
 
-def init() -> None:
+def init(only: set[str] | None = None) -> None:
+  """Reconcile every seed, or with ``only`` just those basenames."""
   seed = next((path for path in _SEED_CANDIDATES if path.is_dir()), None)
   if seed is None:
     print("init_skills: no seed-skills dir found; skipping")
@@ -244,17 +245,25 @@ def init() -> None:
     print("init_skills: seed tree contains an unexpected file type; no seed changes made")
     return
   seed_files = {path.name: path for path in candidates}
-  # A folder skill owns its whole `<id>` name, even while deactivated.
-  app_owned = {
-    f"{folder}.md" if (folder := _app_folder_skill_id(name)) else name
-    for name in app_records
-  }
+  # A folder skill owns its whole `<id>` name, even while deactivated, so a
+  # recovered app gets its own skill back. The exception is a name the
+  # platform ships whose app was uninstalled: agents need the platform's
+  # copy meanwhile, and recovery leaves the name with the platform
+  # (app_skills.restore_app_skills), as a fresh install would.
+  app_owned = set()
+  for name, rec in app_records.items():
+    owned = f"{folder}.md" if (folder := _app_folder_skill_id(name)) else name
+    if not (rec.get("active", True) is False and rec.get("uninstalled") is True and owned in seed_files):
+      app_owned.add(owned)
   installed_owned = {name for name, rec in installed.items() if isinstance(rec, dict)}
 
   # A removed platform seed leaves discovery, but its exact bytes are always
   # archived first. App-owned names are outside this lifecycle even if a prior
   # platform generation used the same basename.
   retired_names = (set(records) | set(history or {})) - set(seed_files)
+  if only is not None:
+    retired_names &= only
+    seed_files = {name: path for name, path in seed_files.items() if name in only}
   for name in sorted(retired_names):
     if records.get(name, {}).get("status") == "retired":
       continue
@@ -377,6 +386,8 @@ if __name__ == "__main__":
   parser.add_argument("--resolve", metavar="SKILL.md")
   parser.add_argument("--decision", choices=("keep-local", "take-upstream"))
   parser.add_argument("--expected-sha256")
+  parser.add_argument("--only", metavar="SKILL.md", action="append",
+                      help="reconcile just this seed (repeatable)")
   args = parser.parse_args()
   if args.resolve:
     if not args.decision or not args.expected_sha256:
@@ -385,4 +396,4 @@ if __name__ == "__main__":
   elif args.decision or args.expected_sha256:
     parser.error("--decision and --expected-sha256 require --resolve")
   else:
-    init()
+    init(set(args.only) if args.only else None)

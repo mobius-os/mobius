@@ -25,6 +25,9 @@ export function limitRecoveryCredit(provider, snapshot) {
   }
 
   if (provider === 'mobius') {
+    if (snapshot.credit_spendable) {
+      return { label: 'You have credits left', actionLabel: 'Continue with your credits' }
+    }
     const credits = Array.isArray(snapshot.windows)
       ? snapshot.windows.find(window => window?.kind === 'api_credits')
       : null

@@ -3,7 +3,7 @@
  * waits for the owner's Pay. Kept here so they are tested rather than eyeballed.
  */
 
-import { creditsMoney } from './creditsMoney.js'
+import { MICRO_PER_CREDIT, creditsFigure, creditsText } from './creditsMoney.js'
 
 /**
  * How long the sheet must stay quiet before Pay arms. An app's service
@@ -56,12 +56,12 @@ export function pressCounts({ armedAt, pressStartedAt, keyboard }) {
 
 /** The amount approved in Pay is the quoted price, not the app's ceiling. */
 export function paymentAmount(payment) {
-  return creditsMoney(payment?.price, payment?.currency)
+  return creditsFigure(payment?.price_micro, 'price')
 }
 
-/** Micro-credits as money, rounded up: having the amount shown is enough. */
-function moneyUp(micro, currency) {
-  return creditsMoney((Math.ceil(micro / 10_000) / 100).toFixed(2), currency)
+/** Credits still needed, rounded up to whole ones: having the amount shown is enough. */
+function creditsNeeded(micro) {
+  return creditsFigure(Math.ceil(micro / MICRO_PER_CREDIT) * MICRO_PER_CREDIT, 'price')
 }
 
 /**
@@ -79,21 +79,22 @@ export function paymentFunds(payment, balance) {
   const plain = { blocked: false, text: 'Taken from your Möbius credits balance.', canAdd: false }
   if (!Number.isSafeInteger(price) || !Number.isSafeInteger(available) || payment.retrying
     || price === 0 || (balance.handle && balance.handle === payment.seller)) return plain
-  const { currency } = balance
   const owed = Number(balance.owed_micro) || 0
   if (owed > 0) {
     return { blocked: true, canAdd: true,
-      text: `You owe ${creditsMoney(balance.owed, currency)} after a card payment was refunded or disputed. Credits you buy go to that first, and only what is left can pay for this.` }
+      text: `You owe ${creditsText(owed)} after a card payment was refunded or disputed. Credits you buy go to that first, and only what is left can pay for this.` }
   }
   if (balance.restriction) {
     return { blocked: true, canAdd: false,
       text: 'One of your card payments is being disputed. You can’t pay creators with credits until that is settled.' }
   }
+  // Free credits pay for Möbius models only, so this can be less than Settings shows.
+  const toSpend = `You have ${creditsText(available, 'toSpend')} to spend in apps.`
   if (available < price) {
     return { blocked: true, canAdd: true,
-      text: `You have ${creditsMoney(balance.available, currency)}. You need ${moneyUp(price - available, currency)} more.` }
+      text: `${toSpend} You need ${creditsNeeded(price - available)} more.` }
   }
-  return { ...plain, text: `You have ${creditsMoney(balance.available, currency)} to spend.` }
+  return { ...plain, text: toSpend }
 }
 
 /**

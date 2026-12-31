@@ -459,9 +459,9 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
   tone_id = next(item["id"] for item in first.json()["requests"])
   asked_choice = {"id": answered.id, "kind": "question", "prompt": CHOICE["prompt"],
                   "options": [{"id": "0", **CHOICE["options"][0]}, {"id": "1", **CHOICE["options"][1]}],
-                  "asking_run_id": f"input-{chat.id}"}
+                  "asking_run_id": f"input-{chat.id}", "revision": 1}
   asked_tone = {"id": tone_id, "kind": "question", "prompt": "How formal should the changelog be?",
-                "options": [], "asking_run_id": f"input-{chat.id}"}
+                "options": [], "asking_run_id": f"input-{chat.id}", "revision": 1}
   assert sorted((message["owner_answers"] for message in carried), key=str) == sorted([
     [{"key": "tone", "kind": "question", "prompt": "How formal should the changelog be?",
       "text": "Casual", "asked": asked_tone}],
@@ -473,7 +473,7 @@ async def test_answering_some_requests_leaves_the_rest_answerable_now_and_again(
   assert "Wrote (their own words, not a choice):\n  > Casual" in typed["content"]
   # The first answer left the rest of its block open: kept, folded, with it.
   picked = next(m for m in carried if m["owner_answers"][0]["key"] == "release-target")
-  assert picked["owner_unanswered"] == [asked_tone]
+  assert picked["owner_unanswered"] == [{key: value for key, value in asked_tone.items() if key != "revision"}]
   assert "owner_unanswered" not in typed
 
 
@@ -1103,6 +1103,48 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
     assert session.query(models.OwnerInputRequest).filter_by(
       key="release-target").one().status == "answered"
     assert session.get(models.ChatRun, "busy-turn").status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [None, "queued", "restart"])
+async def test_an_answer_joins_the_running_turn_like_a_message(
+  client, auth, chat, db, run_auth, monkeypatch, blocked,
+):
+  """The agent learns an approval at its next step, not once its reply ends;
+  what it writes next then goes below the card. An answer leads the queue, so
+  other queued work does not hold it; an approved restart does."""
+  from app import chat as chat_mod, chat_steering, platform_restart
+  from app.chat_writer import AppendPending
+
+  _two_requests(db, chat)
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  inputs.start_turn(chat_id, "busy-turn")
+  if blocked == "queued":
+    get_writer().submit(AppendPending(chat_id=chat_id, user_msg={
+      "role": "user", "content": "One more thing", "cid": "typed-before"})).result(timeout=5)
+  if blocked == "restart":
+    monkeypatch.setattr(platform_restart, "activation_barrier_wait_id", lambda *_: "wait")
+  steered = []
+
+  async def steer(provider, steered_chat, content, rows, cids):
+    steered.append((content, cids, bool(rows[0]["owner_answers"])))
+    return True
+
+  monkeypatch.setattr("app.routes.chats_stream.is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
+  monkeypatch.setattr(chat_steering, "has_live_steerable_turn", lambda *_: True)
+  monkeypatch.setattr(chat_steering, "steer_into_active_turn", steer)
+
+  response = inputs.answer(client, auth, chat_id, inputs.item("release-target", selected=["0"]), cid="answer-1")
+
+  assert response.status_code == 202, response.text
+  # Queued until the runner takes it at its cut, whichever way it goes.
+  assert response.json()["answer_turn"] == "queued"
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id).pending_messages[0]
+  assert row["cid"] == "answer-1"
+  assert "release-target" in row["content"]
+  assert steered == ([] if blocked == "restart" else [(row["content"], ["answer-1"], True)])
 
 
 @pytest.mark.asyncio

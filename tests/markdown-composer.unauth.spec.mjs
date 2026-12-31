@@ -25,7 +25,7 @@ test.beforeAll(async () => {
 
 // `holdEditor` (an empty object) delays the lazily loaded Markdown editor
 // until `holdEditor.release()`, leaving the stand-in textarea in place.
-async function open(page, { touch = false, holdEditor = null } = {}) {
+async function open(page, { touch = false, holdEditor = null, query = '' } = {}) {
   if (touch) await page.addInitScript(() => {
     const original = window.matchMedia.bind(window)
     window.matchMedia = query => {
@@ -39,7 +39,7 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
     if (assets.files.has(path)) return route.fulfill({ contentType: path.endsWith('.css') ? 'text/css' : 'text/javascript', body: assets.files.get(path) })
     if (path === '/fixture.css') return route.fulfill({ contentType: 'text/css', body: assets.css })
     if (path !== '/') return route.abort()
-    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><style>
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
       :root { --text:#eee; --bg:#161616; --surface:#222; --muted:#aaa; --accent:#9274f5; --border:#444; --border-light:#444; --mono:monospace; --font:Arial; }
       body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:var(--font); }
       * { box-sizing:border-box; }
@@ -49,7 +49,7 @@ async function open(page, { touch = false, holdEditor = null } = {}) {
     const released = new Promise(resolve => { holdEditor.release = resolve })
     await page.route(/\/MarkdownComposer-[^/]*\.js$/, async route => { await released; await route.fallback() })
   }
-  await page.goto('http://composer-fixture.test/')
+  await page.goto('http://composer-fixture.test/' + query)
   const editor = page.getByRole('textbox', { name: 'Message Möbius…' })
   if (!holdEditor) await expect(page.locator('.cm-content')).toBeVisible()
   await expect(editor).toBeVisible()
@@ -358,11 +358,11 @@ test('foreground reconciliation collapses stale empty-editor geometry', async ({
 })
 
 // Controls retain their own column; text rows never wrap around the action button.
-// The field and Brain share one height: 44px on a phone, 40px wider (the shell's
-// desktop density step, absent here, scales that again from 1024px).
-for (const { width, field, pad, brainGlyph } of [
-  { width: 390, field: '44px', pad: '3px', brainGlyph: '34px' },
-  { width: 900, field: '40px', pad: '1px', brainGlyph: '33px' },
+// The field and Brain share one height: 44px on a phone, 36px wider (the same
+// in the desktop shell, whose density step leaves these sizes alone).
+for (const { width, field, pad, action, brainGlyph } of [
+  { width: 390, field: '44px', pad: '3px', action: '36px', brainGlyph: '34px' },
+  { width: 900, field: '36px', pad: '1px', action: '32px', brainGlyph: '30px' },
 ]) {
   test(`original single-row composer keeps controls beside the text at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 })
@@ -372,13 +372,13 @@ for (const { width, field, pad, brainGlyph } of [
     await expect(pill).toHaveCSS('height', field)
     await expect(pill).toHaveCSS('padding-top', pad)
     await expect(pill).toHaveCSS('padding-bottom', pad)
-    await expect(page.locator('.chat__action')).toHaveCSS('width', '36px')
+    await expect(page.locator('.chat__mic')).toHaveCSS('width', action)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('width', field)
     await expect(page.locator('.chat__brain-usage')).toHaveCSS('height', field)
     await expect(page.locator('.chat__brain-usage > svg')).toHaveCSS('width', brainGlyph)
     await page.keyboard.insertText('A longer draft that wraps beside the action button. '.repeat(8))
     const layout = await editor.evaluate(element => {
-      const action = element.closest('.chat__input-line').querySelector('.chat__action').getBoundingClientRect()
+      const action = element.closest('.chat__input-line').querySelector('.chat__input-actions').getBoundingClientRect()
       const bounds = element.getBoundingClientRect()
       const tops = new Set()
       const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
@@ -403,6 +403,211 @@ for (const { width, field, pad, brainGlyph } of [
 }
 
 
+// Large text makes one line taller than the 32px action slot wider than a phone,
+// yet still short of the tall state; the action stays centred on that line.
+test('send stays centred beside one line of Large text wider than a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 844 })
+  await open(page)
+  await page.evaluate(() => document.documentElement.style.setProperty('--m-chat-text-scale', '1.15'))
+  await page.keyboard.insertText('One line')
+  const { line, action } = await page.evaluate(() => {
+    const centre = element => { const r = element.getBoundingClientRect(); return r.top + r.height / 2 }
+    return { line: centre(document.querySelector('.chat__input-line')), action: centre(document.querySelector('.chat__send')) }
+  })
+  await expect(page.locator('[data-composer-tall]')).toHaveCount(0)
+  expect(Math.abs(action - line)).toBeLessThan(0.5)
+})
+
+// The empty editor's caret is as tall as the letters: its line box is 1.1em,
+// the rest of the leading is padding, and the placeholder lends its full
+// leading back, so nothing moves and the field keeps its height. All of it
+// stays in flow, so a multi-line insert into the empty editor adds no line.
+test('the empty editor draws a short caret without moving the placeholder, the field or the text', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open(page)
+  const empty = await page.evaluate(() => {
+    const line = document.querySelector('.cm-line')
+    const placeholder = line.querySelector('.cm-placeholder')
+    const box = element => element.getBoundingClientRect()
+    return { lineHeight: getComputedStyle(line).lineHeight, line: box(line).height, lineTop: box(line).top,
+      placeholderTop: box(placeholder).top, placeholder: box(placeholder).height,
+      positioned: [line, placeholder, line.querySelector('.cm-widgetBuffer')].map(element => getComputedStyle(element).position) }
+  })
+  expect(empty.lineHeight).toBe('17.6px')
+  expect(empty.line).toBeCloseTo(23.2, 1)
+  expect(empty.placeholder).toBeCloseTo(23.2, 1)
+  expect(empty.placeholderTop).toBeCloseTo(empty.lineTop, 1)
+  expect(empty.positioned).toEqual(['static', 'static', 'static'])
+  await page.keyboard.insertText('first\nsecond')
+  expect(await text(page)).toBe('first\nsecond')
+  expect(await page.locator('.cm-line').first().evaluate(line => getComputedStyle(line).lineHeight)).toBe('23.2px')
+})
+
+// A tap or long press beside the placeholder can leave the browser's caret
+// after the placeholder widget, the same document position, which
+// CodeMirror keeps (on Android for at least a second). The placeholder takes
+// no room in the line, so wherever that caret sits it is drawn at the line's
+// start, never at the end of the placeholder's text.
+const ANDROID_CHROME = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36'
+// Points along the empty line: on the placeholder's text, at its end, past
+// it, and near the field's far edge (clear of the action's touch area).
+const emptyLineTargets = page => page.evaluate(() => {
+  const range = document.createRange()
+  range.selectNodeContents(document.querySelector('.cm-placeholder'))
+  const text = range.getBoundingClientRect()
+  const line = document.querySelector('.cm-line').getBoundingClientRect()
+  return { start: text.left, y: text.top + text.height / 2, xs: [text.left + text.width / 2, text.right - 2, text.right + 30, line.right - 24] }
+})
+// Where the browser draws the caret: the columns that differ between a
+// capture of the line with the caret and one without. A DOM position says
+// too little, since beside an inline box the caret is drawn at the box's
+// edge. The caret blinks, so capture until it shows.
+async function drawnCaretLeft(page, start) {
+  // From just before the placeholder's text to the line's end, clear of the
+  // field's rounded edge.
+  const line = await page.locator('.cm-line').boundingBox()
+  const left = Math.floor(start) - 6
+  const clip = { x: left, y: Math.floor(line.y), width: Math.ceil(line.x + line.width) - left, height: Math.ceil(line.height) }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const shown = await page.screenshot({ clip, caret: 'initial' })
+    const hidden = await page.screenshot({ clip, caret: 'hide' })
+    const { columns, width } = await page.evaluate(async captures => {
+      const [a, b] = await Promise.all(captures.map(async data => {
+        const image = new Image()
+        image.src = 'data:image/png;base64,' + data
+        await image.decode()
+        const context = new OffscreenCanvas(image.width, image.height).getContext('2d')
+        context.drawImage(image, 0, 0)
+        return context.getImageData(0, 0, image.width, image.height)
+      }))
+      const columns = new Set()
+      for (let i = 0; i < a.data.length; i += 4) {
+        if (a.data[i] !== b.data[i] || a.data[i + 1] !== b.data[i + 1] || a.data[i + 2] !== b.data[i + 2]) columns.add((i / 4) % a.width)
+      }
+      return { columns: [...columns], width: a.width }
+    }, [shown.toString('base64'), hidden.toString('base64')])
+    if (columns.length) {
+      const scale = clip.width / width
+      // One thin caret, nothing else that changed between the two captures.
+      expect((Math.max(...columns) - Math.min(...columns) + 1) * scale).toBeLessThan(4)
+      return clip.x + Math.min(...columns) * scale
+    }
+    await page.waitForTimeout(150)
+  }
+  return null
+}
+async function expectCaretAtLineStart(page, start) {
+  const left = await drawnCaretLeft(page, start)
+  expect(left).not.toBeNull()
+  expect(Math.abs(left - start)).toBeLessThan(2)
+  expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 0, end: 0 })
+  await expect(page.locator('.cm-content')).toBeFocused()
+}
+async function tap(page, x, y) {
+  // Apart from the previous tap, so the two are not read as a double tap.
+  await page.waitForTimeout(400)
+  const clicked = page.evaluate(() => new Promise(resolve => document.addEventListener('click', resolve, { once: true, capture: true })))
+  await page.touchscreen.tap(x, y)
+  await clicked
+}
+
+test.describe('on an Android phone', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 }, userAgent: ANDROID_CHROME })
+  async function openPhone(page) {
+    await open(page, { touch: true })
+    // The shell's footer form fills its row.
+    await page.addStyleTag({ content: '.chat__form { width: 100%; }' })
+    expect(await page.locator('.cm-content').evaluate(content => Boolean(content.editContext))).toBe(true)
+    return emptyLineTargets(page)
+  }
+
+  test('a tap anywhere on the empty field draws the caret at the line start', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    for (const x of xs) {
+      await tap(page, x, y)
+      await expectCaretAtLineStart(page, start)
+    }
+    expect(await text(page)).toBe('')
+    await page.keyboard.insertText('first\nsecond')
+    await expect.poll(() => text(page)).toBe('first\nsecond')
+  })
+
+  // Headless Chromium has no long-press gesture, so this replays what Android
+  // does for one: the press puts the caret where it landed, here after the
+  // placeholder, the touch is held, the context menu opens and the touch is
+  // cancelled. That caret, untouched by any script, is drawn at the line's
+  // start, and so is the caret once the press ends. (CodeMirror's own
+  // Android timer may rewrite it a second later; the capture comes first.)
+  test('a long press on the empty field draws the caret at the line start', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    const touch = await page.context().newCDPSession(page)
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: xs[2], y }] })
+    await page.evaluate(() => {
+      const placeholder = document.querySelector('.cm-placeholder')
+      getSelection().collapse(placeholder.parentNode, [...placeholder.parentNode.childNodes].indexOf(placeholder) + 1)
+      window.caretMoves = 0
+      for (const name of ['collapse', 'setBaseAndExtent', 'addRange', 'extend']) {
+        const original = Selection.prototype[name]
+        Selection.prototype[name] = function (...args) { window.caretMoves++; return original.apply(this, args) }
+      }
+    })
+    await expectCaretAtLineStart(page, start)
+    expect(await page.evaluate(() => window.caretMoves)).toBe(0)
+    await page.waitForTimeout(300)
+    await page.locator('.cm-line').dispatchEvent('contextmenu', { clientX: xs[2], clientY: y })
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+    await expectCaretAtLineStart(page, start)
+    expect(await text(page)).toBe('')
+  })
+
+  test('the first word, typed or composed right after a tap, lands intact', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    const ime = await page.context().newCDPSession(page)
+    await tap(page, xs[2], y)
+    for (const word of ['h', 'he', 'hel', 'hello']) await ime.send('Input.imeSetComposition', { text: word, selectionStart: word.length, selectionEnd: word.length })
+    await ime.send('Input.insertText', { text: 'hello' })
+    await expect.poll(() => text(page)).toBe('hello')
+    expect(await page.evaluate(() => document.querySelector('.cm-content').editContext.text)).toBe('hello')
+    await page.evaluate(() => window.composerFixture.replace(''))
+    await expect.poll(() => text(page)).toBe('')
+    await tap(page, xs[3], y)
+    await expectCaretAtLineStart(page, start)
+    await page.keyboard.insertText('typed')
+    await expect.poll(() => text(page)).toBe('typed')
+    expect(await page.evaluate(() => document.querySelector('.cm-content').editContext.text)).toBe('typed')
+  })
+})
+
+test('a click anywhere on the empty field draws the caret at the line start', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 844 })
+  await open(page, { query: '?shell' })
+  const { start, y, xs } = await emptyLineTargets(page)
+  for (const x of xs) {
+    await page.mouse.click(x, y)
+    await expectCaretAtLineStart(page, start)
+  }
+})
+
+// The placeholder takes no room in the line, yet a field that sizes itself
+// still takes the placeholder's width, and a narrow one grows to the
+// wrapped placeholder's lines.
+test('the placeholder still sizes a self-sizing field and wraps in a narrow one', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open(page)
+  const measure = () => page.evaluate(() => {
+    const range = document.createRange()
+    range.selectNodeContents(document.querySelector('.cm-placeholder'))
+    return { line: document.querySelector('.cm-line').getBoundingClientRect(), text: range.getBoundingClientRect(), rows: new Set([...range.getClientRects()].map(rect => rect.top)).size }
+  })
+  const wide = await measure()
+  expect(wide.line.width).toBeCloseTo(wide.text.width + 13, 0)
+  expect(wide.rows).toBe(1)
+  await page.addStyleTag({ content: '.chat__form { width: 200px; }' })
+  const narrow = await measure()
+  expect(narrow.rows).toBe(2)
+  expect(narrow.line.height).toBeCloseTo(46.4, 1)
+})
+
 // Each at its card's floor: a phone's is 40px, any wider view's 24px.
 for (const { width: viewport, room, budget, floor } of [
   { width: 390, room: 222, budget: 111, floor: 40 },
@@ -421,7 +626,7 @@ for (const { width: viewport, room, budget, floor } of [
     const layout = await page.locator('.chat__pill').evaluate(pill => {
       const box = selector => pill.querySelector(selector).getBoundingClientRect()
       return { height: pill.getBoundingClientRect().height, textRight: box('.chat__markdown-input').right,
-        actionLeft: box('.chat__action').left, trayBottom: box('.chat__attach-tray').bottom,
+        actionLeft: box('.chat__input-actions').left, trayBottom: box('.chat__attach-tray').bottom,
         textTop: box('.chat__input-line').top }
     })
     expect(layout.height).toBeLessThanOrEqual(budget + 1)
@@ -535,8 +740,10 @@ test('a reader scroll down past a near-top caret survives a same-frame shrink', 
 })
 
 test('a caret placed far from the lines in view is scrolled into view', async ({ page }) => {
-  await page.setViewportSize({ width: 412, height: 915 })
-  await open(page)
+  // The far jump only holds at some editor widths, because CodeMirror's scroll
+  // anchoring can undo it. The full-width composer on a 375px phone is one.
+  await page.setViewportSize({ width: 375, height: 915 })
+  await open(page, { query: '?shell=1' })
   const lines = Array.from({ length: 400 }, (_, index) => `Line ${index + 1} of a very long draft.`)
   await page.evaluate(value => window.composerFixture.replace(value), lines.join('\n'))
   await expect.poll(() => caretInView(page)).toBe(true)

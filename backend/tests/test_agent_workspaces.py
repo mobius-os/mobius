@@ -191,7 +191,7 @@ def test_two_agents_editing_unrelated_files_both_land_without_anyone_merging(cli
   _step(a)
   assert (a.folder / "README.md").read_text() == "# Team\nFrontend auth by B\n"  # taken in
   credit = {(r.path, r.actor_key, r.display_name) for r in _rows(db, project) if r.actor_key.startswith("agent:")}
-  assert credit == {("app.py", a.actor_key, "Claude"), ("README.md", b.actor_key, "Codex")}
+  assert credit == {("app.py", a.actor_key, "Project agent"), ("README.md", b.actor_key, "Project agent")}
   assert _clashes(db, project) == []
 
 
@@ -528,6 +528,105 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def _owner(db, project, *changes):
+  return pm.apply_changes(project_id=project, root=_root(db, project), changes=list(changes),
+                          actor_key="owner", display_name="Owner")
+
+
+def test_a_rename_into_a_name_taken_after_its_file_was_removed_waits_and_says_so(client, auth, db):
+  """The agent renames old.txt (unedited) and d.txt; meanwhile the owner
+  removes old.txt and creates another new.txt. Publishing the agent's new.txt
+  as a new file would replace hers, so the whole batch waits, naming the
+  taken name, until the agent picks another one."""
+  project, _mo = _project(client, auth, files={"old.txt": "old\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("old.txt", None, _rev("old\n")), pm.Change("new.txt", b"theirs\n", None))
+  for _ in range(2):  # still held at the next step: taking in left the rename alone
+    report = _step(claude)
+    assert report.published == [] and report.held_moves == ["new.txt"]
+    assert "new.txt" in report.note() and report.waiting == []
+    assert (root / "new.txt").read_text() == "theirs\n"
+    assert (root / "d.txt").exists() and not (root / "e.txt").exists()
+    assert (claude.folder / "new.txt").read_text() == "old\n"
+  assert _clashes(db, project) == []
+  (claude.folder / "new.txt").rename(claude.folder / "kept.txt")
+  report = _step(claude)
+  assert report.held_moves == [] and "renamed a file" not in (report.note() or "")
+  assert (root / "kept.txt").read_text() == "old\n" and (root / "new.txt").read_text() == "theirs\n"
+  assert (root / "e.txt").read_text() == "d\n" and not (root / "d.txt").exists()
+  assert any(row.kind == "path_moved" and row.path == "e.txt" for row in _rows(db, project))
+  assert (claude.folder / "new.txt").read_text() == "theirs\n"  # hers, taken in
+  assert _clashes(db, project) == []
+
+
+def test_every_rename_of_a_held_batch_keeps_its_names_until_it_publishes(client, auth, db):
+  """Two unedited renames, both files removed by the owner and both new names
+  taken. Publishing names one taken name at a time; renaming just that one
+  to a free name leaves the batch held on the other, never sent as a new
+  file replacing hers, until it too has a free name."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "c.txt": "c\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "c.txt").rename(claude.folder / "d.txt")
+  _owner(db, project, pm.Change("a.txt", None, _rev("a\n")), pm.Change("c.txt", None, _rev("c\n")),
+         pm.Change("b.txt", b"bee\n", None), pm.Change("d.txt", b"dee\n", None))
+  freed = {"b.txt": "b2.txt", "d.txt": "d2.txt"}
+  report = _step(claude)
+  assert report.published == [] and len(report.held_moves) == 1
+  first = report.held_moves[0]
+  assert _step(claude).held_moves == [first]  # taking in kept both renames
+  (claude.folder / first).rename(claude.folder / freed[first])
+  report = _step(claude)
+  second = next(name for name in freed if name != first)
+  assert report.published == [] and report.held_moves == [second]
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert not (root / freed[first]).exists()
+  (claude.folder / second).rename(claude.folder / freed[second])
+  report = _step(claude)
+  assert report.held_moves == []
+  assert (root / "b2.txt").read_text() == "a\n" and (root / "d2.txt").read_text() == "c\n"
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert (claude.folder / "b.txt").read_text() == "bee\n" and (claude.folder / "d.txt").read_text() == "dee\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_held_rename_is_not_undone_by_another_renames_taken_name_in_the_batch(client, auth, db):
+  """A rename to a name taken while its file is still there publishes apart
+  (the old file goes, the new one combines with the one there); that must not
+  turn the batch's held rename into a new file replacing someone's."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "old.txt": "old\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None), pm.Change("old.txt", None, _rev("old\n")),
+         pm.Change("new.txt", b"theirs\n", None))
+  report = _step(claude)
+  assert report.published == [] and report.held_moves == ["new.txt"]
+  assert (root / "new.txt").read_text() == "theirs\n" and (root / "b.txt").read_text() == "bee\n"
+  assert (root / "a.txt").read_text() == "a\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_rename_to_a_taken_name_publishes_apart_and_the_others_still_move(client, auth, db):
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None))
+  report = _step(claude)
+  assert report.published
+  assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
+  assert (root / "e.txt").read_text() == "d\n"
+  moves = [row.path for row in _rows(db, project) if row.kind == "path_moved"]
+  assert moves == ["e.txt"]
+
+
 def test_a_step_out_of_time_never_replaces_what_the_next_command_saved(client, auth, db, monkeypatch):
   """The step was accepted and found the file untouched, but its time ends
   before it replaces it: the agent's next command has saved the file since."""
@@ -584,6 +683,61 @@ def test_a_step_reached_after_its_hook_gave_up_publishes_but_changes_nothing_her
   assert (codex.folder / "app.py").read_text() == FILE
   assert 'Others changed, now updated in your workspace: "app.py" (by "Mo")' in ask(time.monotonic() + 60)
   assert (codex.folder / "app.py").read_text().endswith("five by Mo\n")
+
+
+def test_a_refused_write_from_an_older_version_never_overwrites_the_newer_edit_when_retried(
+    client, auth, db, monkeypatch):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-retry")
+  newer = "ONE by Mo\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes Mo's edit in
+  # Written from the version the agent had before (it never read Mo's): the
+  # two edits fit alone but not together.
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 36)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):  # the retry is still made on the older version
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "app.py").read_text() == newer
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "app.py").read_text() == "ONE by Mo\ntwo\nthree\nfour\nFIVE by Claude\n"
+
+
+def test_a_refused_write_to_a_file_renamed_since_is_retried_on_the_older_version(client, auth, db, monkeypatch):
+  # The draft follows the rename here, and so do the version this copy agreed
+  # on and the older one it was written from: the retry is refused again
+  # rather than sent as a new file that replaces the owner's newer line.
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-renamed-retry")
+  newer = "ONE by the owner\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=auth, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes the owner's edit in
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  # Each edit fits alone (37 and 34 bytes); together they do not (47).
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 43)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "main.py").read_text() == newer
+    assert (claude.folder / "main.py").exists() and not (claude.folder / "app.py").exists()
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "main.py").read_text() == "ONE by the owner\ntwo\nthree\nfour\nFIVE by Claude\n"
+  assert not (root / "app.py").exists()
 
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
@@ -1531,12 +1685,12 @@ def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_nam
   assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
 
 
-def _reused_name_batch(client, auth, db, chat_id, *, replace_old_name=False):
+def _reused_name_batch(client, auth, db, chat_id, *, replace_old_name=False, extra=None):
   # The owner moved a.txt to b.txt and edited it (and maybe made a new
   # a.txt); the agent, on its older copy, moves a.txt to c.txt (which
   # follows the owner's move, so it would move b.txt), makes its own b.txt,
   # and moves d.txt to e.txt.
-  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n"})
+  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n", **(extra or {})})
   root = _root(db, project)
   ws = _ws(db, project, chat_id)
   assert client.post(f"/api/projects/{project}/move", headers=auth,
@@ -1604,6 +1758,29 @@ def test_a_reused_name_batch_keeps_a_new_file_at_the_old_name(client, auth, db):
   _assert_reused_batch_publishes_whole(db, project, root, ws, before)
   assert (root / "a.txt").read_text() == "the owner's new a\n"
   assert (ws.folder / "a.txt").read_text() == "the owner's new a\n"
+
+
+def test_a_rename_split_off_before_a_reused_name_batch_waits_is_still_a_rename_later(client, auth, db):
+  """s.txt's new name is taken, so its rename is split off; then the batch
+  waits on a reused name with nothing landed. When the owner removes s.txt
+  right after that, before the copy takes in, the agent's t.txt must still
+  wait as a rename, never replace the owner's as a new file."""
+  project, root, ws = _reused_name_batch(client, auth, db, "agent-reused-split", extra={"s.txt": "ess\n"})
+  (ws.folder / "s.txt").rename(ws.folder / "t.txt")
+  _owner(db, project, pm.Change("t.txt", b"theirs\n", None))
+  assert _step(ws, take_in=False).reused == ["b.txt"]
+  _owner(db, project, pm.Change("s.txt", None, _rev("ess\n")))
+  agent_workspaces._take_in(ws)
+  (ws.folder / "b.txt").rename(ws.folder / "f.txt")
+  report = _step(ws)
+  assert report.published == [] and report.held_moves == ["t.txt"]
+  assert (root / "t.txt").read_text() == "theirs\n"
+  (ws.folder / "t.txt").rename(ws.folder / "u.txt")
+  report = _step(ws)
+  assert report.held_moves == [] and report.reused == []
+  assert (root / "t.txt").read_text() == "theirs\n" and (root / "u.txt").read_text() == "ess\n"
+  assert (root / "c.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  assert _clashes(db, project) == []
 
 
 def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new_file(client, auth, db):
@@ -2308,7 +2485,7 @@ def test_a_members_agent_gets_no_commit_from_before_they_joined(client, auth, db
   secret = _history_with_a_removed_password(root)
   ws = _member_ws(db, project, "mo-history")
   assert (ws.folder / "notes.txt").read_text() == "nothing here\n"
-  assert _git(ws.folder, "log", "--all", "--format=%s") == "remove the password"  # only what the files stand on
+  assert _git(ws.folder, "log", "--all", "--format=%s") == "The project when this copy was made"
   assert _git(ws.folder, "status", "--porcelain") == ""
   assert not _holds_text(ws.folder, "hunter2")
   assert subprocess.run(["git", "-C", str(ws.folder), "cat-file", "-e", secret], capture_output=True).returncode
@@ -2399,7 +2576,7 @@ def test_a_message_sent_after_stop_waits_for_the_older_history_being_replaced(cl
 
   again = asyncio.run(overlap())
   assert len(begun) == 1 and not agent_workspaces._copying
-  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+  assert _git(again.folder, "log", "--format=%s") == "The project when this copy was made"
 
 
 def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(client, auth, db):
@@ -2412,7 +2589,7 @@ def test_a_members_older_copy_with_a_read_only_folder_in_its_git_still_runs(clie
   os.chmod(ws.folder / ".git/kept", 0o555)
   again = asyncio.run(agent_workspaces.prepare(ws.chat_id))
   assert not (again.folder / ".git/kept").exists()
-  assert _git(again.folder, "log", "--format=%s") == "remove the password"
+  assert _git(again.folder, "log", "--format=%s") == "The project when this copy was made"
 
 
 def test_commits_before_a_merge_of_older_work_are_left_out_of_a_members_copy(client, auth, db):
@@ -2448,9 +2625,19 @@ def test_a_members_copy_from_before_both_rules_still_keeps_its_private_files_pri
   assert report.kept_private == ["uploads/salary.csv"] and not (root / "uploads").exists()
   # The copy is up to date from here on, and the file stays its own.
   recorded = json.loads((ws.meta / "workspace.json").read_text())
-  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["since_joined"] is True
+  assert recorded["sharing_rule"] == agent_workspaces.SHARING_RULE and recorded["own_start"] is True
   assert _step(asyncio.run(agent_workspaces.prepare(ws.chat_id))).kept_private == ["uploads/salary.csv"]
   assert not (root / "uploads").exists()
+
+
+def test_a_member_of_a_project_on_no_branch_still_gets_a_copy(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  _history_with_a_removed_password(root)
+  _git(root, "checkout", "-q", "--detach")
+  _git(root, "commit", "-q", "--allow-empty", "-m", "on no branch", when="2026-02-02T00:00:00Z")
+  ws = _member_ws(db, project, "mo-detached")
+  assert _git(ws.folder, "log", "--format=%D: %s") == "HEAD -> main: The project when this copy was made"
 
 
 def test_a_member_of_a_project_without_commits_still_gets_a_copy(client, auth, db):

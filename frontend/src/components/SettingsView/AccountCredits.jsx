@@ -4,6 +4,7 @@
  * mobius.you that is not connected yet), then the whole history last, in a
  * scrolling window.
  *
+ * `credits` is what the model gateway knows of the balance (creditBalance.js).
  * `wallet` is useWallet's state. Settings owns it rather than this page, so a
  * Stripe checkout is still watched, and the payment confirmed, when the owner
  * steps back to the account page meanwhile. The caller renders this for the
@@ -13,12 +14,15 @@ import { creditsSection } from '../../lib/creditsWallet.js'
 import ActivityWindow, { RecentActivity } from './ActivityWindow.jsx'
 import WalletSection, { WalletConnect } from './WalletSection.jsx'
 
-export default function AccountCredits({ wallet }) {
-  const { summary } = wallet
+export default function AccountCredits({ wallet, credits = null, onAdd }) {
+  // The last wallet read stands in until this visit's read lands: its figures
+  // are shown as updating, and nothing can be bought or moved with them.
+  const summary = wallet.summary || wallet.previous
+  const updating = !wallet.summary
   const section = creditsSection(summary)
 
   if (section === 'connect') {
-    return <WalletConnect busy={wallet.busy} refusal={wallet.refusal} onConnect={wallet.pairWithAccount} />
+    return <WalletConnect credits={credits} busy={wallet.busy} refusal={wallet.refusal} onConnect={wallet.pairWithAccount} />
   }
   if (!summary) return <p className="settings-message" role="status">Loading your credits…</p>
   if (section !== 'wallet' && summary.mode !== 'unknown') {
@@ -31,14 +35,16 @@ export default function AccountCredits({ wallet }) {
       ) : (
         <WalletSection
           summary={summary}
+          credits={credits}
           terms={wallet.terms}
           busy={wallet.busy}
+          updating={updating}
           notice={wallet.notice}
           refusal={wallet.refusal}
-          onBuy={wallet.buy}
+          onAdd={onAdd}
           onReconnect={wallet.pairWithAccount}
           earnings={{
-            busy: wallet.earningsBusy,
+            busy: updating ? 'updating' : wallet.earningsBusy,
             pairing: summary.pairing ?? null,
             payoutsUrl: summary.payouts_url || '',
             serviceHost: summary.service_host || '',
@@ -73,7 +79,7 @@ export default function AccountCredits({ wallet }) {
       {wallet.earningsNotice && <p className="settings-message" role="status">{wallet.earningsNotice}</p>}
       {wallet.earningsRefusal && <p className="settings-message settings-message--error" role="alert">{wallet.earningsRefusal}</p>}
       {/* Last on the page: it can run long, so nothing sits below it. */}
-      {summary.pairing && (
+      {!updating && summary.pairing && (
         <RecentActivity>
           <ActivityWindow
             pairing={summary.pairing}

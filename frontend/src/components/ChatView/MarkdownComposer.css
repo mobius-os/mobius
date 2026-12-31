@@ -28,8 +28,37 @@
   overflow-wrap: anywhere;
   -webkit-tap-highlight-color: transparent;
 }
-.chat__markdown-input .cm-line { padding: 0 8px 0 12px; }
-.chat__markdown-input .cm-placeholder { color: var(--muted); }
+.chat__markdown-input .cm-line { padding: 0 1px 0 12px; }
+/* The empty editor shows a caret as tall as the letters, centred on them,
+   rather than one spanning the full leading. The caret takes the line box's
+   height, so the empty line is 1.1em tall with the rest of the leading as
+   padding (the field keeps its height). The placeholder keeps the full
+   leading and lends it back through negative margins, so its text sits
+   exactly where it did and its box never makes the line taller.
+   The placeholder floats at the line's start with no width of its own in
+   the line (its end margin takes back its width), so every caret position
+   beside it, before or after, is drawn at the line's start: a tap or long
+   press to its right used to leave the caret after it, drawn at the end of
+   its text. Percentages count as auto when the field sizes itself, so the
+   text still gives the field its width, still wraps at the line's width,
+   and the line contains it (flow-root) when it wraps. The widget buffers
+   stay in the line's flow: an absolutely positioned one also shortens the
+   caret, but a multi-line insert into the empty editor then gained a stray
+   blank line. */
+.chat__markdown-input .cm-line:has(> .cm-placeholder) {
+  display: flow-root;
+  line-height: 1.1;
+  padding-block: calc((var(--reading-leading, 1.45) - 1.1) * 0.5em);
+}
+.chat__markdown-input .cm-placeholder {
+  float: inline-start;
+  width: 100%;
+  margin-block: calc((1.1 - var(--reading-leading, 1.45)) * 0.5em);
+  margin-inline-end: -100%;
+  line-height: var(--reading-leading, 1.45);
+  color: var(--muted);
+}
+.chat__markdown-input .cm-widgetBuffer:has(+ .cm-placeholder) { vertical-align: top; }
 /* Pair both selection colors: the shell's accent foreground is too dim on
    the composer's dark highlight. An opaque fill also avoids layered tints. */
 .chat__markdown-input .cm-content::selection,

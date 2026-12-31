@@ -3,6 +3,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, fire, mount, unmountAll } from './mountedRender.js'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
@@ -18,23 +19,75 @@ const items = [
   { cid: 'q2', content: 'Also update the changelog' },
 ]
 
+const markup = node => node.nodeType === 3 ? node.textContent : `<${node.tagName.toLowerCase()}${
+  [...node.attributes].map(([name, value]) => ` ${name}="${value}"`).join('')}>${
+  node.childNodes.map(markup).join('')}</${node.tagName.toLowerCase()}>`
+// Several messages start as one line; this is the tray with its list opened.
+function openedList(props) {
+  // A person's picture is read through the shell's query cache.
+  const { container } = mount(createElement(QueryClientProvider, { client: new QueryClient() }, createElement(QueuedMessages, props)))
+  click(container.querySelector('.queued__hdr'))
+  const html = container.childNodes.map(markup).join('')
+  unmountAll()
+  return html
+}
+
+test('several queued messages start as one line, and a second one closes the list', () => {
+  const view = mount(createElement(QueuedMessages, { items: [items[0]], turnActive: true }))
+  const rows = () => view.container.querySelectorAll('[role="listitem"]').length
+  const header = () => view.container.querySelector('.queued__hdr')
+  const show = shown => view.rerender(createElement(QueuedMessages, { items: shown, turnActive: true }))
+  assert.equal(rows(), 1, 'one message shows itself')
+  show(items)
+  assert.equal(rows(), 0)
+  assert.match(header().textContent, /2 queued/)
+  assert.equal(header().getAttribute('aria-expanded'), 'false')
+  click(header())
+  assert.equal(rows(), 2, 'a tap lists them')
+  show([...items, { cid: 'q3', content: 'And publish it' }])
+  assert.equal(rows(), 3, 'a list the owner opened stays open as more arrive')
+  show([])
+  show(items)
+  assert.equal(rows(), 0, 'the next queue starts closed again')
+  unmountAll()
+})
+
 test('the queued message open in the chat box offers Stop editing instead of the pencil', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, { items, inComposerCid: 'q2' }))
+  const html = openedList({ items, inComposerCid: 'q2' })
   assert.match(html, /queued__row queued__row--in-composer[^>]*>[\s\S]*Also update the changelog[\s\S]*<button[^>]*class="queued__in-composer"[^>]*>Stop editing<\/button>/)
   assert.equal(html.match(/aria-label="Edit queued message"/g)?.length, 1,
     'only the other row keeps its pencil')
 })
 
+test('a shared chat shows whose queued message is someone else\'s and offers its controls only to whoever may use them', () => {
+  const shared = [
+    { cid: 'g1', content: 'From alice', _author: { role: 'guest', handle: '@alice', member: 'm1' } },
+    { cid: 'o1', content: 'From the owner', _author: { role: 'owner', handle: '@sam', member: null } },
+  ]
+  const asBob = openedList({ items: shared, viewer: { role: 'guest', handle: '@bob' } })
+  assert.match(asBob, /queued__author-picture" role="img" aria-label="@alice"/)
+  assert.match(asBob, /queued__author-picture" role="img" aria-label="@sam"/)
+  assert.doesNotMatch(asBob, /Edit queued message|Cancel queued message/)
+  const asOwner = openedList({ items: shared })
+  assert.match(asOwner, /queued__author-picture" role="img" aria-label="@alice"/)
+  assert.equal(asOwner.match(/aria-label="Edit queued message"/g)?.length, 1, 'only her own row has a pencil')
+  assert.equal(asOwner.match(/aria-label="Cancel queued message"/g)?.length, 2)
+  // Only the owner sends queued rows into the running turn; a guest never does.
+  const steering = { items: shared, steerActive: true }
+  assert.equal(openedList(steering)
+    .match(/aria-label="Send this queued message now"/g)?.length, 2)
+  assert.doesNotMatch(openedList({ ...steering, viewer: { role: 'guest', handle: '@alice' } }),
+    /Send this queued message now/)
+})
+
 test('the tray never renders its own editor', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, { items }))
+  const html = openedList({ items })
   assert.doesNotMatch(html, /<textarea/)
   assert.equal(html.match(/aria-label="Edit queued message"/g)?.length, 2)
 })
 
 test('the row open in the chat box offers no Send now, which would skip the edit there', () => {
-  const html = renderToStaticMarkup(createElement(QueuedMessages, {
-    items, inComposerCid: 'q2', steerActive: true,
-  }))
+  const html = openedList({ items, inComposerCid: 'q2', steerActive: true })
   assert.equal(html.match(/aria-label="Send this queued message now"/g)?.length, 1,
     'only the other row can be sent now')
   assert.match(html, /queued__row--in-composer(?:(?!queued__row ).)*Stop editing/s)
@@ -49,6 +102,19 @@ function primaryButton(props) {
     onToggleVoice() {}, ...props,
   }))
 }
+
+test('dictation stays reachable beside Send, Stop and Steer', () => {
+  for (const [label, props] of [
+    ['Send', {}],
+    ['Stop', { sending: true, hasInput: false }],
+    ['Send queued message now', { sending: true, hasInput: false, showSteer: true }],
+  ]) {
+    const html = primaryButton(props)
+    assert.match(html, /aria-label="Voice input"/)
+    assert.ok(html.includes(`aria-label="${label}"`), label)
+  }
+  assert.match(primaryButton({ sending: true, hasInput: false, listening: true }), /aria-label="Stop recording"/)
+})
 
 test('an open queued message can be saved while a question waits or the draft uploads', () => {
   const save = /<button[^>]*aria-label="Save queued message"[^>]*>/
@@ -68,6 +134,14 @@ test('an open queued message can be saved while a question waits or the draft up
     'a draft still waits for the question card')
   assert.match(primaryButton({ hasUploading: true }), /aria-label="Send"[^>]*disabled/,
     'a draft still waits for its uploads')
+})
+
+test('a guest is offered Stop only for a turn guests alone started', () => {
+  const stop = /aria-label="Stop"/
+  assert.match(primaryButton({ sending: true, hasInput: false }), stop)
+  assert.doesNotMatch(primaryButton({ sending: true, hasInput: false, stopOffered: false }), stop)
+  assert.doesNotMatch(primaryButton({ questionBlocked: true, stopOffered: false }), stop)
+  assert.match(primaryButton({ sending: true, hasInput: false, stopOffered: false }), /aria-label="Voice input"/)
 })
 
 test('a held queue is sent from its tray while the empty composer keeps the mic', () => {
@@ -165,7 +239,7 @@ test('a queued message without files shows no file label', async () => {
   assert.equal(queuedFilesLabel([]), '')
   assert.equal(queuedFilesLabel([{ name: 'one.pdf' }]), 'one.pdf')
   assert.doesNotMatch(
-    renderToStaticMarkup(createElement(QueuedMessages, { items })),
+    openedList({ items }),
     /queued__files/,
   )
 })
@@ -213,8 +287,7 @@ test('a collapsed tray still shows the row open in the chat box and its Stop edi
   const view = mount(tray(null))
   const rows = () => view.container.querySelectorAll('[role="listitem"]')
   const header = () => view.container.querySelector('.queued__hdr')
-  click(header())
-  assert.equal(rows().length, 0, 'collapsing hides the rows')
+  assert.equal(rows().length, 0, 'several start closed')
 
   view.rerender(tray('q2'))
   assert.equal(header().getAttribute('aria-expanded'), 'false', 'the tray stays collapsed')
@@ -228,7 +301,7 @@ test('a collapsed tray still shows the row open in the chat box and its Stop edi
     'reachable while collapsed; only a keyboard press asks for focus back')
 
   view.rerender(tray(null))
-  assert.equal(rows().length, 0, 'the owner’s collapse holds after the edit')
+  assert.equal(rows().length, 0, 'it is closed again after the edit')
   unmountAll()
 })
 
@@ -249,7 +322,7 @@ test('one ordinary queued message is a single row; a wait the owner must know ab
   assert.doesNotMatch(single, /queued__hdr/)
   assert.match(single, /class="chat__sr-only">Sends after this turn: <\/span>/, 'the reason is still spoken')
   assert.match(tray({ items }), /queued__hdr[\s\S]*2 queued/)
-  const opens = tray({ items: [{ ...items[0], attachments: [{ name: 'a.png' }] }, items[1]] })
+  const opens = openedList({ items: [{ ...items[0], attachments: [{ name: 'a.png' }] }, items[1]] })
   assert.match(opens, /<button[^>]*class="queued__toggle"/)
   assert.doesNotMatch(opens, /chevron/, 'neither a message that opens nor the header carries an arrow')
   assert.match(tray({ turnActive: false, online: false }), /queued__hdr[\s\S]*Will send when you reconnect/)

@@ -3,44 +3,22 @@
 // density step), so the sizes asserted here are the ones a desktop reader sees.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { packedStyles } from '../../../lib/__tests__/servedPages.mjs'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 import { DESKTOP_DENSITY_CLASS } from '../../../lib/desktopDensity.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const STYLES = [
-  'index.css',
-  'components/ChatView/ChatView.css',
-  'components/ChatView/markdown.css',
-  'components/ChatView/MarkdownComposer.css',
-  'components/ui/IconStrip.css',
-  'components/navigationIcons.css',
-  'components/Drawer/Drawer.css',
-]
 const { skip, launch } = await findChromium('the reading typography test')
-let browser, page, css, viteCache
+let browser, page, css
 
 before(async () => {
   if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'reading-typography-vite-'))
-  const vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  try {
-    const sheets = await Promise.all(STYLES.map(file => vite.ssrLoadModule(`/src/${file}?inline`)))
-    css = sheets.map(sheet => sheet.default).join('\n')
-  } finally {
-    await vite.close()
-  }
+  css = await packedStyles('/src/components/ChatView/__tests__/readingTypography.fixture.js')
   browser = await launch()
   page = await browser.newPage()
 })
 
 after(async () => {
   await browser?.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true })
 })
 
 const close = (actual, expected, label) =>

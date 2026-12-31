@@ -74,7 +74,7 @@ test('the app catalog runs the bounded storage cutover before any app opens', ()
     /const apps = appsQuery\.data \?\? EMPTY_LIST[\s\S]*?useEffect\(\(\) => \{[\s\S]*?for \(const app of apps\) migrateLegacyAppFrameStorage\(app\.id, app\.slug\)[\s\S]*?\}, \[apps\]\)/)
   const checkpoint = shell.slice(
     shell.indexOf('const apps = appsQuery.data ?? EMPTY_LIST'),
-    shell.indexOf('const artifactsAppId'),
+    shell.indexOf('const creationAppsSignature'),
   )
   assert.doesNotMatch(checkpoint, /renderedAppIds/)
 })
@@ -108,7 +108,7 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   )
   assert.match(
     workspaceSession,
-    /storage\.setItem\(\s*paneModel\.STORAGE_KEY,\s*paneModel\.serializeWorkspace\(workspace\)/,
+    /storage\.setItem\(\s*paneModel\.STORAGE_KEY,\s*paneModel\.serializeWorkspace\(workspaceState\.ws\)/,
   )
 })
 
@@ -218,9 +218,11 @@ test('drawer lists distinguish loading, error, and confirmed empty data', () => 
   assert.match(shell, /chatsStatus=\{chatsStatus\}/)
   assert.match(drawer, /chatsStatus === 'loading' \|\| appsStatus === 'loading'/)
   assert.match(drawer, /chatsStatus === 'error' \|\| appsStatus === 'error'/)
-  assert.match(drawer, /Loading \{showingArchived \? 'archived chats' : 'recents'\}…/)
-  assert.match(drawer, /\{showingArchived \? 'Archived chats' : 'Recents'\} unavailable\./)
+  assert.match(drawer, /Loading \{listWords\.loading\}…/)
+  assert.match(drawer, /\{listWords\.unavailable\} unavailable\./)
+  assert.match(drawer, /\{listWords\.empty\}/)
   assert.match(drawer, /No archived chats\. Archive one from its menu to file it here\./)
+  assert.match(drawer, /Chats you share show here\. Share one from its menu\./)
   assert.match(drawer, /Nothing recent yet/)
 })
 
@@ -312,11 +314,9 @@ test('pane chrome carries no always-on focus ring or underline', () => {
   assert.doesNotMatch(chrome, /data-focus-ring/)
   assert.doesNotMatch(chrome, /workspace__focus-ring/)
   assert.doesNotMatch(css, /\.workspace__focus-ring\s*\{/)
-  // The active tab is a fill only: no accent edge, ring or shadow in any pane,
-  // and an unfocused pane's active tab drops even the fill.
-  assert.doesNotMatch(css, /\.shell__tab--active\s*\{[^}]*(box-shadow|border-color: color-mix)/)
+  // The active tab is neutral in every pane: no accent edge, ring or shadow.
+  assert.doesNotMatch(css, /\.shell__tab--active\s*\{[^}]*(box-shadow|var\(--accent)/)
   assert.doesNotMatch(shellCss, /\.shell__tab--active\s*\{[^}]*var\(--accent\)/)
-  assert.match(css, /\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active\s*\{\s*background: transparent;/)
 })
 
 test('keyboard pane focus is visible but stays off for mouse and touch', () => {
@@ -812,7 +812,7 @@ test('tab hover and selection never change a tab\'s size or tint its text', () =
   assert.match(shellCss, /@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\) \.shell__tab-close \{ opacity: 0; \}/)
 })
 
-test('tab hover is lighter than selection, pointer-only, and an unfocused pane keeps a selected cue', () => {
+test('tab hover is lighter than selection, pointer-only, and every pane keeps its open tab filled', () => {
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.shell__tab:not\(\.shell__tab--active\):hover \{([^}]*)\}/)
   assert.ok(hover, 'the hover fill only applies with a pointer')
   assert.match(hover[1], /color-mix\(in srgb, var\(--surface-2\) 50%, transparent\)/,
@@ -820,8 +820,23 @@ test('tab hover is lighter than selection, pointer-only, and an unfocused pane k
   assert.doesNotMatch(shellCss, /\n\.shell__tab:hover \{/, 'no unconditional hover fill')
   assert.doesNotMatch(shellCss, /\.shell__tab:hover \{/,
     'hover must exclude the selected tab (:not(.shell__tab--active)), or it would lighten it')
-  const quiet = css.match(/\.workspace__strip:not\(\.workspace__strip--focused\) \.shell__tab--active \{([^}]*)\}/)
-  assert.match(quiet[1], /border-color: var\(--border\);/)
+  assert.doesNotMatch(css, /:not\(\.workspace__strip--focused\) \.shell__tab--active/,
+    'a pane that is not selected keeps the base fill, so its open tab stays visible')
+})
+
+test('selecting a pane restyles its foot, never the transcript above it', () => {
+  // A rule reaching past the foot from the pane's attribute (`… > *`) would make
+  // the browser recheck every message in both panes on each switch.
+  const subjects = [...css.matchAll(/\[data-pane-unselected\]([^{]*)\{/g)].map(([, subject]) => subject.trim())
+  assert.deepEqual(subjects, ['.chat__foot:not(:focus-within)'])
+  // A row's brightness only says which chat is selected: none is exempt.
+  assert.equal((css.match(/--foot-content-opacity:/g) || []).length, 1)
+  assert.match(css, /@media \(prefers-contrast: no-preference\) \{\s*\[data-pane-unselected\]/)
+  const [, rows, spared] = css.match(/:where\(([^)]*)\) > :where\(:not\(([^)]*)\)\) \{\s*opacity: var\(--foot-content-opacity, 1\);/)
+  assert.deepEqual(rows.split(', '), ['.chat__progress-rail', '.chat__wait-card', '.chat__wait-line', '.queued',
+    '.chat__goal-draft', '.chat__jump-latest', '.chat__pill', '.chat__plus'])
+  // The pinned line of an open wait covers the details that scroll under it.
+  assert.deepEqual(spared.split(', '), ['.chat__wait-line'])
 })
 
 test('the pane focus action uses one unambiguous accessible state contract', () => {
@@ -974,7 +989,7 @@ test('large drawer lists memoize ordering and row actions without changing row o
   )
   assert.match(
     drawer,
-    /const projectedDrawerItems = pins\.projectedItems[\s\S]*?useMemo\(\(\) => buildDrawerSections\([\s\S]*?\), \[projectedDrawerItems\]\)/,
+    /const projectedDrawerItems = pins\.projectedItems[\s\S]*?useMemo\(\(\) => buildDrawerSections\([\s\S]*?\), \[projectedDrawerItems, receivedChats\]\)/,
   )
   assert.match(drawer, /const filteredApps = useMemo\(/)
   assert.match(drawer, /const rowActions = useMemo\(/)
@@ -1022,20 +1037,6 @@ test('artifact previews keep recovery actions visible without a build-log drawer
   assert.doesNotMatch(projectsCss, /artifact-log/)
 })
 
-test('a selected project-owned chat Recent includes its project chip in one row surface, while an artifact row stands alone', () => {
-  assert.doesNotMatch(drawer, /drawer__row--artifact drawer__row--project-owned/,
-    'a built artifact is its own destination and carries no project belonging')
-  assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
-  assert.match(
-    drawerCss,
-    /\n\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
-  )
-  assert.match(
-    drawerCss,
-    /\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \.drawer__item\s*\{[\s\S]*?background:\s*transparent/,
-  )
-})
-
 test('a selected Recent, or one whose menu is open, is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
   const active = drawerCss.match(/\n\.drawer__item:is\(\.drawer__item--active, \[data-menu-open\]\) \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
@@ -1051,7 +1052,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.equal(fill, indexCss.match(/--composer-fill: ([^;]+);/)?.[1])
   // The rim traces the padding box's 10px-by-8px corner, so pigment and rim
   // are one rounded shape.
-  const paint = drawerCss.match(/\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\)::before \{([^}]+)\}/)?.[1] || ''
+  const paint = drawerCss.match(/\n\.drawer__item:is\(\.drawer__item--active, \[data-menu-open\]\)::before \{([^}]+)\}/)?.[1] || ''
   assert.match(paint, /inset: 0;/)
   assert.match(paint, /border-radius: 10px \/ 8px;/)
   assert.doesNotMatch(paint, /background/, 'the rim never paints a second fill')
@@ -1068,8 +1069,6 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
     'headings derive from the theme\'s own text and page, so they keep its contrast')
   assert.equal(drawerCss.match(/--drawer-heading:/g)?.length, 1,
     'one heading level at every width: no fixed-white desktop override')
-  assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
-    'a hovered project-owned row brightens its title like any hovered row')
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
   // The gutters come out of the padding, not on top of it: a pinned row's
   // 28px icon plus the vertical inset still fits the fixed 40px row slot, and
@@ -1085,7 +1084,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.match(drawerCss, /@media \(min-width: 1024px\) \{[\s\S]*?\.drawer__item,\s*\.drawer__item--new \{\s*min-height: 40px;\s*padding: 0 11px;/)
   // Hover fills set only the colour: the background shorthand would reset the
   // clip and paint over the gutters.
-  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active, :has(> [data-menu-open])):hover']) {
+  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover']) {
     const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()[\]]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
     assert.match(hover, /background-color: var\(--surface\);/, selector)
     assert.doesNotMatch(hover, /background:/, selector)
@@ -1096,7 +1095,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
   // Forced colours paint transparent borders: the gutters are hidden on the
   // canvas and the forced ::before rim alone marks the selection.
-  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item,\s*\.drawer__row--project-owned \{ border-block-color: Canvas; \}/)
+  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item \{ border-block-color: Canvas; \}/)
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*outline: 1px solid CanvasText/)
 })
 
@@ -1422,9 +1421,10 @@ test('the builder preview cannot outlive its drag session past one visibility bo
 })
 
 test('workspace focus, drag label, and cancel visuals remain coherent', () => {
-  // The focused pane's active tab is the base fill: no workspace override that
-  // could restore an accent border or the old persistent underline.
-  assert.doesNotMatch(css, /\.workspace__strip--focused \.shell__tab--active \{/)
+  // The focused pane's active tab is a stronger neutral fill, never an accent
+  // border or the old persistent underline, and it never changes the tab's size.
+  const selected = css.match(/\.workspace__strip--focused \.shell__tab--active \{([^}]*)\}/)
+  assert.doesNotMatch(selected[1], /--accent|box-shadow|border-bottom|width|padding|font-weight/)
   // Fixed drag chrome remains clamped inside the viewport edge.
   assert.match(dragBinding, /const viewportWidth = viewport\.width \|\| window\.innerWidth/)
   assert.match(dragBinding, /const maxLeft = Math\.max\(margin, viewportWidth - chipWidth - margin\)/)

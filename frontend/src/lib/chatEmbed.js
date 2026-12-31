@@ -36,8 +36,8 @@ export const BOOTSTRAP_READY = NS + 'bootstrap-ready' // child listener is insta
 // Parent (app frame) → child (embed frame).
 export const INIT = NS + 'init' // hand the embed its config + correlation id
 export const GUIDANCE = NS + 'guidance' // update app-authored empty-state guidance
-// A project chat's window desktop decision ({ desktop: boolean }); INIT carries
-// the first value. See PROJECT_CHAT_EMBED_ID below.
+// The window's desktop decision, for a chat the shell itself shows
+// ({ desktop: boolean }); INIT carries the first value. See isShellChatInstance.
 export const DESKTOP = NS + 'desktop'
 
 export const EMBED_GUIDANCE_MAX_LENGTH = 300
@@ -50,16 +50,30 @@ export function sanitizeEmbedGuidance(value) {
 
 // A project's chats (a member's own, or one shared with the project) open in
 // this frame under this embed id, so their instance ids begin with it. The
-// frame then draws them as the owner's project chats look: the new-chat
-// greeting and the shell's desktop density, not an app's bare sheet. Only how
-// the chat looks; the server-verified session alone decides what it may do.
-// The shell is desktop by its WINDOW width, and this frame sits beside the
-// project sidebar, so the page around it sends its decision (INIT's `desktop`,
-// then DESKTOP on every change) and the frame follows that, not its own width.
+// frame then draws them as the owner's project chats look, starting with the
+// new-chat greeting.
 export const PROJECT_CHAT_EMBED_ID = 'project-guest'
+
+// A chat someone shared with the owner, open in a tab of her own Möbius.
+export const RECEIVED_CHAT_EMBED_ID = 'received-chat'
+
+// A shared chat opened by its guest in a browser (`/join-chat`), whose grants
+// come from the guest's chat-only pass (routes/chat_shares).
+export const CHAT_GUEST_EMBED_ID = 'chat-guest'
 
 export function isProjectChatInstance(instanceId) {
   return typeof instanceId === 'string' && instanceId.startsWith(`${PROJECT_CHAT_EMBED_ID}:`)
+}
+
+// The chats the shell shows as its own, a project's and a received one: drawn
+// at the shell's desktop density and reading sizes, not as an app's bare
+// sheet. Only how the chat looks; the server-verified session alone decides
+// what it may do. The shell is desktop by its WINDOW width, and this frame sits
+// beside a sidebar, so the page around it sends its decision (INIT's `desktop`,
+// then DESKTOP on every change) and the frame follows that, not its own width.
+export function isShellChatInstance(instanceId) {
+  return isProjectChatInstance(instanceId)
+    || (typeof instanceId === 'string' && instanceId.startsWith(`${RECEIVED_CHAT_EMBED_ID}:`))
 }
 
 // The browser refuses focus inside a sandboxed frame until the page around it

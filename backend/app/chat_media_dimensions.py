@@ -12,13 +12,16 @@ from app.models import GeneratedFile
 from app.path_utils import validate_path_within_base
 
 
+# Filenames written by the upload and generated-media paths contain no
+# whitespace. Stop before Markdown/HTML delimiters and before query/hash data;
+# dimensions are keyed by pathname so auth/preview parameters never matter.
+MEDIA_FILENAME = r"[^\s?#)>\]\"']+"
+
+
 def _media_path_pattern(chat_id: str) -> re.Pattern:
-  # Filenames written by the upload and generated-media paths contain no
-  # whitespace. Stop before Markdown/HTML delimiters and before query/hash data;
-  # dimensions are keyed by pathname so auth/preview parameters never matter.
   return re.compile(
     rf"(?P<path>/api/chats/{re.escape(chat_id)}/"
-    rf"(?P<kind>uploads|media|generated-files)/(?P<filename>[^\s?#)>\]\"']+))"
+    rf"(?P<kind>uploads|media|generated-files)/(?P<filename>{MEDIA_FILENAME}))"
   )
 
 

@@ -14,11 +14,6 @@ import { catalogDefault, catalogProviders, selectedCatalogModel } from '../../li
 import { PROVIDER_INFO, PROVIDER_ORDER } from '../ChatView/providerRegistry.jsx'
 import { modelEfforts, validEffort } from '../ui/modelEfforts.js'
 
-const DEFAULT_BACKGROUND_MODELS = {
-  claude: 'claude-opus-4-8',
-  codex: 'gpt-5.6-terra',
-}
-
 export function backgroundModelEffort(providerEfforts, model, previousEffort) {
   return validEffort(modelEfforts(providerEfforts, model), previousEffort, model?.default_effort)
 }
@@ -47,12 +42,6 @@ export function defaultBackgroundEffort(provider, catalog, modelId) {
   return backgroundModelEffort(efforts, model, undefined) || ''
 }
 
-export function defaultBackgroundModel(provider, catalog) {
-  return provider === 'mobius'
-    ? catalogDefault(catalog, provider)
-    : (DEFAULT_BACKGROUND_MODELS[provider] || '')
-}
-
 function isKnownProvider(provider) {
   return PROVIDER_ORDER.includes(provider) || /^app-\d+$/.test(provider || '')
 }
@@ -71,7 +60,7 @@ export function normalizeBackgroundAgents(backgroundAgents, defaultProvider = 'c
   const addChoice = (choice, enabledDefault) => {
     const provider = isKnownProvider(choice?.provider) ? choice.provider : null
     if (!provider || seen.has(provider)) return
-    const model = choice?.model || defaultBackgroundModel(provider, catalog)
+    const model = choice?.model || catalogDefault(catalog, provider)
     rows.push({
       provider,
       model,
@@ -151,7 +140,7 @@ export function useBackgroundAgents(configuredProviders) {
               selectedCatalogModel(
                 registry,
                 row.provider,
-                row.model || defaultBackgroundModel(row.provider, registry),
+                row.model || catalogDefault(registry, row.provider),
               ) || null
             ) : null,
             effort: isEnabled ? (row.effort || null) : null,

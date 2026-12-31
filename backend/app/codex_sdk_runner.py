@@ -6,6 +6,14 @@ handle that can accept in-band user steering while the current turn is
 still running. Möbius can keep its existing queued-message behavior for
 Claude while upgrading Codex chats to true mid-turn injection.
 
+Codex reads a steer at once while the model streams, but a request without a
+first byte or a direct command call is one step until it returns. When a
+person's message would wait for that, the reply is handed over
+(`ActiveCodexTurn.notifications`): the provider turn is interrupted, which
+leaves its commands running, and the same Möbius turn goes on in a new provider
+turn that starts with the message. If the model then ends the reply beside such
+a command, it is told once before the reply ends.
+
 This module runs one Codex SDK turn, translates streamed SDK
 notifications into Möbius broadcast events, relies on the SDK's
 default auto-approval behavior, and stores the live `ActiveCodexTurn`
@@ -40,14 +48,15 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from PIL import Image
+from pydantic import BaseModel
 
-from app import generated_files, settled, viewed_images
+from app import chat_steering, generated_files, settled, viewed_images
 from app.chat_branches import with_resumed_context
 from app.codex_sdk_contract import (
   app_server_exit_code,
@@ -809,6 +818,78 @@ class _CodexSteerAttempt:
   commit_started: bool = False
   settled: bool = False
   failure_published: bool = False
+  # Codex has had time to read it and has not.
+  overdue: bool = False
+
+
+# How long Codex gets to read a person's message by itself. Unless a tool holds
+# its current step it does so almost at once.
+_STEER_READ_SECONDS = 0.5
+
+# Thread items an interrupt cannot lose. Anything else but a command is work
+# that an interrupt would cancel, so a handover waits for it.
+_CODEX_PASSIVE_ITEMS = frozenset({
+  "agentMessage", "hookPrompt", "plan", "reasoning", "sleep", "userMessage",
+})
+
+_CODEX_COMMAND_MOVED = (
+  "\n[Moved to the background, so that a new message could be read.]"
+)
+
+
+class _BackgroundTerminals(BaseModel):
+  """`thread/backgroundTerminals/list`; the SDK has no type for it."""
+
+  data: list[dict[str, Any]]
+
+
+async def _live_command_sessions(codex: Any, thread_id: str) -> set[str] | None:
+  """The thread's running command sessions, or None when Codex cannot say."""
+  try:
+    listing = await control_client(codex).request(
+      "thread/backgroundTerminals/list", {"threadId": thread_id},
+      response_model=_BackgroundTerminals,
+    )
+  except Exception:
+    log.warning("Codex command sessions unavailable thread=%s", thread_id, exc_info=True)
+    return None
+  return {str(entry.get("processId")) for entry in listing.data}
+
+
+def _handover_message(
+  messages: list[str], sessions: set[str], ended: set[str],
+) -> str:
+  """What a new provider turn starts with after a handover.
+
+  Codex records the cut call as aborted by the user, so the note says what
+  really became of its command: ``sessions`` run on, ``ended`` just finished.
+  """
+  note = "Möbius paused your last step only so that you could read this now; nobody stopped you."
+  if sessions:
+    note += (
+      f" Your command still runs, as session {', '.join(sorted(sessions))}. Do not "
+      "start it again. Read its output with write_stdin (no characters) on that "
+      "session, and collect the result you need before you finish: it ends with "
+      "this reply."
+    )
+  if ended:
+    note += (
+      f" Your command in session {', '.join(sorted(ended))} was not stopped: it "
+      "finished meanwhile. Check what it did before running it again."
+    )
+  if not sessions and not ended:
+    note += " Continue where you were."
+  return "\n\n".join([*messages, f"[{note}]"])
+
+
+def _uncollected_message(sessions: set[str]) -> str:
+  """What a reply that ends beside a command it was waiting for goes on with."""
+  return (
+    f"[Möbius: your command still runs, as session {', '.join(sorted(sessions))}, "
+    "and stops when this reply ends. If its result matters, wait for it now with "
+    "write_stdin (no characters) and report it. Otherwise say briefly that you "
+    "are leaving it.]"
+  )
 
 
 class ActiveCodexTurn:
@@ -856,6 +937,7 @@ class ActiveCodexTurn:
     # question cannot park the SDK reader ahead of the steer acknowledgement.
     self._steer_in_flight = False
     self._steer_attempt: _CodexSteerAttempt | None = None
+    self._offers: set[asyncio.Task[None]] = set()
     # Set synchronously before interrupt()'s first await. The SDK reports both
     # user-requested stops and unexpected provider interruption with the same
     # TurnStatus.interrupted value; this local fact is what lets terminal
@@ -870,6 +952,17 @@ class ActiveCodexTurn:
     # generation, because the chat is meant to resume from the answer.
     self._owner_card_requested = False
     self._owner_card_interrupt_task: asyncio.Task[None] | None = None
+    # What this provider turn is running, and the messages it has not read.
+    self._commands: dict[str, str | None] = {}
+    self._other_work: set[str] = set()
+    self._unread: list[_CodexSteerAttempt] = []
+    # Command sessions a handover left running, until the reply first ends.
+    # Codex reports their own end only to the provider turn that started them.
+    self._moved_sessions: set[str] = set()
+    self._handover: asyncio.Task[None] | None = None
+    # Closed between provider turns: a message sent then belongs to the next.
+    self._turn_open = asyncio.Event()
+    self._turn_open.set()
     self._finished: asyncio.Future[None] = (
       asyncio.get_running_loop().create_future()
     )
@@ -1075,11 +1168,144 @@ class ActiveCodexTurn:
       sink=self._sink,
     )
 
+  async def notifications(
+    self,
+    start_turn: Callable[[str, Any], Awaitable[Any]],
+    live_sessions: Callable[[], Awaitable[set[str] | None]],
+  ) -> AsyncIterator[Any]:
+    """This reply's notifications, across every provider turn it takes.
+
+    `start_turn(message, ended_turn)` starts the provider turn that continues
+    the reply; the ending of the one before it is not reported.
+    """
+    while True:
+      async for notification in self.turn.stream():
+        self._observe(notification)
+        if (
+          getattr(notification, "method", None) == "turn/completed"
+          and await self._continue_reply(
+            notification.payload.turn, start_turn, live_sessions,
+          )
+        ):
+          break
+        yield notification
+      else:
+        return
+
+  def _observe(self, notification: Any) -> None:
+    method = getattr(notification, "method", None)
+    if method not in ("item/started", "item/completed"):
+      return
+    item = notification.payload.item
+    item = getattr(item, "root", item)
+    item_id, kind = getattr(item, "id", None), getattr(item, "type", None)
+    if method == "item/completed":
+      self._commands.pop(item_id, None)
+      self._other_work.discard(item_id)
+    elif kind == "userMessage":
+      text = "".join(
+        getattr(getattr(part, "root", part), "text", None) or ""
+        for part in item.content
+      )
+      read = next((a for a in self._unread if a.message == text), None)
+      if read is not None:
+        self._unread.remove(read)
+    elif kind == "commandExecution":
+      self._commands[item_id] = getattr(item, "process_id", None)
+    elif kind not in _CODEX_PASSIVE_ITEMS:
+      self._other_work.add(item_id)
+    self._hand_over_if_due()
+
+  def _message_overdue(self, attempt: _CodexSteerAttempt) -> None:
+    attempt.overdue = True
+    self._hand_over_if_due()
+
+  def _hand_over_if_due(self) -> None:
+    """Interrupt for an unread message once that stops no work."""
+    if (
+      self._turn_open.is_set()
+      and self.is_steerable
+      # One still being accepted would be both resent and put back in the queue.
+      and not self._steer_in_flight
+      and not self._other_work
+      # Only a command with its own session outlives an interrupt.
+      and all(self._commands.values())
+      and any(attempt.overdue for attempt in self._unread)
+    ):
+      self._turn_open.clear()
+      self._handover = asyncio.create_task(self._interrupt_for_message())
+
+  async def _interrupt_for_message(self) -> None:
+    try:
+      await self.turn.interrupt()
+    except Exception as exc:
+      # The turn ended first (it read the message), or Codex keeps the message
+      # and reads it at its next step.
+      log.info("Codex handover not needed chat_id=%s: %s", self.chat_id, exc)
+      if self._handover is asyncio.current_task():
+        self._handover = None
+        for attempt in self._unread:
+          attempt.overdue = False
+        self._turn_open.set()
+
+  async def _continue_reply(self, ended_turn: Any, start_turn, live_sessions) -> bool:
+    """Go on in a new provider turn after a handover, or once when the reply
+    ends beside a command it had been waiting for."""
+    status = _enum_wire_value(getattr(ended_turn, "status", None))
+    handed_over = self._handover is not None and status == "interrupted"
+    self._handover = None
+    self._turn_open.clear()
+    try:
+      if not self.is_steerable or not (
+        handed_over or (status == "completed" and self._moved_sessions)
+      ):
+        return False
+      held = {pid for pid in self._commands.values() if pid}
+      moved = self._moved_sessions | held
+      live = await live_sessions() if moved else set()
+      moved = moved if live is None else moved & live
+      if handed_over:
+        # The new turn cannot report how these end, so their steps close here.
+        for item_id in self._commands:
+          self._sink.publish({
+            "type": "tool_output", "content": _CODEX_COMMAND_MOVED,
+            "output_delta": True, "tool_use_id": item_id,
+          })
+          self._sink.publish({"type": "tool_end", "tool_use_id": item_id})
+        self._commands.clear()
+        self._moved_sessions = moved
+        # An interrupted turn drops every message it had not read.
+        message = _handover_message(
+          [a.message for a in self._unread], moved, held - moved,
+        )
+      else:
+        self._moved_sessions = set()
+        if not moved:
+          return False
+        message = _uncollected_message(moved)
+      if not self.is_steerable:
+        # Stop arrived meanwhile; its messages stay the ended turn's to settle.
+        return False
+      self.turn = await start_turn(message, ended_turn)
+      self._unread.clear()
+      self._other_work.clear()
+    finally:
+      self._turn_open.set()
+    if not self.is_steerable:
+      # Stop arrived while the new turn was starting and missed it.
+      try:
+        await self.turn.interrupt()
+      except Exception as exc:
+        log.warning("codex interrupt() after a handover raised: %s", exc)
+    return True
+
   async def _deliver_steer(
     self, attempt: _CodexSteerAttempt,
   ) -> None:
     """Settle provider delivery away from the HTTP request and queue lock."""
     try:
+      await self._turn_open.wait()
+      self._unread.append(attempt)
       await self.turn.steer(attempt.message)
       if (
         attempt.settled
@@ -1119,6 +1345,10 @@ class ActiveCodexTurn:
           )
           return
         attempt.settled = True
+      if chat_steering.from_person(attempt.user_msgs):
+        asyncio.get_running_loop().call_later(
+          _STEER_READ_SECONDS, self._message_overdue, attempt,
+        )
     except asyncio.CancelledError:
       self._reject_pending_steer(attempt)
       raise
@@ -1136,9 +1366,20 @@ class ActiveCodexTurn:
         )
       self._reject_pending_steer(attempt)
     finally:
+      if attempt.failure_published and attempt in self._unread:
+        self._unread.remove(attempt)
       if self._steer_attempt is attempt:
         self._steer_attempt = None
         self._steer_in_flight = False
+      self._hand_over_if_due()
+      if attempt.settled and not attempt.failure_published:
+        # Codex takes one at a time: an answer given meanwhile waits its turn.
+        self.offer_waiting_answers()
+
+  def offer_waiting_answers(self) -> None:
+    offer = asyncio.create_task(chat_steering.offer_waiting_answers(self.chat_id))
+    self._offers.add(offer)
+    offer.add_done_callback(self._offers.discard)
 
   async def finish_steer_before_turn_end(self) -> None:
     """Settle a committing cut or reject a still-provider-pending attempt."""
@@ -2281,13 +2522,36 @@ async def _run_codex_sdk_turn(
         viewed_images.TurnMark.capture, env["CODEX_HOME"], current_session_id,
       )
       image_view_ids: list[str] = []
-      turn = await thread.turn(
-        user_message,
-        cwd=cwd,
-        model=model,
-        effort=effort,
-        summary=reasoning_summary,
-      )
+
+      async def start_turn(message: str) -> Any:
+        return await thread.turn(
+          message, cwd=cwd, model=model, effort=effort, summary=reasoning_summary,
+        )
+
+      async def bind_image_views(ended_turn: Any) -> None:
+        if not image_view_ids:
+          return
+        snapshots = await asyncio.to_thread(
+          viewed_images.bind_turn_views,
+          runtime_data_dir, chat_id, view_mark, image_view_ids,
+          turn_id=getattr(ended_turn, "id", None),
+        )
+        for view_id, snapshot in snapshots.items():
+          bc.publish({
+            "type": "viewed_image",
+            "tool_use_id": view_id,
+            "viewed_image_media": snapshot,
+          })
+        image_view_ids.clear()
+
+      async def continue_in_new_turn(message: str, ended_turn: Any) -> Any:
+        nonlocal open_agent_message_item_id
+        await bind_image_views(ended_turn)
+        completed_message_phases.clear()
+        open_agent_message_item_id = None
+        return await start_turn(message)
+
+      turn = await start_turn(user_message)
       if abort_requested():
         try:
           await turn.interrupt()
@@ -2311,6 +2575,8 @@ async def _run_codex_sdk_turn(
         model=model,
       )
       registry.register(active_turn)
+      # Answers given while this turn was starting.
+      active_turn.offer_waiting_answers()
       record_memory_checkpoint_once(
         "codex_first_turn_ready",
         chat_id=chat_id,
@@ -2380,7 +2646,10 @@ async def _run_codex_sdk_turn(
       rate_limit_reached = False
       credits_depleted = False
 
-      async for notification in turn.stream():
+      async for notification in active_turn.notifications(
+        continue_in_new_turn,
+        lambda: _live_command_sessions(codex, current_session_id),
+      ):
         payload = notification.payload
 
         if isinstance(payload, sdk["AgentMessageDeltaNotification"]):
@@ -2610,7 +2879,7 @@ async def _run_codex_sdk_turn(
           # earlier turn cannot be charged again.
           if (
             str(getattr(payload, "turn_id", ""))
-            == str(getattr(turn, "id", ""))
+            == str(getattr(active_turn.turn, "id", ""))
           ):
             last_call = getattr(payload.token_usage, "last", None)
             call_token_usages.append(last_call)
@@ -2686,18 +2955,7 @@ async def _run_codex_sdk_turn(
 
         if isinstance(payload, sdk["TurnCompletedNotification"]):
           completed_turn = payload.turn
-          if image_view_ids:
-            snapshots = await asyncio.to_thread(
-              viewed_images.bind_turn_views,
-              runtime_data_dir, chat_id, view_mark, image_view_ids,
-              turn_id=getattr(completed_turn, "id", None),
-            )
-            for view_id, snapshot in snapshots.items():
-              bc.publish({
-                "type": "viewed_image",
-                "tool_use_id": view_id,
-                "viewed_image_media": snapshot,
-              })
+          await bind_image_views(completed_turn)
           break
 
         if (
@@ -2869,7 +3127,7 @@ async def _run_codex_sdk_turn(
         log.warning("Codex process-group capture failed: %s", exc)
     current = registry.get_handle(chat_id, RunnerKind.CODEX_SDK)
     group_already_terminated = False
-    if isinstance(current, ActiveCodexTurn) and current.turn is turn:
+    if isinstance(current, ActiveCodexTurn) and current is active_turn:
       group_already_terminated = current._force_stop_started
       # A committing cut owns its durable queue row. Finish that bounded
       # writer settlement before honoring cancellation so the wrapper's
@@ -2952,9 +3210,13 @@ async def run_codex_sdk_turn(
 
     data_dir = get_settings().data_dir
 
+  from app.provider_usage import spending_allowance
+
   ownership = await acquire_codex_session_activity_async(data_dir)
   try:
     async with contextlib.AsyncExitStack() as runtime:
+      # Ends before the chat reports the turn done, when open gauges reread.
+      runtime.enter_context(spending_allowance(provider_id, data_dir))
       if provider_id == "mobius":
         from app.providers import mobius_runtime_snapshot
         agent_settings = dict(agent_settings or {})

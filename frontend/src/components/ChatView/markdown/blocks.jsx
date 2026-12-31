@@ -1,15 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
-import DOMPurify from 'dompurify'
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
 import InlineContent from './InlineContent.jsx'
-import { copyPlainText } from '../messageCopy.js'
+import { copyPlainText, writeClipboard } from '../messageCopy.js'
+import { plainTextFromFragment } from '../markdownClipboard.js'
 import './codeColors.css'
 import { useMathHtml } from './math.js'
 import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight.js'
-import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import { visualFromToken } from './nativeVisual.js'
+import { fencedCodeIsOpen } from './markdownParser.js'
 import LiveBlock from './LiveBlock.jsx'
 import { part } from '../../AppExtras/part.jsx'
 import { liveBlockFromToken } from './liveBlock.js'
@@ -51,20 +52,9 @@ export function Heading({ token, onInternalNav, mediaDimensions }) {
 // through the shared cache, exactly as a saved block renders.
 export const LIVE_HIGHLIGHT_INTERVAL_MS = 250
 
-/** A fenced block whose closing fence has not arrived: text still being
- *  written. The closing rule is marked's: the opening fence, then any more
- *  fence characters, then spaces. */
-export function fencedCodeIsOpen(token) {
-  if (token.codeBlockStyle === 'indented') return false
-  const raw = token.raw || ''
-  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1]
-  if (!fence) return false
-  let end = raw.length
-  while (end > 0 && raw[end - 1] === '\n') end -= 1
-  const lastBreak = raw.lastIndexOf('\n', end - 1)
-  if (lastBreak < 0) return true
-  return !new RegExp(`^ {0,3}${fence}[~\`]* *$`).test(raw.slice(lastBreak + 1, end))
-}
+// A lexing rule: it lives with the parser so Copy, which loads no
+// components, reads a fence exactly as this renderer does.
+export { fencedCodeIsOpen }
 
 /** The sanitised highlighted HTML a code block shows. A finished block reads
  *  the shared cache during render; an open one is highlighted off the render
@@ -103,24 +93,40 @@ function useCodeHtml(code, lang, open) {
   return code.startsWith(latest.code) ? { html: latest.html, rest: code.slice(latest.code.length) } : null
 }
 
-function PlainCodeBlock({ token }) {
-  const lang = token.lang || ''
-  const code = token.text || ''
-  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
-
-  // Copy affordance: the raw token text goes to the clipboard (never the
-  // highlighted HTML), with a brief check-icon acknowledgement.
+/** The copy button in a block's lower-right corner, with a brief check-icon
+ *  acknowledgement. `copy(button)` resolves to whether anything was copied. */
+function BlockCopyButton({ label, copy }) {
   const [copied, setCopied] = useState(false)
   const copyTimerRef = useRef(null)
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), [])
 
-  async function copyCode() {
-    if (!(await copyPlainText(code))) return
+  async function handleCopy(event) {
+    if (!(await copy(event.currentTarget))) return
     setCopied(true)
     clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
   }
+
+  return (
+    <button
+      type="button"
+      className={`md-block-copy${copied ? ' md-block-copy--copied' : ''}`}
+      onClick={handleCopy}
+      aria-label={copied ? 'Copied' : label}
+      title={label}
+    >
+      {copied
+        ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
+        : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
+    </button>
+  )
+}
+
+function PlainCodeBlock({ token }) {
+  const lang = token.lang || ''
+  const code = token.text || ''
+  const highlighted = useCodeHtml(code, lang, fencedCodeIsOpen(token))
 
   const codeClass = `md-code language-${lang}`
   let codeElement = <code className={codeClass}>{code}</code>
@@ -141,17 +147,8 @@ function PlainCodeBlock({ token }) {
         {lang && <span className="md-code-lang">{lang}</span>}
         {codeElement}
       </pre>
-      <button
-        type="button"
-        className={`md-code-copy${copied ? ' md-code-copy--copied' : ''}`}
-        onClick={copyCode}
-        aria-label={copied ? 'Copied' : 'Copy code'}
-        title="Copy code"
-      >
-        {copied
-          ? <Check size={13} strokeWidth={2.3} aria-hidden="true" />
-          : <Copy size={13} strokeWidth={2} aria-hidden="true" />}
-      </button>
+      {/* The raw token text, never the highlighted HTML. */}
+      <BlockCopyButton label="Copy code" copy={() => copyPlainText(code)} />
     </div>
   )
 }
@@ -285,18 +282,37 @@ export function Table({ token, onInternalNav, mediaDimensions }) {
   )
 }
 
+/** Copies what a quote says, without the quote markers: a quote in a reply is
+ *  usually a draft to send somewhere else. */
+function copyQuote(quote, markdown) {
+  const range = document.createRange()
+  range.selectNodeContents(quote)
+  return writeClipboard({ plainText: plainTextFromFragment(range.cloneContents()), markdown })
+}
+
+/** Set inside a quote: a quote in it is copied with it. */
+const InsideQuote = createContext(false)
+
 export function BlockQuote({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
+  // Only in the owner's assistant replies, like the other extras, and only
+  // once a quote still being written has something to copy.
+  const copyable = !useContext(InsideQuote) && allowAppBlocks && !!token.text?.trim()
   return (
     <blockquote className="md-blockquote">
-      {token.tokens?.map((child, i) => (
-        <BlockToken
-          key={i}
-          token={child}
-          onInternalNav={onInternalNav}
-          mediaDimensions={mediaDimensions}
-          allowAppBlocks={allowAppBlocks}
-        />
-      ))}
+      <InsideQuote.Provider value>
+        {token.tokens?.map((child, i) => (
+          <BlockToken
+            key={i}
+            token={child}
+            onInternalNav={onInternalNav}
+            mediaDimensions={mediaDimensions}
+            allowAppBlocks={allowAppBlocks}
+          />
+        ))}
+      </InsideQuote.Provider>
+      {copyable && (
+        <BlockCopyButton label="Copy text" copy={button => copyQuote(button.parentNode, token.text)} />
+      )}
     </blockquote>
   )
 }
@@ -337,33 +353,11 @@ export function ListBlock({ token, onInternalNav, mediaDimensions, allowAppBlock
   )
 }
 
-// KaTeX produces MathML elements — the same allow-list used in InlineContent.
-// Keep the two in sync when bumping KaTeX.
-const KATEX_PURIFY_CONFIG = {
-  ADD_TAGS: ['math', 'mrow', 'mn', 'mo', 'mi', 'mspace', 'msup', 'msub',
-             'msubsup', 'mfrac', 'msqrt', 'mroot', 'mtext', 'mstyle',
-             'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd',
-             'menclose', 'mpadded', 'mphantom', 'semantics', 'annotation',
-             'annotation-xml'],
-  ADD_ATTR: ['xmlns', 'display', 'encoding', 'columnalign', 'mathvariant',
-             'mathsize', 'stretchy', 'symmetric', 'lspace', 'rspace',
-             'rowalign', 'columnspacing', 'rowspacing', 'width', 'height',
-             'depth', 'voffset'],
-  FORCE_BODY: true,
-}
-
-// Sanitised display math by KaTeX output: remounting a saved answer, or the
-// renderer re-rendering around a streaming reply, reuses the clean HTML.
-const safeMathHtml = createRenderCache({ maxEntries: 256, maxChars: 1_000_000 })
-
 /** Display math. Memoised on its TeX, so a streaming reply's frames never
- *  re-render (or re-sanitise) the formulas above its growing tail. */
+ *  re-render the formulas above its growing tail. */
 export const MathBlock = memo(function MathBlock({ tex }) {
   const html = useMathHtml(tex, true)
-  if (html) {
-    const clean = safeMathHtml.read(html, () => DOMPurify.sanitize(html, KATEX_PURIFY_CONFIG))
-    return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: clean }} />
-  }
+  if (html) return <div className="md-math-block" dangerouslySetInnerHTML={{ __html: html }} />
   return <div className="md-math-block">{tex}</div>
 })
 
@@ -371,11 +365,16 @@ export function HorizontalRule() {
   return <hr className="md-hr" />
 }
 
+// If an old tab can no longer fetch this chunk, keep the data readable.
+const NativeVisual = lazy(() => import('./NativeVisual.jsx').catch(() => ({ default: CodeBlock })))
+
 /**
  * Renders a single block-level token.
  * Used by BlockQuote and other nesting containers.
  */
-export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
+export function BlockToken({
+  token, onInternalNav, mediaDimensions, allowAppBlocks = false, allowVisuals = false,
+}) {
   switch (token.type) {
     case 'paragraph': return (
       <Paragraph
@@ -392,6 +391,16 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
       />
     )
     case 'code': {
+      // Validate first: invalid data never waits on the renderer, and valid
+      // data keeps its code readable until the renderer has loaded.
+      const visual = allowVisuals ? visualFromToken(token) : null
+      if (visual) {
+        return (
+          <Suspense fallback={<CodeBlock token={token} />}>
+            <NativeVisual token={token} visual={visual} />
+          </Suspense>
+        )
+      }
       // Only the owner's assistant replies opt in; peer notes, documents,
       // errors and every other Markdown surface keep the fence as plain code.
       const code = <CodeBlock token={token} />
@@ -444,4 +453,5 @@ export const MemoBlock = memo(BlockToken, (prev, next) => {
     && prev.onInternalNav === next.onInternalNav
     && prev.mediaDimensions === next.mediaDimensions
     && prev.allowAppBlocks === next.allowAppBlocks
+    && prev.allowVisuals === next.allowVisuals
 })

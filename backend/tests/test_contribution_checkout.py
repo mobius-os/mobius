@@ -94,14 +94,10 @@ def test_release_keeps_work_github_does_not_have(published, dirty, reason):
 @pytest.mark.parametrize("change, reason", [
   ({"status": "prepared"}, "not_published"),
   ({"status": "merged"}, "not_published"),
-  ({"plan_stack": {"id": "s"}}, "stack"),
 ])
-def test_release_keeps_unpublished_and_stacked_records(published, change, reason):
+def test_release_keeps_unpublished_records(published, change, reason):
   record, _source, worktree, _head = published
-  if "plan_stack" in change:
-    record["plan"]["stack"] = change["plan_stack"]
-  else:
-    record.update(change)
+  record.update(change)
 
   assert checkout.release_checkout(record) == checkout.Release(False, reason)
   assert worktree.exists()

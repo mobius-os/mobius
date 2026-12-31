@@ -270,7 +270,9 @@ RUNNER_CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 exec 8>>"$HEAVY_TEST_LOCK" || {
   echo "wt-pytest: cannot open the heavy-run lock $HEAVY_TEST_LOCK" >&2; exit 1; }
 ADMITTED_ARGS="$TEST_RUNTIME_ROOT/admitted-args"
-"$PYTHON" "$RUNNER_CHECKOUT/backend/scripts/heavy_test_admission.py" pytest \
+# The run belongs to this wrapper: room held for its start is freed when it
+# exits, and all it starts inherits the per-process ceiling set on it.
+MOBIUS_TEST_RUN_PID=$$ "$PYTHON" "$RUNNER_CHECKOUT/backend/scripts/heavy_test_admission.py" pytest \
   --lock-fd 8 --backend-dir "$ROOT/backend" -- ${PYTEST_ARGS[@]+"${PYTEST_ARGS[@]}"} \
   >"$ADMITTED_ARGS" || exit $?
 PYTEST_ARGS=()

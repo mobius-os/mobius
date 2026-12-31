@@ -229,12 +229,12 @@ test('provider usage is read for connected providers on the overview and only th
   assert.match(view, /useQuery\('codex', \{\s*enabled: usageWanted\('codex'\)/)
   assert.match(view, /useQuery\('claude', \{\s*enabled: usageWanted\('claude'\)/)
   assert.match(view, /useQuery\('mobius', \{\s*enabled: usageWanted\('mobius'\)/)
-  assert.match(view, /usage=\{rowUsage\(usageQueries\[row\.provider\]\?\.data\)\}/)
+  assert.match(view, /usage=\{rowUsage\(usageQueries\[row\.provider\]\?\.data, undefined, row\.provider\)\}/)
   assert.doesNotMatch(view, /PlanUsageToggle|expandedUsage/)
 })
 
 test('the Möbius account lives in Settings, with no hand-off to an app', () => {
-  assert.match(view, /<MobiusAccountPage\s+active=\{active\}\s+creditsSummary=\{wallet\.summary\}\s+onOpenCredits=\{showOwnerAccounts \? \(\) => openDetailPage\(CREDITS_PAGE\) : null\}\s+onOpenModels=\{\(\) => openDetailPage\('mobius'\)\}\s+\/>/)
+  assert.match(view, /<MobiusAccountPage\s+active=\{active\}\s+creditsSummary=\{wallet\.summary \|\| wallet\.previous\}\s+creditsTerms=\{wallet\.terms\}\s+creditsUpdating=\{!wallet\.summary\}\s+credits=\{modelCredits\}\s+onOpenCredits=\{showOwnerAccounts \? \(\) => openDetailPage\(CREDITS_PAGE\) : null\}\s+onOpenModels=\{\(\) => openDetailPage\('mobius'\)\}\s+\/>/)
   assert.match(view, /onClick=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}/)
   assert.match(view, /useMobiusAccountSummary\(\)/)
   assert.doesNotMatch(view, /onOpenApp\?\.\('identity'\)|openMobiusYou|Möbius · You|Möbius account<\/strong>/)
@@ -245,11 +245,12 @@ test('credits open as their own page from a row between Profile and Möbius mode
   const credits = readFileSync(new URL('../../components/SettingsView/AccountCredits.jsx', import.meta.url), 'utf8')
   // The Settings overview no longer carries the wallet itself.
   assert.doesNotMatch(view, /<WalletSection|<WalletConnect/)
-  assert.match(accountPage, /\{editable && <ProfileSection identity=\{identity\} \/>\}\s*<CreditsLink summary=\{creditsSummary\} onOpen=\{onOpenCredits\} \/>\s*<ModelsLink/)
-  assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?parent="Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
+  assert.match(accountPage, /\{editable && <ProfileSection identity=\{identity\} \/>\}\s*<CreditsLink summary=\{creditsSummary\} credits=\{credits\} terms=\{creditsTerms\} updating=\{creditsUpdating\} onOpen=\{onOpenCredits\} \/>\s*<ModelsLink/)
+  assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?parent="Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} credits=\{modelCredits\} onAdd=\{\(\) => openDetailPage\(ADD_CREDITS_PAGE\)\} \/>/)
+  assert.match(view, /title="Add credits" parent="Credits" onBack=\{returnToCredits\} \/>\s*detailBody = <AddCredits wallet=\{wallet\} credits=\{modelCredits\} onDone=\{returnToCredits\} \/>/)
   // Settings owns the one wallet both pages share, read only while one is
   // open; the Credits page does not, so stepping back mid-checkout keeps it.
-  assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
+  assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen \|\| detailPage === 'mobius'\) \}\)/)
   assert.doesNotMatch(credits, /useWallet\(/)
   assert.doesNotMatch(accountPage, /\/identity\/credits/)
   // Recent activity can run long, so it comes last on the Credits page.
@@ -274,8 +275,7 @@ test('Settings sub-pages open with a link back to the page they came from, 44px 
 })
 
 test('new provider connections use the curated unattended defaults', () => {
-  assert.match(backgroundAgents, /claude: 'claude-opus-4-8'/)
-  assert.match(backgroundAgents, /codex: 'gpt-5\.6-terra'/)
+  assert.match(view, /const connectedModel = catalogDefault\(connectedCatalog, provider\)/)
   assert.match(view, /authProvidersAtStartRef\.current = new Set\(configuredProvidersRef\.current\)/)
   assert.match(view, /const newlyConnected = !providersBefore\.has\(provider\)/)
   // The first-connection rule (it alone stays enabled) is rowsAfterConnect's, tested with it.
@@ -326,7 +326,9 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
   // The Version row and the automatic update rows follow as rows of the same list.
-  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
+  // The update, its schedule and the release track come first; Restart closes the list.
+  assert.match(updates, /<\/div>\s*\{automatic\}\s*\{versionRows\}\s*<div className="settings-item settings-item--icon-row">\s*<span className="settings-item__icon" aria-hidden="true"><Reload /)
+  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*<\/div>/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
   assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)

@@ -5,6 +5,7 @@
 
 import { groupActivityRuns } from './activityGrouping.js'
 import { stripAugmentation } from './msgText.js'
+import { samePerson } from './chatPeople.js'
 import { hasPendingQuestionMessage } from '../../lib/chatDetailCache.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 
@@ -384,8 +385,8 @@ export function isOwnerUserMessage(message) {
     && !isSideQuestionMessage(message)
 }
 
-/** The complete, contiguous batch of owner rows that reached the provider as
- * one input, or null for an ordinary row or an incomplete marker. */
+/** The complete, contiguous batch of one person's rows that reached the
+ * provider as one input, or null for an ordinary row or an incomplete marker. */
 export function ownerMessageBatch(messages, index) {
   const batch = messages[index]?.provider_batch
   if (!isOwnerUserMessage(messages[index]) || !batch?.id
@@ -393,11 +394,14 @@ export function ownerMessageBatch(messages, index) {
   const start = index - batch.index
   const end = start + batch.count - 1
   if (start < 0 || end >= messages.length) return null
+  // In a shared chat one batch can carry several people's messages; each
+  // person keeps a bubble of their own, so only one author's batch combines.
   const complete = messages.slice(start, end + 1).every((member, i) => (
     isOwnerUserMessage(member)
     && member.provider_batch?.id === batch.id
     && member.provider_batch?.index === i
     && member.provider_batch?.count === batch.count
+    && samePerson(member, messages[start])
   ))
   return complete ? { start, end, first: batch.index === 0 } : null
 }

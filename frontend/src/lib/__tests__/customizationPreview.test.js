@@ -19,58 +19,12 @@
 // Round four: putting the saved theme back outlives the page that asked for
 // it (a refusal on a reopened page, Cancel), and only a newer action wins.
 // And each choice group moves with the arrow keys, one Tab stop per group.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { servedPages } from './servedPages.mjs'
 
-const root = resolve(import.meta.dirname, '../../..')
-const FIXTURE = '/src/lib/__tests__/customizationPreview.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted Customization tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted Customization test.'
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'customization-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const served = await servedPages(() => '/src/lib/__tests__/customizationPreview.fixture.jsx', 'the mounted Customization test')
+const { skip } = served
 
 const ACCENTS = [{ value: '#8b6cf7', label: 'Möbius' }, { value: '#22d3ee', label: 'Cyan' }, { value: '#ebbcba', label: 'Rose' }]
 const theme = (name, extra = {}) => ({ css: `:root { --fixture: ${name}; }`, bg: '#000000', mode: 'dark', ...extra })
@@ -102,11 +56,11 @@ const CHOICES = {
 const answerChoices = async (take, customization = {}) => json(await take('GET', '/api/theme/customization'), { customization, ...CHOICES })
 
 async function open({ seed = true, width = 1280, pane = 0 } = {}) {
-  const context = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1 })
+  const context = await served.browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   page.on('pageerror', (error) => process.stderr.write(`Browser exception: ${error.stack}\n`))
   const take = intercept(page)
-  await page.goto(`${origin}/shell/?seed=${seed ? 1 : 0}&pane=${pane}`)
+  await page.goto(`${served.origin}/shell/?seed=${seed ? 1 : 0}&pane=${pane}`)
   await answerChoices(take)
   await page.getByRole('radio', { name: 'Cyan' }).waitFor({ timeout: 60000 })
   return { context, page, take }

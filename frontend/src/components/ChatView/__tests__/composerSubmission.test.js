@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import { blocksAttachmentSubmission, chatAttachmentPayload } from '../chatAttachmentPayload.js'
-import { hasSendablePayload, queueAwaitsOwnerSend } from '../composerSubmission.js'
+import { hasSendablePayload, queueAwaitsOwnerSend, turnRunsOrWaits } from '../composerSubmission.js'
 
 test('plain text remains sendable without an attachment', () => {
   assert.equal(hasSendablePayload('hello', []), true)
@@ -96,6 +96,19 @@ test('a queue a Stop held waits for the owner\'s send only while no turn runs', 
   assert.equal(queueAwaitsOwnerSend({ turnActive: false, pendingMessages: [{ cid: 'a' }] }), false,
     'an ordinary queue keeps its Stop')
   assert.equal(queueAwaitsOwnerSend({ turnActive: false, pendingMessages: [] }), false)
+})
+
+test('a turn is under way while one runs or the queue is about to start one, never for rows waiting on the owner', () => {
+  const underway = (turnActive, ...pendingMessages) => turnRunsOrWaits({ turnActive, pendingMessages })
+  assert.equal(underway(true), true)
+  assert.equal(underway(false), false)
+  assert.equal(underway(false, { cid: 'a' }), true, 'a queued message')
+  assert.equal(underway(false, { cid: 'a', held: true }), false, 'held by a Stop')
+  assert.equal(underway(false, { cid: 'a', recoveryAvailable: true }), false, 'rejected, kept for the owner')
+  assert.equal(underway(false, { cid: 'a', recoveryAvailable: true }, { cid: 'b' }), true)
+  const paused = turnActive => turnRunsOrWaits({ turnActive, pendingMessages: [{ cid: 'a' }], queuePaused: true })
+  assert.equal(paused(false), false, 'queued until the pause ends')
+  assert.equal(paused(true), true, 'the turn that resumes it')
 })
 
 

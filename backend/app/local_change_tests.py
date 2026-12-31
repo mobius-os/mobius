@@ -54,9 +54,8 @@ RUNNER = "scripts/wt-pytest.sh"
 # that changes them yields no frontend evidence rather than a false verdict.
 FRONTEND_RUNNER = "scripts/wt-npm.sh"
 # Tells that runner this comparison reports skipped tests itself (compare()
-# names them): a run whose mounted browser tests would skip goes ahead without
-# them instead of being refused, and the updater never borrows an install to
-# start Chromium.
+# names them): mounted browser tests that cannot start Chromium skip instead of
+# failing, and the updater never borrows an install to start it.
 FRONTEND_SKIPS_REPORTED = {"MOBIUS_TEST_SKIPS_REPORTED": "1"}
 # The npm scripts that define which files each frontend suite runs and with
 # which module loader. Reading them keeps package.json the one definition.
@@ -273,6 +272,9 @@ def _run_process(repo: Path, argv: list[str], runtime: Path, deadline: float,
     return "local tests had no time left in the check's budget"
   env = {key: value for key, value in os.environ.items() if key not in _SCRUBBED_ENV}
   env.update(extra_env or {})
+  # A run waiting for RAM spends this check's budget, which the other suites
+  # share, so it waits less than an agent's own run would.
+  env.setdefault("MOBIUS_HEAVY_TEST_WAIT", "30")
   # Contain the runner's runtime directories too: SIGKILL cannot run its trap.
   env["TMPDIR"] = str(runtime)
   marker = _PROCESS_MARKER.get()

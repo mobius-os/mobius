@@ -5,8 +5,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import { modelQueries, settingsQueries, usageRecoveryInterval, USAGE_RECOVERY_INTERVAL_MS } from '../../hooks/queries.js'
+import BrainUsageButton from '../../components/ChatView/BrainUsageButton.jsx'
 import ProviderUsage from '../../components/SettingsView/ProviderUsage.jsx'
 import {
   clampUsagePercent,
@@ -16,6 +17,7 @@ import {
   formatTrialTimeLeft,
   formatUsageReset,
   formatUsageObservedAt,
+  rowUsage,
   visibleUsageWindows,
 } from '../../components/SettingsView/providerUsage.js'
 
@@ -173,7 +175,7 @@ test('usage freshness renders a verified reading time, stale state, and refresh 
   }))
   assert.match(unavailable, /Could not refresh/)
   assert.doesNotMatch(unavailable, /Time unavailable/)
-  assert.match(settingsView, /onRefresh=\{\(\) => usageQuery\.refetch\(\)\}/)
+  assert.match(settingsView, /onRefresh=\{\(\) => settingsQueries\.providerUsage\.refresh\(queryClient, selectedProvider\)\}/)
   assert.match(settingsView, /const usageQueries = \{ claude: claudeUsageQuery, codex: codexUsageQuery, mobius: mobiusUsageQuery \}/)
 })
 
@@ -263,6 +265,35 @@ test('a credit balance keeps enough precision that a small balance is never show
   assert.equal(formatCreditBalance('0 credits'), '0 credits')
   assert.equal(formatCreditBalance('-0.4 credits'), '-0.4 credits')
   assert.equal(formatCreditBalance('lots'), 'lots')
+  // Möbius credits read as they do on the Credits page.
+  assert.equal(formatCreditBalance('7089.6 credits', 'mobius'), '7,090 credits')
+  assert.equal(formatCreditBalance('0.42 credits', 'mobius'), '0.42 credits')
+  assert.equal(formatCreditBalance('1 credits', 'mobius'), '1 credit')
+  assert.equal(formatCreditBalance('0 credits', 'mobius'), '0 credits')
+})
+
+test('the chat menu names the Möbius credits left, and only an unread balance is unknown', () => {
+  const menu = snapshot => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    client.setQueryData(settingsQueries.providerUsage.keyFor('mobius'), snapshot)
+    let shown
+    renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(BrainUsageButton, {
+      provider: 'mobius', children: value => { shown = value; return null },
+    })))
+    client.clear()
+    return shown
+  }
+  const held = menu({ state: 'ready', windows: [], credit_balance: '7400 credits', credit_spendable: true })
+  assert.equal(held.providerUsage.allowanceSummary, '7,400 credits')
+  assert.match(held.ariaLabel, /^Chat options\. 7,400 credits · /)
+  assert.match(menu({ state: 'unavailable', windows: [], credit_balance: null }).ariaLabel, /Möbius usage: unknown/)
+
+  // Another provider's credits stay on its own page.
+  assert.equal(rowUsage({ state: 'ready', windows: [], credit_balance: '12.6 credits' }, new Date(), 'codex'), null)
+  // An old reading says so, here and on the Settings row.
+  const old = { state: 'ready', stale: true, windows: [], credit_balance: '7400 credits' }
+  assert.equal(menu(old).providerUsage.allowanceSummary, '7,400 credits · last available')
+  assert.equal(rowUsage(old, new Date(), 'mobius').summary, '7,400 credits available · last available reading')
 })
 
 test('a refused or outdated usage reading is asked for again until a fresh one arrives', () => {

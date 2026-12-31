@@ -1,4 +1,5 @@
 /* Pure display helpers for compact provider-plan usage snapshots. */
+import { MICRO_PER_CREDIT, creditsText } from '../../lib/creditsMoney.js'
 import { formatDateTime } from '../../lib/dateTimeFormat.js'
 
 /** A plan label as a page subtitle: "Max plan" → "Max plan", "Pro" → "Pro plan"; empty stays empty. */
@@ -185,10 +186,12 @@ function hasWindowKind(snapshot, kind) {
 }
 
 // Plan providers gauge the 5-hour window: it usually blocks first. Weekly is
-// gauged only when the provider reports no 5-hour window at all.
+// gauged only when the provider reports no 5-hour window at all, not when an
+// older reading merely dropped its 5-hour figure as out of date.
 function gaugeKind(provider, snapshot) {
   if (provider === 'mobius') return 'api_credits'
-  if (!hasWindowKind(snapshot, 'five_hour') && hasWindowKind(snapshot, 'weekly')) {
+  if (!hasWindowKind(snapshot, 'five_hour') && hasWindowKind(snapshot, 'weekly')
+    && !snapshot.expired_kinds?.includes('five_hour')) {
     return 'weekly'
   }
   return 'five_hour'
@@ -224,8 +227,19 @@ function allowanceForKind(provider, snapshot, kind, now) {
   }
 }
 
-/** The allowance the brain's left lobe fills with. */
+// Möbius credits are one balance to spend, not an allowance that fills: a figure and no gauge.
+function balanceOnly(provider, snapshot) {
+  if (provider !== 'mobius' || snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows) || snapshot.windows.length) return ''
+  return formatCreditBalance(snapshot.credit_balance, provider)
+}
+
+/**
+ * The allowance the brain's left lobe fills with. Its `usedPercent` is null
+ * while unknown, and absent for a balance, which has no full to measure against.
+ */
 export function providerAllowance(provider, snapshot, now = new Date()) {
+  const balance = balanceOnly(provider, snapshot)
+  if (balance) return { kind: 'credits', label: balance, expiresAt: null, ...(snapshot.stale === true ? { stale: true } : {}) }
   return allowanceForKind(provider, snapshot, gaugeKind(provider, snapshot), now)
 }
 
@@ -250,6 +264,7 @@ export function providerAllowanceSummary(provider, allowance, now = new Date()) 
       allowance.stale ? 'last available' : '',
     ].filter(Boolean).join(' · ')
   }
+  if (allowance?.kind === 'credits' && allowance.stale) return `${allowance.label} · last available`
   return allowance?.label || 'Usage'
 }
 
@@ -270,8 +285,13 @@ const ROW_USAGE = [
 ]
 
 /** The single usage figure for a provider's top-level Settings row, or null. */
-export function rowUsage(snapshot, now = new Date()) {
+export function rowUsage(snapshot, now = new Date(), provider = '') {
   if (snapshot?.state !== 'ready' || !Array.isArray(snapshot.windows)) return null
+  const balance = balanceOnly(provider, snapshot)
+  if (balance) {
+    const summary = [`${balance} available`, snapshot.stale === true ? 'last available reading' : ''].filter(Boolean).join(' · ')
+    return { kind: 'credits', label: balance, percent: null, summary }
+  }
   for (const { kind, label, noun } of ROW_USAGE) {
     const window = snapshot.windows.find(candidate => candidate?.kind === kind)
     const percent = currentUsedPercent(window, now)
@@ -296,12 +316,14 @@ export function rowUsage(snapshot, now = new Date()) {
  * credits from 10 up, one decimal below, and a positive balance never reads as
  * 0 ("<0.1 credits"). Anything unexpected is shown as given.
  */
-export function formatCreditBalance(value) {
+export function formatCreditBalance(value, provider = '') {
   if (typeof value !== 'string' || !value.trim()) return ''
   const match = value.trim().match(/^(-?\d+(?:\.\d+)?)\s*(.*)$/)
   if (!match) return value.trim()
   const amount = Number(match[1])
   if (!Number.isFinite(amount)) return value.trim()
+  // Möbius credits, written as on every other screen.
+  if (provider === 'mobius') return creditsText(Math.round(amount * MICRO_PER_CREDIT))
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: Math.abs(amount) < 10 ? 1 : 0 })
   const formatted = amount > 0 && amount < 0.05 ? `<${format.format(0.1)}` : format.format(amount)
   return match[2] ? `${formatted} ${match[2]}` : formatted

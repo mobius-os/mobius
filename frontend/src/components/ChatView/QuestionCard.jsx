@@ -43,6 +43,7 @@ import {
 import { questionActionCompleted } from './questionOpen.js'
 import { KEY_ALLOW } from './keyRequestCardState.js'
 import { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
+import { keepTypingFocus } from '../../lib/softKeyboard.js'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 
 
@@ -94,12 +95,15 @@ function resizeCustomAnswer(textarea) {
  * same rule as the shell's logo tap and composer buttons. This stays with the
  * card: it is a capture-phase guard on the card's own options group, not a
  * change to the shared option renderer.
+ *
+ * Only while the keyboard is up (keepTypingFocus): Android keeps a field
+ * focused after Back puts the keyboard away and raises it on the next tap
+ * while that field is still focused.
  */
 function keepTypingFocusOnOptions(event) {
-  if (event.pointerType === 'mouse') return
   const active = document.activeElement
   if (active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable) {
-    event.preventDefault()
+    keepTypingFocus(event)
   }
 }
 
@@ -245,6 +249,9 @@ export default function QuestionCard({
   onPrepareAnswer,
   onCancelAnswer,
   disabled,
+  // Open, but only the chat's owner may answer it and a guest is looking: the
+  // card says so and offers no reply.
+  ownersToAnswer = false,
   // Callback ref that publishes this card's node to the "Möbius asked you
   // something — tap to answer" offscreen observer. Set only by the surface
   // rendering the answerable tail question, and only while the card is still
@@ -881,6 +888,9 @@ export default function QuestionCard({
         <summary>Related work<ChevronRight className="chat__panel-chevron" width={14} height={14} aria-hidden="true" /></summary>
         <DependencyBacklinks chats={neededBy} onInternalNav={onInternalNav} />
       </details>}
+      {ownersToAnswer && (
+        <div className="qcard__submit-hint">Only the chat’s owner can answer this</div>
+      )}
       {hasCardFiles && fileTray(cardLevel, 'Files for all answers')}
       {!choicesOnly && showsAnswerControls && (
         <input ref={fileInputRef} type="file" multiple className="qcard__file-input"

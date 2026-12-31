@@ -1,0 +1,26 @@
+/* The Shared tab's received part (ReceivedChats.jsx) and a received chat in
+   its tab (ReceivedChatPane.jsx). Theme tokens only. */
+.received-chats { display: grid; }
+.received-chats__invites { list-style: none; margin: 0; padding: 0; display: grid; }
+.received-chats__invites { gap: 8px; padding-bottom: 8px; }
+.received-chats__invite { display: grid; gap: 8px; margin: 0 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.received-chats__invite-text { margin: 0; font-size: 13px; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+.received-chats__invite-actions { display: flex; gap: 8px; }
+.received-chats__problem { margin: 0; font-size: 12px; color: var(--danger-text); }
+/* The drawer's own section title, on the rows' left edge. */
+.drawer__label.received-chats__label { margin: 0; }
+.received-chat { position: relative; height: 100%; isolation: isolate; }
+.received-chat > .surface-loading { position: absolute; inset: 0; z-index: -1; }
+.received-chat__frame { height: 100%; overflow: hidden; }
+.received-chat__ended { height: 100%; min-height: 0; }
+
+.received-chat__waiting {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  margin: 0;
+  padding: 0 24px;
+  color: var(--muted);
+  text-align: center;
+}

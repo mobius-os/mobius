@@ -3,12 +3,18 @@ name: Browser tests
 # The Playwright suite. It is not a pull request or merge queue check: it runs on
 # main once a day, and on any branch when started by hand. While the daily run
 # fails, one issue stays open, so a broken test is noticed within a day and has a
-# list of suspects.
+# list of suspects. Release to Stable runs it on the commit it is about to release.
 
 on:
   schedule:
     - cron: '37 4 * * *'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        description: The commit to test
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -19,7 +25,7 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
 
 concurrency:
-  group: browser-tests-${{ github.ref }}
+  group: browser-tests-${{ inputs.commit || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -42,8 +48,13 @@ jobs:
         # each, well inside the 12-minute Playwright cap below.
         shard: [1, 2, 3]
 
+    env:
+      TESTED_SHA: ${{ inputs.commit || github.sha }}
+
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TESTED_SHA }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -60,7 +71,7 @@ jobs:
           # `unknown` default silently seeds origin/main, so Playwright runs the
           # checked-out branch's tests against main's backend and rebuilt frontend.
           build-args: |
-            BUILD_SHA=${{ github.sha }}
+            BUILD_SHA=${{ env.TESTED_SHA }}
           # warm-build-cache.yml keeps the shared cache current; exporting from
           # a branch run would only duplicate its large layers.
           cache-from: type=gha
@@ -98,7 +109,7 @@ jobs:
           import json, os, sys
           with open(sys.argv[1], encoding="utf-8") as handle:
               version = json.load(handle)
-          expected = os.environ["GITHUB_SHA"]
+          expected = os.environ["TESTED_SHA"]
           fields = ("sha", "served_sha", "platform_sha")
           wrong = {name: version.get(name) for name in fields if version.get(name) != expected}
           if wrong:
@@ -114,7 +125,7 @@ jobs:
             echo "Public test proxy did not expose the expected runtime identity." >&2
             exit 1
           fi
-          echo "Runtime identity matches checkout: $GITHUB_SHA"
+          echo "Runtime identity matches checkout: $TESTED_SHA"
 
       - name: Set up Node with npm cache
         uses: actions/setup-node@v7
@@ -234,7 +245,7 @@ jobs:
         run: docker compose -p mobius-test -f docker-compose.test.yml down -v
 
   report:
-    if: ${{ !cancelled() && github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && !inputs.commit && github.repository == 'mobius-os/mobius' && github.ref == 'refs/heads/main' }}
     needs: e2e-tests
     runs-on: ubuntu-latest
     timeout-minutes: 5

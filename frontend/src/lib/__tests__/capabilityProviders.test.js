@@ -11,6 +11,7 @@ import {
 import { createDeviceStorageProvider, purgeDeviceStorage } from '../deviceStorage.js'
 import { SCREEN_CONTROL, getScreenControlState } from '../screenControlHost.js'
 import { createCapabilityHost } from '../capabilityHost.js'
+import { startMicrophoneCapture } from '../microphoneCapture.js'
 
 function memoryLocalStorage() {
   const values = new Map()
@@ -134,6 +135,129 @@ test('microphone provider clamps app input to the reviewed manifest ceiling', as
   await done
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(messages.at(-1)[0], 'result')
+})
+
+test('microphone provider sends live sound only when the app asks for it', async () => {
+  for (const [input, live] of [[{}, false], [{ stream: true }, true]]) {
+    const events = []
+    let received
+    const provider = createMicrophoneProvider({
+      startCapture: async (options) => {
+        received = options
+        return { sampleRate: 48000, ready: new Promise(() => {}), stop() {}, cancel() {} }
+      },
+    })
+    await provider.open({
+      input, declaration: {}, channel: { event: (...args) => events.push(args) },
+    })
+    assert.equal(typeof received.onSamples === 'function', live)
+    if (!live) continue
+    const samples = new Float32Array([0.5])
+    received.onSamples(samples)
+    assert.deepEqual(events, [['samples', samples, [samples.buffer]]])
+  }
+})
+
+test('an app learns the sample rate before its first live sound, and the result comes last', async () => {
+  const messages = []
+  let processor
+  const node = () => ({ connect() {}, disconnect() {} })
+  const provider = createMicrophoneProvider({
+    page: null,
+    startCapture: (options) => startMicrophoneCapture({
+      ...options,
+      navigator: {},
+      mediaDevices: { async getUserMedia() { return { getTracks: () => [] } } },
+      AudioContextCtor: class {
+        constructor() { this.sampleRate = 10; this.state = 'running'; this.destination = node() }
+        createMediaStreamSource() { return node() }
+        createScriptProcessor() { processor = node(); return processor }
+        createGain() { return { ...node(), gain: {} } }
+        close() {}
+      },
+    }),
+  })
+  await provider.open({
+    input: { stream: true },
+    declaration: { limits: { max_duration_ms: 1000 } },
+    channel: {
+      ready({ sampleRate }) { messages.push(`ready ${sampleRate}`) },
+      event(name) { if (name === 'samples') messages.push(name) },
+      result() { messages.push('result') },
+      error(error) { throw error },
+    },
+  })
+  const send = () => processor.onaudioprocess({
+    inputBuffer: { getChannelData: () => new Float32Array(5) },
+  })
+  send()
+  send()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(messages, ['ready 10', 'samples', 'samples', 'result'])
+})
+
+test('live sound ends when the page itself is hidden, a kept recording does not', async () => {
+  for (const [input, ends] of [[{}, false], [{ stream: true }, true]]) {
+    const page = Object.assign(new EventTarget(), { hidden: false })
+    let listening = 0
+    for (const [name, step] of [['addEventListener', 1], ['removeEventListener', -1]]) {
+      const native = page[name].bind(page)
+      page[name] = (...args) => { listening += step; native(...args) }
+    }
+    let stops = 0
+    let resolveDone
+    const done = new Promise((resolve) => { resolveDone = resolve })
+    const provider = createMicrophoneProvider({
+      page,
+      startCapture: async () => ({
+        sampleRate: 48000, ready: Promise.resolve(), done, cancel() {},
+        stop() { stops += 1; resolveDone({ samples: new Float32Array(0), sampleRate: 48000 }) },
+      }),
+    })
+    await provider.open({ input, declaration: {}, channel: { ready() {}, event() {}, result() {} } })
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(stops, 0, 'still visible')
+    page.hidden = true
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(stops, ends ? 1 : 0)
+    if (!ends) continue
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listening, 0, 'the finished session stops watching the page')
+  }
+})
+
+test('live sound asked for or granted around a hidden page never starts', async () => {
+  for (const when of ['before asking', 'while the browser asks', 'refused']) {
+    const page = Object.assign(new EventTarget(), { hidden: when === 'before asking' })
+    let listening = 0
+    for (const [name, step] of [['addEventListener', 1], ['removeEventListener', -1]]) {
+      const native = page[name].bind(page)
+      page[name] = (...args) => { listening += step; native(...args) }
+    }
+    let asked = 0
+    let cancels = 0
+    let answer
+    const provider = createMicrophoneProvider({
+      page,
+      startCapture: () => {
+        asked += 1
+        return new Promise((resolve, reject) => { answer = { resolve, reject } })
+      },
+    })
+    const opened = provider.open({ input: { stream: true }, declaration: {}, channel: { ready() {} } })
+    if (when !== 'before asking') {
+      for (const hidden of [true, false]) {
+        page.hidden = hidden
+        page.dispatchEvent(new Event('visibilitychange'))
+      }
+    }
+    if (when === 'refused') answer.reject(new DOMException('no', 'NotAllowedError'))
+    else answer?.resolve({ ready: Promise.resolve(), done: new Promise(() => {}), stop() {}, cancel() { cancels += 1 } })
+    await assert.rejects(opened, { name: when === 'refused' ? 'NotAllowedError' : 'AbortError' })
+    assert.equal(asked, when === 'before asking' ? 0 : 1)
+    assert.equal(cancels, when === 'while the browser asks' ? 1 : 0)
+    assert.equal(listening, 0)
+  }
 })
 
 test('microphone capture can be cancelled while waiting for its first audio frame', async () => {

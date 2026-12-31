@@ -1,8 +1,7 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import { QueryClient, QueryClientProvider, useIsRestoring } from '@tanstack/react-query'
 import ErrorBoundary from './components/ErrorBoundary/ErrorBoundary.jsx'
-import PlatformDegradedNotice from './components/ErrorBoundary/PlatformDegradedNotice.jsx'
 import './components/ErrorBoundary/RecoveryPanel.css'
 import { api, beginEphemeralAuth, beginSharedBrowserAuth, getToken, setToken, BASE } from './api/client.js'
 import * as setupSession from './lib/setupSession.js'
@@ -19,7 +18,7 @@ import {
   shouldRedirectToMobiusSignIn,
   takeSignInReturn,
 } from './lib/mobiusSignIn.js'
-import { rememberProjectCopyRequest } from './lib/projectCopies.js'
+import { rememberProjectCopyRequest } from './lib/projectCopyLink.js'
 import { readStandaloneBoot } from './lib/standaloneBoot.js'
 import { isNativeSignOutAvailable } from './lib/nativeSession.js'
 import { shellReloadNavigationTransitionIsActive } from './lib/shellReloadNavigationTransition.js'
@@ -28,6 +27,8 @@ import { DATA_FLOOR_COPY, refusesOldData } from './lib/dataFloor.js'
 import { consumeSharedBrowserEntry } from './lib/sharedBrowserInvite.js'
 import AppExtrasProvider from './components/AppExtras/AppExtrasProvider.jsx'
 import { isSharedBrowserRoute } from './lib/sharedBrowserWorkspace.js'
+import { noteChatOpening } from './lib/chatOpenNotes.js'
+import { recordClientError } from './lib/errorLog.js'
 
 // These flows are mutually exclusive. Keep setup, login, the full shell, and
 // the opaque embed out of one another's startup path; first boot should not
@@ -40,6 +41,16 @@ const StandaloneApp = lazy(() => import('./components/StandaloneApp/StandaloneAp
 const ProjectShare = lazy(() => import('./components/Projects/ProjectShare.jsx'))
 const ProjectCopyPage = lazy(() => import('./components/Projects/ProjectCopyPage.jsx'))
 const SharedApp = lazy(() => import('./components/Projects/SharedApp.jsx'))
+const ChatGuestPage = lazy(() => import('./components/ChatShare/ChatGuestPage.jsx'))
+const PublicChatPage = lazy(() => import('./components/ChatShare/PublicChatPage.jsx'))
+// Only a built-in copy serving the page needs it, which is rare. That copy
+// works, so if the notice cannot load, the failure is logged and it opens.
+const PlatformDegradedNotice = lazy(() => (
+  import('./components/ErrorBoundary/PlatformDegradedNotice.jsx').catch(error => {
+    recordClientError({ where: 'PlatformDegradedNotice', error })
+    return { default: ContinueWithoutNotice }
+  })
+))
 const SharedBrowserAccess = lazy(() => import('./components/SharedBrowserAccess/SharedBrowserAccess.jsx'))
 const SHARED_BROWSER_ROUTE = isSharedBrowserRoute(window.location.pathname)
 const sharedBrowserEntry = SHARED_BROWSER_ROUTE
@@ -86,8 +97,14 @@ const SHARED_APP_INVITE_ROUTE = (() => {
   try { return window.location.pathname === `${BASE}/app-invite` }
   catch { return false }
 })()
+// A shared chat's guest (`/join-chat#<secret>`) and its public read-only page
+// (`/view-chat#<token>`). Neither reads the owner's token: the guest works with
+// a chat-only pass and the public page sends no credential at all.
+const CHAT_GUEST_ROUTE = window.location.pathname === `${BASE}/join-chat`
+const PUBLIC_CHAT_ROUTE = window.location.pathname === `${BASE}/view-chat`
 const STANDALONE_APP = readStandaloneBoot()
-if (!PROJECT_COPY_ROUTE && !PROJECT_SHARE_ROUTE && !EMBED_ROUTE && !SHARED_APP_ROUTE && !SHARED_BROWSER_ROUTE) {
+if (!PROJECT_COPY_ROUTE && !PROJECT_SHARE_ROUTE && !EMBED_ROUTE && !SHARED_APP_ROUTE && !SHARED_BROWSER_ROUTE
+    && !CHAT_GUEST_ROUTE && !PUBLIC_CHAT_ROUTE) {
   // Identity sign-in leaves this page; retain only this one explicit copy
   // intent in tab-scoped storage, never in an OAuth URL or owner cache.
   try { rememberProjectCopyRequest(window.location.href, window.sessionStorage) } catch { /* fragment still works for local sign-in */ }
@@ -97,7 +114,8 @@ if (SHARED_BROWSER_ROUTE) {
 } else if (EMBED_ROUTE) {
   beginEphemeralAuth()
   beginEmbedBootstrap()
-} else if (PROJECT_SHARE_ROUTE || PROJECT_COPY_ROUTE || SHARED_APP_INVITE_ROUTE) {
+} else if (PROJECT_SHARE_ROUTE || PROJECT_COPY_ROUTE || SHARED_APP_INVITE_ROUTE
+    || CHAT_GUEST_ROUTE || PUBLIC_CHAT_ROUTE) {
   beginEphemeralAuth()
 } else {
   // Capture Chromium's one-shot install event before setup or sign-in can keep
@@ -145,6 +163,16 @@ export default function App() {
   if (PROJECT_COPY_ROUTE) {
     return <ErrorBoundary label="project-copy" recoveryKey="project-copy:root" canAskAgent={false}>
       <Suspense fallback={<RouteLoading />}><ProjectCopyPage /></Suspense>
+    </ErrorBoundary>
+  }
+  if (CHAT_GUEST_ROUTE) {
+    return <ErrorBoundary label="chat-guest" recoveryKey="chat-guest:root" canAskAgent={false}>
+      <Suspense fallback={<RouteLoading />}><ChatGuestPage /></Suspense>
+    </ErrorBoundary>
+  }
+  if (PUBLIC_CHAT_ROUTE) {
+    return <ErrorBoundary label="public-chat" recoveryKey="public-chat:root" canAskAgent={false}>
+      <Suspense fallback={<RouteLoading />}><PublicChatPage /></Suspense>
     </ErrorBoundary>
   }
   if (PROJECT_SHARE_ROUTE) {
@@ -413,6 +441,17 @@ function AppRoot() {
     }
   }, [hasToken, isRestoring, shellVisualReady, status, degradedVariant, oldDataRefused])
 
+  // A built-in copy is serving (backend or shell) instead of the owner's
+  // edited tree. Surface it before the shell instead of running silently;
+  // "Continue" dismisses to the working fallback. Shell only (a standalone
+  // mini-app is not the repair owner).
+  const showDegradedNotice = hasToken && status === 'shell' && !!degradedVariant && !degradedDismissed
+  // Sign-in, setup and that notice take the owner's time, not loading time: the
+  // chat-opening timer counts this page's openings from when they end. A layout
+  // effect, so it is noted before the shell they held back starts routing.
+  const shellHeld = status !== 'shell' || showDegradedNotice
+  useLayoutEffect(() => { noteChatOpening('shellHeld', shellHeld) }, [shellHeld])
+
   if (status === 'loading' || isRestoring) {
     return <RouteLoading />
   }
@@ -471,18 +510,14 @@ function AppRoot() {
       }} />
     </Suspense>
   )
-  // A built-in copy is serving (backend or shell) instead of the owner's
-  // edited tree. Surface it before the shell instead of running silently;
-  // "Continue" dismisses to the working fallback. Shell only (a standalone
-  // mini-app is not the repair owner).
-  if (hasToken && status === 'shell' && degradedVariant && !degradedDismissed) {
-    return (
+  if (showDegradedNotice) return (
+    <Suspense fallback={<RouteLoading />}>
       <PlatformDegradedNotice
         variant={degradedVariant}
         onContinue={() => setDegradedDismissed(true)}
       />
-    )
-  }
+    </Suspense>
+  )
   return (
     <Suspense fallback={<RouteLoading />}>
       {STANDALONE_APP
@@ -490,6 +525,11 @@ function AppRoot() {
         : <AppExtrasProvider><Shell onInitialVisualReady={markShellVisualReady} /></AppExtrasProvider>}
     </Suspense>
   )
+}
+
+function ContinueWithoutNotice({ onContinue }) {
+  useEffect(() => { onContinue() }, [onContinue])
+  return <RouteLoading />
 }
 
 function RouteLoading() {
