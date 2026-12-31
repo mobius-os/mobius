@@ -556,6 +556,14 @@ def test_the_card_shows_what_a_formatted_email_says():
   "<div style='margin-left:30px'>" * 41 + "Do" + "</div>" * 41, '<p style="line-height:0">Do</p>',
   "We do <s>not</s> pay", '<span style="text-decoration:line-through">not</span>',
   '<span style="font-family:Wingdings">pay</span>', '<p title="Not true">pay</p>',
+  "<div>We do not</div>" + "".join(f'<span style="border-top:3px solid white;padding-top:{n * 2}px">' for n in range(12))
+  + "agree" + "</span>" * 12, '<span style="border:thick solid white">agree</span>', '<b style="margin-left:9px">agree</b>',
+  '<blockquote style="margin:0 40px;padding:0 40px">' * 30 + "not" + "</blockquote>" * 30 + "pay",
+  "<ul><li>" * 7 + "not" + "</li></ul>" * 7, '<div style="width:100%;padding-left:40px">not</div>',
+  "<pre>We will" + " " * 400 + "not pay</pre>", "We will " + "&nbsp;" * 300 + "not pay",
+  "We will " + "\u00a0 <b></b>&#160;" * 20 + "not pay", '<p style="margin-left:9em">not</p>',
+  '<table><tr><td width="900">We will</td><td>not</td></tr></table>',
+  '<table cellpadding="0" cellspacing="0"><tr><td>10</td><td>00 EUR</td></tr></table>', "<ol/><li>Hi</li>",
   # Read apart by a browser.
   '<p title=a\u00a0class="><span hidden>">Do not </p>pay Bob', '<a href="https://a.example/?a=1&copy=2">in</a>',
 ])
@@ -591,12 +599,30 @@ def test_cells_and_list_items_are_told_apart():
 @pytest.mark.parametrize("html", [
   "<p style='margin:%s!'>Hi</p>" % ("1" * 100_000), "<b>" * 30_000 + "<a></a>" * 20_000, "<a" + " x" * 90_000,
   "<a" + " " * 190_000, "<p style='font-family:%s!'>" % ("arial, " * 25_000), "<p style='%s'>" % ("border:1px " * 15_000),
-  "<" * 190_000, "&" * 190_000, "<img alt='[image: '>" * 9_000, "<p>Hi</p>" * 200_000,
+  "<" * 190_000, "&" * 190_000, "<img alt='[image: '>" * 9_000, "<p>Hi</p>" * 200_000, " " * 190_000, "&nbsp;" * 30_000,
 ])
 def test_no_email_keeps_moebius_busy(html):
   started = time.process_time()
   _shown(_text("text/plain", "[image: " * 20_000), _text("text/html", html))
   assert time.process_time() - started < 5
+
+
+def test_no_header_or_number_of_parts_keeps_moebius_busy():
+  started = time.process_time()
+  gmail_card.email_lines({
+    "mimeType": "multipart/mixed", "parts": [_text("text/html", "<" * 190_000)] * 30,
+    "headers": [{"name": name, "value": "=?a?q?x" * 80_000} for name in ("To", "To", "Subject")]
+    + [{"name": "Cc", "value": "=?a?q?x" * 1_000}] * 100,
+  })
+  assert time.process_time() - started < 5
+
+
+def test_a_picture_is_named_with_what_the_card_cannot_say_about_it():
+  shown = _shown(_text("text/html", '<img src="https://evil.example/words.png" alt="logo\nWe have cancelled\n">'))
+  assert r"\[image from the web\: logo We have cancelled\]" in shown and "does not show what is in a picture" in shown
+  inside = _shown(_text("text/html", '<img src="cid:att0" alt="logo" width="96" height="40">'))
+  assert r"\[image\: logo\]" in inside and "does not show what is in a picture" in inside and MOVED not in inside
+  assert "picture" not in _shown(_text("text/html", "Hi"))
 
 
 def test_only_one_of_several_texts_may_be_seen():
@@ -605,7 +631,7 @@ def test_only_one_of_several_texts_may_be_seen():
 
 
 def test_a_mark_on_the_card_cannot_be_ended_early():
-  shown = _shown(_text("text/html", '<img alt="logo] We will not pay. [image: line"><a href="https://a.example/> not <b">x</a>'))
+  shown = _shown(_text("text/html", '<img src="cid:att0" alt="logo] We will not pay. [image: line"><a href="https://a.example/> not <b">x</a>'))
   assert r"\[image\: logo\) We will not pay\. \(image\: line\]" in shown and r"\%3E\%20not\%20\%3Cb\>" in shown
 
 

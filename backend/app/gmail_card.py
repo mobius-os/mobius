@@ -25,6 +25,9 @@ from app.connection_files import SentFile, owner_summary, plain
 _TEXT_CHARS = 12_000
 # The most of an email's HTML that is read. Longer is named on the card.
 _HTML_CHARS = 200_000
+# The most of its header lines that is decoded: Python's decoder takes time that
+# grows with the square of the length. The rest is shown as it was written.
+_HEADER_CHARS = 20_000
 _MARKS = re.compile(f"[{re.escape(string.punctuation)}]")
 # Joins emoji and some scripts' letters: common, and hides nothing.
 _JOINERS = "\u200c\u200d"
@@ -52,11 +55,15 @@ def decoded(value: str) -> str:
 
 
 def _header_lines(payload: dict) -> list[str]:
-  lines = []
+  lines, left = [], _HEADER_CHARS
   for name in ("Reply-To", "To", "Cc", "Bcc", "Subject"):
     for header in payload.get("headers") or []:
-      if str(header.get("name")).casefold() == name.casefold() and str(header.get("value") or "").strip():
-        lines.append(f"**{name}:** {plain(decoded(str(header['value'])))}  ")
+      value = str(header.get("value") or "")
+      if str(header.get("name")).casefold() == name.casefold() and value.strip():
+        if len(value) <= left:
+          left -= len(value)
+          value = decoded(value)
+        lines.append(f"**{name}:** {plain(value)}  ")
   return lines
 
 
@@ -64,10 +71,11 @@ def _text_lines(payload: dict) -> list[str]:
   texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
   unread = _collect_text(payload, texts)
   written = "\n".join(texts["text/plain"]).strip()
-  shown, unlinked = ("\n".join(versions).strip() for versions in zip(("", ""), *map(_html_text, texts["text/html"])))
+  html = "\n".join(texts["text/html"])
+  shown, unlinked, pictures = _html_text(html[:_HTML_CHARS])
   lines = []
   # Mail apps may show only one of several texts of the same type.
-  if max(map(len, texts.values())) > 1 or not all(map(_reads_as_written, texts["text/html"])):
+  if max(map(len, texts.values())) > 1 or not _reads_as_written(html):
     lines += ["**This email’s formatting may hide, add or move words that are not shown here as people "
               "will see them. Read the draft in Gmail before you allow it.**  ", ""]
   if shown:
@@ -80,6 +88,8 @@ def _text_lines(payload: dict) -> list[str]:
     lines += ["**Text:**  ", *_as_typed(written)]
   elif not unread:
     lines.append("*The email has no text.*  ")
+  if pictures:
+    lines += ["", "*Möbius does not show what is in a picture.*  "]
   if unread:
     lines += ["", "*Möbius could not read all of its text. Read it in Gmail before you allow it.*  "]
   return lines
@@ -148,6 +158,7 @@ class _HtmlText(HTMLParser):
     self.out: list[tuple[str, bool]] = []  # (words, whether they are a link's address)
     self.lists: list[int | None] = []  # each open list's last number, None without numbers
     self.unseen = 0
+    self.pictures = False
 
   def handle_starttag(self, tag, attrs):
     given = dict(reversed(attrs))  # like browsers, the first of a repeated one counts
@@ -167,8 +178,11 @@ class _HtmlText(HTMLParser):
       # Neither an address nor a description can end its mark early.
       self._add(f"<{re.sub(r'[<>]|\s', lambda char: quote(char[0]), given['href'])}> ", link=True)
     elif tag == "img":
-      described = (given.get("alt") or "no description").translate(str.maketrans("[]", "()"))
-      self._add(f"[image: {described}]")
+      self.pictures = True
+      described = " ".join((given.get("alt") or "no description").translate(str.maketrans("[]", "()")).split())
+      # One that is not in the email can also change after it is approved.
+      inside = (given.get("src") or "").strip().casefold().startswith("cid:")
+      self._add(f"[image: {described}]" if inside else f"[image from the web: {described}]")
 
   def handle_endtag(self, tag):
     if tag in self._UNSEEN:
@@ -186,17 +200,19 @@ class _HtmlText(HTMLParser):
     self.out.append((words, link))
 
 
-def _html_text(html: str) -> tuple[str, str]:
-  """What an HTML email says, and the same without its links' addresses."""
+def _html_text(html: str) -> tuple[str, str, bool]:
+  """What an HTML email says, the same without its links' addresses, and
+  whether it has pictures."""
   parser = _HtmlText()
-  parser.feed(html[:_HTML_CHARS])
+  parser.feed(html)
   parser.close()
 
   def lines(parts) -> str:
     # A row's first cell needs no mark before it.
     text = "\n".join(line.strip().removeprefix("| ") for line in "".join(parts).split("\n"))
-    return re.sub(r"\n{3,}", "\n\n", text)
-  return lines(words for words, _ in parser.out), lines(words for words, link in parser.out if not link)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+  return (lines(words for words, _ in parser.out), lines(words for words, link in parser.out if not link),
+          parser.pictures)
 
 
 # HTML whose words people see as ``_html_text`` reads them: well-formed, only
@@ -214,36 +230,59 @@ _DOCTYPE = re.compile(r"\s*<!doctype html[^<>]*>", re.IGNORECASE)
 _ROWS = {"table": {"thead", "tbody", "tr"}, "thead": {"tr"}, "tbody": {"tr"}, "tr": {"td", "th"}}
 _IN_TABLES = frozenset().union(*_ROWS.values())
 _VOID = frozenset(("br", "hr", "img", "meta", "wbr"))
-_ALIGNED = frozenset("div h1 h2 h3 h4 h5 h6 p td th tr".split())
-_TAGS = frozenset("a b blockquote body code div em h1 h2 h3 h4 h5 h6 head html i li ol p pre span strong u "
+_CELLS = frozenset(("td", "th"))
+_BLOCKS = frozenset("blockquote body div h1 h2 h3 h4 h5 h6 li ol p ul".split())
+_TAGS = frozenset("a b blockquote body code div em h1 h2 h3 h4 h5 h6 head html i li ol p span strong u "
                   "ul".split()) | _VOID | _IN_TABLES | {"table"}
 # Deeper nesting could push words out of view, one small margin at a time.
 _MOST_NESTED = 40
+_MOST_INDENTED = 6
 _NUMBER = r"\d{1,2}"
+_PERCENT = r"\d{1,2}%|100%"
 _ATTRS = {name: re.compile(value, re.IGNORECASE | re.DOTALL) for name, value in {
   **dict.fromkeys(("alt", "charset", "cite", "class", "id", "lang", "rel", "src", "target"), ".*"),
-  **dict.fromkeys(("border", "cellpadding", "cellspacing"), _NUMBER),
-  "align": "left|center|right", "clear": "all|left|right|both", "dir": "ltr|auto",
-  "valign": "top|middle|bottom|baseline", "width": r"\d{1,3}%?", "height": r"\d{1,3}",
+  **dict.fromkeys(("border", "cellspacing"), _NUMBER),
+  "cellpadding": r"[1-9]\d?",  # without any, two cells' numbers read as one
+  "clear": "all|left|right|both", "dir": "ltr|auto", "valign": "top|middle|bottom|baseline",
 }.items()}
-_LENGTH = r"(?:0|auto|[1-3]?\d(?:\.\d{1,2})?(?:px|pt)|40px|\d?(?:\.\d{1,2})?(?:em|ex))"
+# These say something else on some tags, such as floating a table beside text.
+_ATTRS_OF = {
+  **{(tag, "align"): re.compile("left|center|right", re.IGNORECASE) for tag in _BLOCKS | _CELLS | {"tr"}},
+  **{(tag, "width"): re.compile(_PERCENT) for tag in _CELLS | {"table", "hr"}},
+  **{("img", name): re.compile(r"\d{1,3}") for name in ("width", "height")},
+}
+_LENGTH = r"(?:0|auto|[1-3]?\d(?:\.\d{1,2})?(?:px|pt)|40px|[0-2]?(?:\.\d{1,2})?(?:em|ex))"
 _LINE = r"(?:[0-3](?:px)?|solid|none|#[0-9a-f]{3,6}|rgb\([\d, ]{5,15}\)|[a-z]{1,20})"
 _FONT = (r"(?:arial|helvetica|\"?helvetica neue\"?|verdana|tahoma|calibri|georgia|\"?segoe ui\"?|roboto"
          r"|\"?times new roman\"?|\"?courier new\"?|sans-serif|serif|monospace|system-ui|-apple-system)")
-_STYLE = re.compile(
-  rf"(?:margin|padding)(?:-(?:top|right|bottom|left))?:{_LENGTH}(?: {_LENGTH}){{0,3}}"
-  rf"|border(?:-(?:top|right|bottom|left))?(?:-(?:width|style|color))?:{_LINE}(?: {_LINE}){{0,2}}"
-  rf"|border-collapse:(?:collapse|separate)|font-family:{_FONT}(?:, ?{_FONT}){{0,7}}"
-  r"|font-weight:(?:normal|bold|[1-9]00)|font-style:(?:normal|italic)|text-align:(?:left|start|center|right)"
-  r"|text-decoration:(?:none|underline)|line-height:(?:1(?:\.\d{1,3})?|2|normal)"
-  r"|width:100%|max-width:[3-9]\d\dpx|vertical-align:(?:top|middle|bottom|baseline)", re.IGNORECASE)
+_LETTERS = (rf"font-family:{_FONT}(?:, ?{_FONT}){{0,7}}|font-weight:(?:normal|bold|[1-9]00)"
+            r"|font-style:(?:normal|italic)|text-decoration:(?:none|underline)")
+_PLACE = (r"text-align:(?:left|start|center|right)|line-height:(?:1(?:\.\d{1,3})?|2|normal)"
+          rf"|(?:margin|padding)(?:-(?:top|right|bottom|left))?:{_LENGTH}(?: {_LENGTH}){{0,3}}")
+_LINES = rf"border(?:-(?:top|right|bottom|left))?(?:-(?:width|style|color))?:{_LINE}(?: {_LINE}){{0,2}}"
+# A margin or border around words in a line can cover the lines beside it, so
+# only what has a place of its own may have one.
+_STYLES = {tag: re.compile("|".join((_LETTERS, *more)), re.IGNORECASE) for tag, more in {
+  **dict.fromkeys(_TAGS, ()),
+  **dict.fromkeys(_BLOCKS, (_PLACE, r"max-width:[3-9]\d\dpx")),
+  "blockquote": (_PLACE, _LINES),
+  "table": (_PLACE, _LINES, "border-collapse:(?:collapse|separate)", "width:100%"),
+  **dict.fromkeys(_CELLS, (_PLACE, _LINES, "vertical-align:(?:top|middle|bottom|baseline)")),
+}.items()}
+_INDENTS = re.compile("margin|padding", re.IGNORECASE)
+# Spaces a browser keeps, enough of them to push the next words out of view.
+_GAP = re.compile(r"[^\S \t\r\n\f]{20}")
 
 
 def _reads_as_written(html: str) -> bool:
-  if len(html) > _HTML_CHARS or _runs_both_ways(html):
+  if len(html) > _HTML_CHARS:
+    return False
+  words = html_entities.unescape(re.sub(r"<[^<>]*>", "", html))
+  if _runs_both_ways(words) or _GAP.search(re.sub(r"[ \t\r\n\f]+", "", words)):
     return False
   at = doctype.end() if (doctype := _DOCTYPE.match(html)) else 0
   open_tags: list[str] = []
+  indents: list[bool] = []  # which of them move what is in them
   before = ""  # the tag just read
   while at < len(html):
     parent = open_tags[-1] if open_tags else ""
@@ -262,6 +301,7 @@ def _reads_as_written(html: str) -> bool:
       if name != parent or tag["attrs"]:
         return False
       open_tags.pop()
+      indents.pop()
     else:
       if (parent in _ROWS or name in _IN_TABLES) and name not in _ROWS.get(parent, ()):
         return False
@@ -272,15 +312,20 @@ def _reads_as_written(html: str) -> bool:
       if not _harmless(name, _ATTR.findall(tag["attrs"])):
         return False
       if name not in _VOID:
+        if tag[0].endswith("/>"):
+          return False  # a browser leaves it open
         open_tags.append(name)
+        indents.append(name in ("blockquote", "ol", "ul") or bool(_INDENTS.search(tag["attrs"])))
+        if sum(indents) > _MOST_INDENTED:
+          return False
     before = "/" * bool(tag["end"]) + name
   return not open_tags
 
 
-def _runs_both_ways(html: str) -> bool:
-  """Whether it has letters written right to left, which can change the order
+def _runs_both_ways(words: str) -> bool:
+  """Whether they have letters written right to left, which can change the order
   numbers and other words are read in."""
-  return any(unicodedata.bidirectional(char) in ("R", "AL", "AN") for char in html_entities.unescape(html))
+  return any(unicodedata.bidirectional(char) in ("R", "AL", "AN") for char in words)
 
 
 def _harmless(tag: str, attrs: list[tuple[str, str]]) -> bool:
@@ -294,11 +339,11 @@ def _harmless(tag: str, attrs: list[tuple[str, str]]) -> bool:
       if html_entities.unescape(bare) != bare:
         return False
     elif name == "style":
-      if not all(_STYLE.fullmatch(_one_spaced(rule)) for rule in value.replace("&quot;", '"').split(";") if rule.strip()):
+      if not all(_STYLES[tag].fullmatch(_one_spaced(rule)) for rule in value.replace("&quot;", '"').split(";") if rule.strip()):
         return False
     elif name.startswith("data-"):
       continue
-    elif name not in _ATTRS or not _ATTRS[name].fullmatch(value) or (name == "align" and tag not in _ALIGNED):
+    elif (allowed := _ATTRS_OF.get((tag, name)) or _ATTRS.get(name)) is None or not allowed.fullmatch(value):
       return False
   return True
 
