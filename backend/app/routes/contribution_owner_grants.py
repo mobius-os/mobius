@@ -1273,7 +1273,10 @@ async def _describe_store(ask: Ask) -> tuple[dict, BaseModel]:
       sheet = _sheet(f"Decline {sender} to {invite['app_name']}", [
         _fact("Removes", f"The invitation to {invite['repository']}. You get no access.")], "Decline", "plain")
   else:
-    shared = private_shares.find_received(body.repository)
+    try:
+      shared = private_shares.find_received(body.repository)
+    except private_shares.PrivateShareStateError as exc:  # any damaged record of a share you received
+      raise HTTPException(409, str(exc)) from exc
     again = f" @{shared.from_login} can invite you again." if shared and shared.from_login else ""
     sheet = _sheet(f"Leave {shared.app_name if shared and shared.app_name else body.repository}", [
       _fact("Loses access", f"Your GitHub account @{me}, to {body.repository}.{again}")], "Leave", "plain")
