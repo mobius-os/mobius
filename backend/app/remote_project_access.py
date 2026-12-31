@@ -4,7 +4,7 @@ Accepting an @handle invitation (``routes.project_handle_invites``) keeps a
 project-only token for the project, which stays on the inviting Möbius.
 The token lasts 30 days. When the inviting Möbius offers remote projects
 (``routes.project_member_access`` there), this loop exchanges each token
-for a fresh one within ``RENEW_WITHIN`` of its expiry, so access lasts as
+for a fresh one about once a day (``RENEW_WITHIN``), so access lasts as
 long as the membership does. The inviting Möbius grants a renewal only
 while the person is still a member; an expired token can't be renewed, and
 the person is then asked to get invited again. A renewal the inviting Möbius
@@ -42,7 +42,9 @@ from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
 
-RENEW_WITHIN = timedelta(days=10)
+# A day after a token was issued, not shortly before it runs out: whenever this
+# Möbius or the inviting one goes offline, the token still has weeks left.
+RENEW_WITHIN = timedelta(days=29)
 MAX_ACCESS = timedelta(days=31)
 CHECK_EVERY_S = 6 * 3600
 PEER_TIMEOUT_S = 20.0
