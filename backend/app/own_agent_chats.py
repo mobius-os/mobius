@@ -9,10 +9,13 @@ approval there; nobody else does, and none of it is sent anywhere.
 
 What she and her agent say in it, and only that, is posted to the shared chat
 in order, by this Möbius (``post_owed``): what she asked, and each reply once
-it is finished. ``ReceivedChatInvite.agent_posted_seq`` counts the rows of her
-agent's chat already dealt with, so nothing is posted twice or lost when the
-other Möbius is away or this one restarts; ``run_posts`` sends what is owed
-after every turn and tries again later, less often each time.
+its turn completed. A reply she stopped, or that failed or was cut off, stays
+here: she sees what it says, and it can't be taken back once posted.
+``ReceivedChatInvite.agent_posted_seq`` counts the rows of her agent's chat
+already dealt with, so nothing is lost when the other Möbius is away or this
+one restarts, and a row that is sent again has the same id; ``run_posts``
+sends what is owed after every turn and tries again later, less often each
+time.
 
 ``note`` tells that agent, on every turn, which chat it is in, who reads its
 replies, and how to read what was said there.
@@ -31,9 +34,11 @@ from sqlalchemy.orm import Session
 
 from app import chat_shares, chat_words, models, transcript_rows
 from app.broadcast import get_system_broadcast
+from app.chat_message_identity import assistant_message_run_id
 from app.chat_visibility import coerce_agent_settings
 from app.database import SessionLocal
 from app.prompt_blocks import as_block_data
+from app.run_state import run_is_latest
 
 log = logging.getLogger("moebius.own_agent_chats")
 
@@ -139,10 +144,20 @@ class Owed:
   body: dict
 
 
+def _reply_completed(db: Session, reply: dict) -> bool | None:
+  """Whether the turn that wrote ``reply`` completed, or None while it still
+  may: it is running, or waits to go on."""
+  run = db.get(models.ChatRun, assistant_message_run_id(reply.get("id")) or "")
+  if run is None or run.status in models.TERMINAL_RUN_STATUSES:
+    return run is not None and run.status == "completed"
+  return None if run_is_latest(db, run) else False
+
+
 def _next_owed(invite_id: str) -> Owed | None:
   """The oldest row not dealt with yet that says something there. Rows that
-  say nothing (steps only, platform rows) are passed over; a reply still being
-  written holds back everything after it."""
+  say nothing (steps only, platform rows) and replies whose turn never
+  completed are passed over; one that still may holds back everything after
+  it."""
   with SessionLocal() as db:
     invite = db.get(models.ReceivedChatInvite, invite_id)
     if invite is None or invite.status != "accepted" or not invite.pass_sealed:
@@ -155,16 +170,21 @@ def _next_owed(invite_id: str) -> Owed | None:
     start = min(invite.agent_posted_seq or 0, len(history))
     for seq in range(start, len(history)):
       row = history[seq]
-      if isinstance(row, dict) and row.get("role") == "assistant" and row.get("id") == chat.active_assistant_message_id:
-        return None
+      if isinstance(row, dict) and row.get("role") == "assistant":
+        completed = _reply_completed(db, row)
+        if completed is None:
+          return None
+        if not completed:
+          continue
       spoken = chat_words.said(row, owner)
       if spoken is None or spoken[0] not in (None, owner):
         continue
       text = spoken[1]
       if len(text) > chat_shares.MAX_AGENT_MESSAGE_CHARS:
         text = text[:chat_shares.MAX_AGENT_MESSAGE_CHARS - len(CUT)] + CUT
-      # The same row always has the same id, so sending it again adds nothing.
-      cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mobius:own-agent-post:{chat.id}:{seq}:{row.get('cid') or row.get('id')}"))
+      # From the row itself, never its place, which a stopped reply saved late
+      # can move: sent again it has the same id, and adds nothing there.
+      cid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mobius:own-agent-post:{chat.id}:{row.get('cid') or row.get('id')}"))
       return Owed(
         invite_id=invite.id, seq=seq, host=invite.from_host, sealed_pass=invite.pass_sealed,
         body={"cid": cid, "content": text, "by": "agent" if spoken[0] is None else "guest"},
@@ -257,14 +277,15 @@ class Posts:
       else:
         wait = min(self._retry.get(invite_id, (0.0, RETRY_FIRST_S / 2))[1] * 2, RETRY_LONGEST_S)
         self._retry[invite_id] = (time.monotonic() + wait, wait)
-    if invite_id in self._again:
-      self._again.discard(invite_id)
+    again = invite_id in self._again
+    self._again.discard(invite_id)
+    if again and done:  # else the retry sends that too
       self.send(invite_id)
 
   def retry_due(self) -> None:
     now = time.monotonic()
     for invite_id, (when, _wait) in list(self._retry.items()):
-      if when <= now:
+      if when <= now and invite_id not in self._sending:
         self.send(invite_id)
 
   def sweep(self, invite_ids: list[str]) -> None:
@@ -285,18 +306,21 @@ async def run_posts() -> None:
   posts, next_sweep = Posts(), 0.0
   try:
     while True:
-      if time.monotonic() >= next_sweep:
-        posts.sweep(await asyncio.to_thread(_with_agent_chat))
-        next_sweep = time.monotonic() + SWEEP_S
-      posts.retry_due()
       try:
+        if time.monotonic() >= next_sweep:
+          posts.sweep(await asyncio.to_thread(_with_agent_chat))
+          next_sweep = time.monotonic() + SWEEP_S
+        posts.retry_due()
         async with asyncio.timeout(RETRY_FIRST_S / 3):
           event = await events.get() or {}
+        if event.get("type") in ("chat_run_started", "chat_run_finished"):
+          for invite_id in await asyncio.to_thread(_with_agent_chat, str(event.get("chatId"))):
+            posts.send(invite_id)
       except TimeoutError:
         continue
-      if event.get("type") in ("chat_run_started", "chat_run_finished"):
-        for invite_id in await asyncio.to_thread(_with_agent_chat, str(event.get("chatId"))):
-          posts.send(invite_id)
+      except Exception as exc:
+        log.error("looking for what to post failed: %s", exc, exc_info=True)
+        next_sweep = time.monotonic() + RETRY_FIRST_S  # It finds what this pass missed.
   finally:
     get_system_broadcast().unsubscribe(events)
     await posts.stop()

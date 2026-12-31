@@ -4,9 +4,10 @@
    shared one (backend own_agent_chats). This draws that chat, from her own
    Möbius, behind the frame that shows the shared one: always its composer,
    and its steps, questions and approvals in the lower part while there are
-   any to see. What she asks and each finished reply reach the shared chat
-   through her server. The frame only ever asks to switch (lib/chatEmbed.js):
-   it cannot start her agent, and nothing of this is sent to it. */
+   any to see. What she asks and each reply that completed reach the shared
+   chat through her server; one she stops stays here. The frame only ever asks
+   to switch (lib/chatEmbed.js): it cannot start her agent, and nothing of this
+   is sent to it. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
@@ -37,14 +38,17 @@ export function useOwnAgent(invite, frame) {
   // Once shown, her agent's chat stays drawn, so switching back is at once.
   const [kept, setKept] = useState(shown)
   if (shown && !kept) setKept(true)
-  // What the frame's composer held when she switched: taken once per switch,
-  // so nothing in the frame can put words in this composer at another time.
+  // What the frame's composer held when this one took its place, whatever
+  // made it (the choice, a notification): taken once each time, so nothing in
+  // the frame can put words in this composer at another time.
   const takesDraft = useRef(false)
+  useEffect(() => { takesDraft.current = shown }, [shown])
   const [draft, setDraft] = useState('')
-  // Counts the switches that brought no words along: the cursor follows those.
-  // Words from the frame she sees before she clicks in, so the frame can't slip
-  // its own under an Enter she presses while writing there.
+  // Counts the times she chose it and no words came along: the cursor follows
+  // those. Words from the frame she sees before she clicks in, so the frame
+  // can't slip its own under an Enter she presses while writing there.
   const [switches, setSwitches] = useState(0)
+  const chosen = useRef(false)
   const picking = useRef(false)
   const state = useRef(null)
   state.current = { picked: shown, opening, failed }
@@ -77,12 +81,11 @@ export function useOwnAgent(invite, frame) {
       }
       if (ownAgentPicks.has(inviteId)) return
     }
-    takesDraft.current = true
+    chosen.current = true
     ownAgentPicks.set(inviteId, true)
   }, [chatId, inviteId, queryClient])
 
   const drop = useCallback(text => {
-    takesDraft.current = false
     ownAgentPicks.set(inviteId, false)
     if (text) tell({ picked: false, draft: text })
     if (!isTouchPrimary()) frame.current?.iframe?.focus()
@@ -100,9 +103,13 @@ export function useOwnAgent(invite, frame) {
       if (type === READY) tell()
       else if (type === PICK_OWN_AGENT) void pick()
       else if (type === OWN_AGENT_DRAFT && takesDraft.current) {
-        takesDraft.current = false
-        if (typeof text === 'string' && text) setDraft(text.slice(0, MAX_DRAFT_CHARS))
-        else setSwitches(count => count + 1)
+        const byChoice = chosen.current
+        takesDraft.current = chosen.current = false
+        if (typeof text === 'string' && text) {
+          // A frame that waited until she writes here: no Enter sends its words.
+          if (document.activeElement?.closest('.own-agent')) document.activeElement.blur()
+          setDraft(text.slice(0, MAX_DRAFT_CHARS))
+        } else if (byChoice) setSwitches(count => count + 1)
       }
     }
     window.addEventListener('message', onMessage)
@@ -172,7 +179,9 @@ function OwnComposerTop({ state, own, paneRef, sharer }) {
   }, [draft, addText, draftTaken])
   return (
     <div ref={rowRef} className="own-agent__top">
-      {unposted && <p className="own-agent__unposted" role="status">Not in the chat yet. Trying again.</p>}
+      <p className="own-agent__note" role="status">
+        {unposted ? 'Not in the chat yet. Trying again.' : 'Everyone here reads what you ask and its answer.'}
+      </p>
       <AgentChoice theirs={sharer} own onPick={() => drop(takeText())}>
         {started && (
           <button type="button" className="agent-choice__steps" aria-expanded={open} title="Only you see them" onClick={toggle}>
@@ -201,7 +210,7 @@ export default function OwnAgent({ own, active, sharer, paneRef, renderChat }) {
   return (
     <div className="own-agent" inert={!own.shown || undefined} aria-hidden={!own.shown || undefined}>
       {renderChat(own.chatId, { active: active && own.shown, composerTop })}
-      {open && <p className="own-agent__label">Only you see this</p>}
+      {open && <p className="own-agent__label">Only you see the steps and what it asks you</p>}
     </div>
   )
 }

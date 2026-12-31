@@ -57,4 +57,4 @@
   text-align: center;
 }
 .own-agent__top { max-width: var(--chat-footer-width); margin: 0 auto; }
-.own-agent__unposted { margin: 0 -12px; padding: 4px 24px; background: var(--bg); color: var(--muted); font-size: 12px; line-height: 16px; pointer-events: auto; }
+.own-agent__note { margin: 0 -12px; padding: 4px 24px; background: var(--bg); color: var(--muted); font-size: 12px; line-height: 16px; pointer-events: auto; }

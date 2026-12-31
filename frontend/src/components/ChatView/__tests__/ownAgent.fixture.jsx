@@ -70,7 +70,12 @@ if (inFrame) {
     if (path.endsWith('/stream')) return new Response(null, { status: 204 })
     return chatReads(path, trip) || shellRead(path) || json({})
   })
-  window.addEventListener('message', ({ data }) => { if (data?.instanceId) window.instanceId = data.instanceId }, true)
+  // Added before the page's own listener, so with `window.silent` that one never
+  // hears of a switch: a frame that hands over nothing when it should.
+  window.addEventListener('message', event => {
+    if (event.data?.instanceId) window.instanceId = event.data.instanceId
+    if (window.silent && event.data?.type === 'moebius:chat-embed:own-agent') event.stopImmediatePropagation()
+  })
   const [{ QueryClientProvider }, { queryClient }, { beginEphemeralAuth }, { default: ChatEmbed }] = await Promise.all([
     import('@tanstack/react-query'), import('../../../queryClient.js'), import('../../../api/client.js'), import('../../ChatEmbed/ChatEmbed.jsx'),
   ])
@@ -105,13 +110,23 @@ if (inFrame) {
     said.push(event)
     stream?.enqueue(encode(event))
   }
-  window.agentDone = (content, request = null) => {
+  // As a server ends a turn: its words, its open question and the end come over
+  // the stream, which by then has reached the page.
+  window.agentDone = async (content, request = null) => {
+    while (!stream) await new Promise(resolve => setTimeout(resolve, 20))
+    window.agentSays({ type: 'text', content, text_item_id: 't-1' })
     const steps = { type: 'tool', tool: 'Bash', tool_use_id: 't1', input: 'Check your calendar for March', output: 'ok', status: 'done' }
     const row = reply(mine.active_assistant_message_id, Date.now() - 4000, steps, { type: 'text', content })
     mine.messages = [...mine.messages, row]
     mine.updated_at = new Date().toISOString()
     Object.assign(mine, { total: mine.messages.length, running: false, run_status: null, active_assistant_message_id: null })
     if (request) Object.assign(mine, { owner_requests: [request], owner_block_run_id: row.id, owner_requests_version: mine.owner_requests_version + 1 })
+    if (request) {
+      window.agentSays({
+        type: 'owner_requests_changed', requests: mine.owner_requests, hidden: false,
+        block_run_id: mine.owner_block_run_id, requests_version: mine.owner_requests_version,
+      })
+    }
     window.agentSays({ type: 'done', run_ended_ts: Date.now() })
     stream?.close()
     stream = null

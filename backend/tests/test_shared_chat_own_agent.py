@@ -10,15 +10,18 @@ import asyncio
 
 import pytest
 from httpx import ConnectError, Response
+from sqlalchemy.exc import OperationalError
 
 from app import (
   chat_authors, chat_visibility, chat_words, federation_transport, models, own_agent_chats, sealed_secrets,
   transcript_rows,
 )
 from app.broadcast import get_system_broadcast
+from app.chat_writer import Finalize, FinishRun
 from app.routes import chat_invites, chat_shares as routes
 from app.timeutil import now_naive_utc
 from tests.test_chat_branches import _first_turn_prompt
+from tests.test_late_reply_save_fence import _reply, _start, _submit, _transcript
 from tests.test_shared_chat_guest_agents import _answer, _post, received  # noqa: F401
 from tests.test_shared_chat_guests import _directory, _invite, _join, _open, _secret, guest  # noqa: F401
 from tests.test_shared_chat_question_recipients import (  # noqa: F401
@@ -252,8 +255,9 @@ STEPS = [
 
 @pytest.fixture
 def side(client, auth, db, received):  # noqa: F811
-  """Her agent's chat, with ``say(*rows)`` to add to it and ``post()`` to send
-  what is owed."""
+  """Her agent's chat, with ``say(*rows)`` to add to it (a reply's turn
+  completed, unless ``ended`` says otherwise) and ``post()`` to send what is
+  owed."""
   chat = db.get(models.Chat, _agent_chat(client, auth).json()["chat_id"])
 
   class Side:
@@ -261,7 +265,19 @@ def side(client, auth, db, received):  # noqa: F811
 
     @staticmethod
     def say(*rows):
+      for row in rows:
+        if row["role"] == "assistant":
+          Side.ended(row["id"], "completed")
       _persist(db, chat, [*transcript_rows.read_all(db, chat), *rows])
+
+    @staticmethod
+    def ended(run, status):
+      row = db.get(models.ChatRun, run)
+      if row is None:
+        db.add(models.ChatRun(id=run, chat_id=chat.id, status=status))
+      else:
+        row.status = status
+      db.commit()
 
     @staticmethod
     def post():
@@ -300,17 +316,47 @@ def test_her_question_and_the_reply_are_posted_in_order_and_nothing_else(client,
   assert len({body["cid"] for _m, _u, body, _h in calls}) == 3
 
 
-def test_a_reply_being_written_is_posted_once_it_is_finished(client, auth, db, received, side, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("still", ["running", "parked", "resume_pending"])
+def test_a_reply_is_posted_once_its_turn_completed(client, auth, received, side, monkeypatch, still):  # noqa: F811
   calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
   side.say(_asked("When am I free?"), _replied("Let me check"))
-  db.query(models.Chat).filter_by(id=side.id).update({"active_assistant_message_id": "run-1"})
-  db.commit()
+  side.ended("run-1", still)
   side.post()
   assert _sent(calls) == [("guest", "When am I free?")]
-  db.query(models.Chat).filter_by(id=side.id).update({"active_assistant_message_id": None})
-  db.commit()
+  side.ended("run-1", "completed")
   side.post()
   assert _sent(calls)[1:] == [("agent", "Let me check")]
+
+
+@pytest.mark.parametrize("ended", ["stopped", "failed", "interrupted"])
+def test_a_reply_she_stopped_or_that_was_cut_off_is_never_posted(client, auth, received, side, monkeypatch, ended):  # noqa: F811
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  side.say(_asked("When am I free?"), _replied("Your sister's birth"))
+  side.ended("run-1", ended)
+  side.post()
+  assert _sent(calls) == [("guest", "When am I free?")]
+  side.say(_asked("Only the dates", cid="c2"), _replied("27 March", run="run-2"))
+  side.post()
+  assert _sent(calls)[1:] == [("guest", "Only the dates"), ("agent", "27 March")]
+
+
+def test_a_stopped_reply_saved_late_posts_nothing_a_second_time(client, auth, received, side, monkeypatch):  # noqa: F811
+  """She stops a reply and asks again; the stopped one is saved after that,
+  in its own place, and everything behind it moves up."""
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  _start(side.id, "run-1", "When am I free?")
+  _submit(FinishRun(chat_id=side.id, run_token="run-1", terminal_status="stopped"))
+  _start(side.id, "run-2", "Only the dates")
+  side.post()
+  _submit(Finalize(chat_id=side.id, run_token="run-1", snapshot=_reply("run-1", "Your sister's birth")))
+  assert [text for _role, text in _transcript(side.id)] == ["When am I free?", "Your sister's birth", "Only the dates"]
+  side.post()
+  _submit(Finalize(chat_id=side.id, run_token="run-2", snapshot=_reply("run-2", "27 March")))
+  _submit(FinishRun(chat_id=side.id, run_token="run-2", terminal_status="completed"))
+  side.post()
+  # The other Möbius keeps one row for each id.
+  kept = {body["cid"]: (body["by"], body["content"]) for _method, _url, body, _headers in calls}
+  assert list(kept.values()) == [("guest", "When am I free?"), ("guest", "Only the dates"), ("agent", "27 March")]
 
 
 def test_when_the_other_mobius_is_away_it_says_so_and_sends_the_same_later(client, auth, db, received, side, monkeypatch):  # noqa: F811
@@ -368,6 +414,60 @@ def test_the_server_posts_after_a_turn_and_tries_again_by_itself(client, auth, r
 
   asyncio.run(scenario())
   assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+
+
+def test_a_lookup_that_fails_once_does_not_end_the_posting(client, auth, received, side, monkeypatch):  # noqa: F811
+  for name, value in (("RETRY_FIRST_S", 0.06), ("SWEEP_S", 3600.0)):
+    monkeypatch.setattr(own_agent_chats, name, value)
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  look, failures = own_agent_chats._with_agent_chat, []
+
+  def busy_once(chat_id=None):
+    if chat_id is not None and not failures:
+      failures.append(chat_id)
+      raise OperationalError("select", {}, Exception("database is locked"))
+    return look(chat_id)
+
+  monkeypatch.setattr(own_agent_chats, "_with_agent_chat", busy_once)
+
+  async def scenario():
+    running = asyncio.create_task(own_agent_chats.run_posts())
+    await asyncio.sleep(0.1)
+    side.say(_asked("When am I free?"))
+    get_system_broadcast().publish({"type": "chat_run_started", "chatId": side.id})
+    async with asyncio.timeout(5):
+      while not calls:
+        await asyncio.sleep(0.02)
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+
+  asyncio.run(scenario())
+  assert failures == [side.id] and _sent(calls) == [("guest", "When am I free?")]
+
+
+def test_a_retry_is_one_attempt_however_long_it_takes(monkeypatch):
+  attempts = []
+
+  async def away(invite_id):
+    attempts.append(invite_id)
+    await asyncio.sleep(0.05)
+    return False
+
+  monkeypatch.setattr(own_agent_chats, "post_owed", away)
+
+  async def scenario():
+    posts = own_agent_chats.Posts()
+    posts._retry["invite-1"] = (0.0, 5.0)
+    for _ in range(4):  # The loop looks again while the retry is under way.
+      posts.retry_due()
+      await asyncio.sleep(0.01)
+    posts.send("invite-1")  # So does a turn that ends meanwhile.
+    await asyncio.sleep(0.2)
+    assert posts._retry["invite-1"][1] == 10.0
+    await posts.stop()
+
+  asyncio.run(scenario())
+  assert attempts == ["invite-1"]
 
 
 # -- How the shared chat holds it ------------------------------------------------------------

@@ -176,6 +176,9 @@ export const coldRestoredCanvasAppId =
  *                       asking it to show the chat, or null for a chat of this
  *                       Möbius. A project's chat opens only inside its project,
  *                       whoever opens it.
+ *   showInReceivedRef   (chatId) => the id of the chat shared with the owner
+ *                       that her own agent works on in that one, picking her
+ *                       agent there, or null for any other chat.
  *   homeProjectRef      (chatId) => the project that chat belongs to, asking
  *                       nothing of it.
  *
@@ -197,6 +200,7 @@ export default function useNavigation({
   beforeDrawerOpenRef,
   openEmptyChatHomeRef,
   showInProjectRef,
+  showInReceivedRef,
   homeProjectRef,
   navigationStorage = localStore(),
   routePath = '/shell/',
@@ -1248,6 +1252,11 @@ export default function useNavigation({
       const projectId = chatId == null ? null : showInProjectRef?.current?.(String(chatId))
       if (projectId != null) {
         navTo('project', { projectId })
+        return
+      }
+      const inviteId = chatId == null ? null : showInReceivedRef?.current?.(String(chatId))
+      if (inviteId != null) {
+        navTo('remote-chat', { inviteId })
         return
       }
     }

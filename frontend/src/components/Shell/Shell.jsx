@@ -403,6 +403,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const beforeRestoreRouteRef = useRef(null)
   const openEmptyChatHomeRef = useRef(null)
   const showInProjectRef = useRef(null)
+  const showInReceivedRef = useRef(null)
   const homeProjectRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
@@ -435,6 +436,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dragActiveRef,
     openEmptyChatHomeRef,
     showInProjectRef,
+    showInReceivedRef,
     homeProjectRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
@@ -1864,7 +1866,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
 
   // Her own agent works on such a chat in a chat that only shows inside it
   // (ChatShare/OwnAgent.jsx). A notification or link to that one opens the
-  // shared chat instead, with her agent picked.
+  // shared chat instead, with her agent picked: at once, as leaving the shared
+  // chat even for a moment would lose what she was typing there.
+  showInReceivedRef.current = chatId => {
+    const row = receivedRows.find(({ invite }) => String(invite.agent_chat_id) === chatId)
+    if (!row) return null
+    ownAgentPicks.set(row.invite.id, true)
+    return row.invite.id
+  }
+  // One that opened before this list was read moves there now.
   useEffect(() => {
     const slot = workspace.singleScreen
     for (const { invite } of receivedRows) {

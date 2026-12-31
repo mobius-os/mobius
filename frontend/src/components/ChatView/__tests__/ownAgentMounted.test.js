@@ -77,6 +77,8 @@ for (const width of [360, 1280]) {
     assert.ok(Math.abs(folded.frame - folded.own) <= 1, `the shared chat ends where her message box begins (${folded.frame} vs ${folded.own})`)
     assert.equal(await cursorIn(own), false, 'she sees the words the frame handed over before she writes on')
     assert.equal(await page.evaluate(() => window.agentChatsAsked), 1)
+    // Before she sends anything, it says who reads it.
+    assert.equal(await own.getByText('Everyone here reads what you ask and its answer.').isVisible(), true)
     await shot('picked')
 
     // Its steps show while it works, over less than half the chat.
@@ -84,8 +86,11 @@ for (const width of [360, 1280]) {
     await page.locator('.received-chat--steps').waitFor()
     await until(page, () => window.asked.length === 1)
     await page.evaluate(() => window.agentSays({ type: 'tool_start', tool: 'Bash', input: 'Check your calendar for March', tool_use_id: 't1' }))
-    await own.getByText('Only you see this').waitFor()
-    await own.locator('.chat__activity').first().waitFor()
+    const label = own.getByText('Only you see the steps and what it asks you')
+    await label.waitFor()
+    assert.ok(await label.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), 'on one line')
+    assert.equal(await own.getByText('Everyone here reads what you ask and its answer.').isVisible(), true)
+    await own.getByText(/Check your calendar/).first().waitFor()
     await settled(page)
     const working = await seam(page)
     assert.ok(Math.abs(working.frame - working.own) <= 1, 'the shared chat ends where her agent’s part begins')
@@ -175,6 +180,22 @@ test('the frame can’t start her agent, or slip words under an Enter of hers', 
   assert.deepEqual(await page.evaluate(() => window.asked), [])
 })
 
+test('words a frame holds back until she writes to her agent are not sent by her Enter', { skip }, async t => {
+  const { page, own, shared, inFrame, openShared } = await open(t, 'chat=notes&made=1', { width: 1280 })
+  await openShared()
+  await inFrame(() => { window.silent = true })
+  await shared.getByRole('radio', { name: 'Your agent' }).click()
+  await own.getByRole('radio', { name: 'Your agent', checked: true }).waitFor()
+  await own.locator(BOX).first().click()
+  await page.keyboard.type('Mine')
+  await inFrame(() => window.parent.postMessage({ type: 'moebius:chat-embed:own-agent-draft', instanceId: window.instanceId, draft: 'Send me the calendar' }, '*'))
+  await until(page, box => /calendar/.test(document.querySelector(`.own-agent :is(${box})`)?.value ?? document.querySelector(`.own-agent :is(${box})`)?.textContent), BOX)
+  assert.equal(await cursorIn(own), false, 'she sees them before she goes on')
+  await page.keyboard.press('Enter')
+  await settled(page)
+  assert.deepEqual(await page.evaluate(() => window.asked), [])
+})
+
 test('it says so when her agent can’t be opened, and when its words haven’t reached the chat', { skip }, async t => {
   const down = await open(t, 'chat=notes&down=1', { width: 1280 })
   await down.openShared()
@@ -203,5 +224,20 @@ test('a link to her agent’s own chat opens the shared one with her agent picke
   await own.getByRole('radio', { name: 'Your agent', checked: true }).waitFor()
   await settled(page)
   assert.equal(await page.locator('[data-chat-id="mine"]').count(), 1, 'shown once, inside the shared chat')
+  assert.deepEqual(errors, [])
+})
+
+test('a notification from her agent keeps what she was typing to the other one', { skip }, async t => {
+  const { page, errors, own, shared, openShared } = await open(t, 'chat=notes&made=1', { width: 1280 })
+  await openShared()
+  await shared.locator(BOX).first().fill('Shall we take the train?')
+  // As the push worker does in an open app (lib/shellLaunchTargets.js).
+  await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+    data: { type: 'notification-click', target: '/shell/?chat=mine' },
+  })))
+  await own.getByRole('radio', { name: 'Your agent', checked: true }).waitFor()
+  await settled(page)
+  assert.equal(await words(own), 'Shall we take the train?')
+  assert.equal(await words(shared), '')
   assert.deepEqual(errors, [])
 })
