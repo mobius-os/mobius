@@ -1017,6 +1017,28 @@ def is_private_review(entry) -> bool:
   return isinstance(entry, dict) and entry.get("purpose") == PRIVATE_REVIEW
 
 
+def reported_findings(outcome) -> dict | None:
+  """The blocking findings the owning chat itself last reported: their version, and how many independent
+  verdicts came before them. Kept apart from ``state``, which the server also sets to needs_you."""
+  if "reported_findings" in outcome:
+    return outcome["reported_findings"]
+  # Reported before they were kept: any needs_you is taken as findings, the safe reading.
+  if (outcome.get("review_run_id") and outcome.get("state") == "needs_you" and not outcome.get("blocked")
+      and outcome.get("blocking") is not False):
+    return {"head_sha": outcome.get("head_sha"), "after": len(outcome.get("independent_reviews", []))}
+  return None
+
+
+def verdicts(outcome) -> list[dict]:
+  """The independent verdicts and the chat's own reported findings, oldest first. A private all-clear is
+  none of them: it never lifts findings. Nor does the chat's own all-clear."""
+  found = reported_findings(outcome)
+  every = list(outcome.get("independent_reviews", []))
+  if found:
+    every.insert(found["after"], {"state": "needs_you", "head_sha": found["head_sha"]})
+  return [v for v in every if not (is_private_review(v) and v.get("state") == "all_clear")]
+
+
 def private_admission_fenced(outcome) -> bool:
   """Whether an unresolved merge attempt still fences private review admission.
 

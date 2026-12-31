@@ -753,7 +753,9 @@ UNFINISHED_IS_NOT_A_RESULT = (
 
 def _reported_outcome(previous, body, row, principal):
   """Build private review evidence once; callers add only transition facts."""
-  return {**previous, "state": body.state, "summary": body.summary, "scope": body.scope,
+  found = ({"head_sha": body.head_sha, "after": len(previous.get("independent_reviews", []))}
+           if body.state == "needs_you" and body.blocking and not body.blocked else reviews.reported_findings(previous))
+  return {**previous, "reported_findings": found, "state": body.state, "summary": body.summary, "scope": body.scope,
     "tests": body.tests, "tests_passed": body.tests_passed,
     "reviewed_base_sha": body.reviewed_base_sha, "independent_receipt_id": body.independent_receipt_id,
     "head_sha": body.head_sha, "blocking": body.blocking, "blocked": body.blocked,
@@ -3076,7 +3078,8 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
           "target-base advance, or ask the owner for a new grant.")
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
-        "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
+        "state": previous.get("state", "reviewing"), "independent_reviews": receipts,
+        "reported_findings": reviews.reported_findings(previous)})
       return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 

@@ -508,13 +508,13 @@ def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
 
 
 def open_findings(db: Session, principal, body) -> str | None:
-  """The version this conversation's newest independent verdict on the pull request did not clear, if any."""
+  """The version this conversation's newest review verdict on the pull request found problems in, if any."""
   from app import contribution_review_runs as reviews
   from app.routes import contribution_reviews as routes
   wanted = reviews.key(body.model_dump())
   for run in routes._chat_runs_naming(db, principal, body):  # newest first
     db.refresh(run)
-    verdicts = (run.outcomes_json or {}).get(wanted, {}).get("independent_reviews", [])
+    verdicts = reviews.verdicts((run.outcomes_json or {}).get(wanted, {}))
     if verdicts:
       return None if verdicts[-1].get("state") == "all_clear" else verdicts[-1].get("head_sha")
   return None
