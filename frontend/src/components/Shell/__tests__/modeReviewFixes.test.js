@@ -87,7 +87,7 @@ test('bypass hunt: concrete restores funnel; explicit-null restores use the empt
   // Tombstoned/semantic-home routes deliberately clear the slot directly. They are
   // safe because every workspace dispatch crosses the shared empty-single edge gate.
   assert.match(nav, /SET_SINGLE_SCREEN', item: null/)
-  assert.match(workspaceSession, /enteredEmptySingleScreen\(\s*prev\.ws, next\.ws/)
+  assert.match(workspaceSession, /enteredEmptySingleScreen\(\s*paintedPrev, paintedNext/)
   assert.match(workspaceSession, /requestEmptySingleNewChatRef\.current\?\.\(\)/)
 })
 
@@ -98,14 +98,14 @@ test('finding F9: historical-chat repair is builder-only; single mode requests N
   // the dispatch boundary (or boot policy when no reducer edge occurred) requests
   // the explicit New Chat landing instead.
   assert.match(shell, /applyModeDestination\(\{ view: 'chat', chatId: fallback\.id, appId: null, paneId: ws\.focusedPaneId \}, \{ preserveSettings: true \}\)/)
-  assert.match(shell, /applyModeDestination\(\{ view: 'chat', chatId: chats\[0\]\.id, appId: null, paneId: ws\.focusedPaneId \}, \{ preserveSettings: true \}\)/)
+  assert.match(shell, /applyModeDestination\(\{ view: 'chat', chatId: seedChat\.id, appId: null, paneId: ws\.focusedPaneId \}, \{ preserveSettings: true \}\)/)
   assert.match(shell, /const single = ws\.viewMode === 'single'/)
   assert.match(shell, /if \(single && ws\.singleScreen == null && chats\.length > 0\s*&& pendingNewChatRef\.current == null\) \{\s*requestEmptySingleNewChat\(\)/)
-  assert.match(shell, /else if \(!single && focusedPaneEmpty && chats\[0\]\)/)
+  assert.match(shell, /else if \(!single && focusedPaneEmpty && seedChat\)/)
   assert.match(shell, /const builderEmpty = !single/)
   // No repair path OPEN_TABs a fallback/seed chat into the tree any more.
   assert.doesNotMatch(shell, /type: 'OPEN_TAB', paneId: ws\.focusedPaneId,\s*\n\s*tab: tabModel\.makeTab\('chat', fallback\.id\)/)
-  assert.doesNotMatch(shell, /type: 'OPEN_TAB', paneId: ws\.focusedPaneId,\s*\n\s*tab: tabModel\.makeTab\('chat', chats\[0\]\.id\)/)
+  assert.doesNotMatch(shell, /type: 'OPEN_TAB', paneId: ws\.focusedPaneId,\s*\n\s*tab: tabModel\.makeTab\('chat', seedChat\.id\)/)
 })
 
 // -- Finding 5: scene completion is epoch-keyed -------------------------------

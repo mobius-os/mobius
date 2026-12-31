@@ -21,6 +21,7 @@ import { clampRatio as clampRatioPx } from '../../lib/splitHelper.js'
 // A persisted chat tab or slot is restored and fetched as /api/chats/<id>, so
 // its id must pass the same one-segment check as every shell link.
 import { isShellLinkId } from '../../lib/notificationTarget.js'
+import { parseAppSourceProjectId } from '../../lib/appSourceProject.js'
 
 // At most four leaf panes, nested at most two splits deep (a balanced binary
 // tree of depth 2 has four leaves). moveTab refuses to cross either bound.
@@ -160,7 +161,11 @@ function sanitizeTab(raw) {
   if (raw.kind === 'remote-chat') {
     return tabModel.parseRemoteChatTabId(raw.id) ? tabModel.makeTab('remote-chat', raw.id) : null
   }
-  if (raw.kind !== 'chat' && raw.kind !== 'app' && raw.kind !== 'project') return null
+  // An app's source is a tab; a project is a place of its own (openProject).
+  if (raw.kind === 'project') {
+    return parseAppSourceProjectId(raw.id) ? tabModel.projectTab(raw.id) : null
+  }
+  if (raw.kind !== 'chat' && raw.kind !== 'app') return null
   if (raw.kind === 'app' && !Number.isFinite(Number(raw.id))) return null
   if (raw.kind === 'chat' && !isShellLinkId(String(raw.id))) return null
   return tabModel.makeTab(raw.kind, raw.id)
@@ -187,7 +192,7 @@ function sanitizeTabs(tabs) {
 // resolve. Property ABSENCE is preserved by the caller (normalize) as the
 // migration marker; only a PRESENT-but-invalid value collapses to null here.
 function sanitizeSingleScreen(raw) {
-  if (raw?.kind === 'settings' || (raw?.kind === 'project' && !String(raw.id ?? '').trim())) return null
+  if (raw?.kind === 'settings') return null
   return sanitizeTab(raw)
 }
 
@@ -430,6 +435,7 @@ export function normalize(ws) {
   // (design: no v2 bump) means an older shell that ignores this key still parses
   // the tree — forward-compat by construction.
   if ('singleScreen' in ws) result.singleScreen = sanitizeSingleScreen(ws.singleScreen)
+  if (isProjectPlace(ws.project)) result.project = ws.project
   return deepEqual(result, ws) ? ws : result
 }
 
@@ -607,6 +613,65 @@ export function selectFocusedBuilderTabForStandard(ws) {
   return setSingleScreen(ws, focusedSlotSeed(ws))
 }
 
+// ── The open project ─────────────────────────────────────────────────────────
+//
+// A project is a Möbius of its own, not an item of this one: while `ws.project`
+// names it, it covers whichever world is beneath (both keep their tabs, panes
+// and slot), it is the only project on screen, and its chats, files and results
+// are its own tabs (ProjectWorkspace). Leaving it shows that world again.
+
+function isProjectPlace(id) {
+  return typeof id === 'string' && !!id.trim() && !parseAppSourceProjectId(id)
+}
+
+// Go into a project, or with null leave the one that is open.
+export function openProject(ws, projectId) {
+  const id = projectId == null ? null : String(projectId)
+  if ((ws.project ?? null) === id) return ws
+  const { project: _left, ...rest } = ws
+  if (id == null) return rest
+  return isProjectPlace(id) ? { ...rest, project: id } : ws
+}
+
+// The workspace as it is painted: an open project is the one screen, exactly
+// as an item of the single world is. Read this to render or to ask what is on
+// screen; every change is made to the workspace itself.
+export function paintedWorkspace(ws) {
+  if (!ws.project) return ws
+  const { project, ...rest } = ws
+  return { ...rest, viewMode: 'single', singleScreen: tabModel.projectTab(project) }
+}
+
+// A layout saved while projects were still ordinary items: the one on screen
+// becomes the open project, and the Projects list, which opens them all, takes
+// their place in the layout beneath, so its panes keep their shape.
+function withSavedProjectAsPlace(saved) {
+  const projectOfKey = key => {
+    const [kind, ...id] = String(key).split(':')
+    return kind === 'project' && isProjectPlace(id.join(':')) ? id.join(':') : null
+  }
+  const listForKey = key => (projectOfKey(key) ? tabModel.PROJECTS_TAB_KEY : key)
+  const listForTab = tab => (
+    tab?.kind === 'project' && isProjectPlace(String(tab.id)) ? tabModel.projectsTab() : tab
+  )
+  const slot = saved.singleScreen
+  const onScreen = projectOfKey(saved.viewMode === 'single'
+    ? `${slot?.kind}:${slot?.id}` : saved.panes?.[saved.focusedPaneId]?.activeTabKey)
+  const next = { ...saved }
+  if (saved.panes && typeof saved.panes === 'object') {
+    next.panes = Object.fromEntries(Object.entries(saved.panes).map(([id, pane]) => [id, {
+      ...pane,
+      ...(Array.isArray(pane?.tabs) ? { tabs: pane.tabs.map(listForTab) } : {}),
+      ...(pane?.activeTabKey ? { activeTabKey: listForKey(pane.activeTabKey) } : {}),
+      ...(Array.isArray(pane?.recentTabKeys)
+        ? { recentTabKeys: [...new Set(pane.recentTabKeys.map(listForKey))] } : {}),
+    }]))
+  }
+  if (slot) next.singleScreen = listForTab(slot)
+  if (onScreen && !saved.project) next.project = onScreen
+  return next
+}
+
 // True when the whole workspace holds no tabs.
 export function isEmptyTree(ws) {
   return panesAreEmpty(ws.panes)
@@ -642,17 +707,6 @@ export function paneOf(ws, tabKey) {
   return null
 }
 
-// The route of a chat on another Möbius: one shared with the owner, which has
-// no project, or a remote project's.
-function remoteChatRoute(tabId, paneId) {
-  const parsed = tabModel.parseRemoteChatTabId(tabId)
-  return {
-    view: 'remote-chat', chatId: null, appId: null,
-    projectId: parsed?.projectId ?? null,
-    remoteChatRef: String(tabId), paneId,
-  }
-}
-
 // Standard and Builder select a different item, but the same tab identity
 // projects the same restorable route in either world.
 function contentRouteForTab(tab, paneId) {
@@ -662,7 +716,7 @@ function contentRouteForTab(tab, paneId) {
     ...route, view: 'artifact', artifactRef: tab.id,
     projectId: tabModel.parseArtifactTabId(tab.id)?.projectId ?? null,
   }
-  if (tab.kind === 'remote-chat') return remoteChatRoute(tab.id, paneId)
+  if (tab.kind === 'remote-chat') return { ...route, view: 'remote-chat', projectId: null, remoteChatRef: tab.id }
   if (tab.kind === 'projects') return { ...route, view: 'projects', projectId: null }
   const { view, opts } = tabModel.tabNavTarget(tab)
   return { ...route, view, ...opts }
@@ -688,8 +742,9 @@ export function activeContentRoute(ws) {
   // Builder pane. An absent (legacy/uninitialized) slot reports the empty home exactly
   // like an explicit-null slot — Standard is authoritative and never borrows Builder's
   // focus (two-worlds design); opening an item in single mode initializes the slot.
-  if (ws.viewMode === 'single') return singleScreenRoute(ws)
-  return focusedContentRoute(ws)
+  const painted = paintedWorkspace(ws)
+  if (painted.viewMode === 'single') return singleScreenRoute(painted)
+  return focusedContentRoute(painted)
 }
 
 // The string app ids that are the active tab of one of `visibleLeaves` (or every
@@ -801,7 +856,7 @@ export function isValidWorkspaceBlob(raw) {
     if (typeof raw !== 'string' || raw.length === 0) return false
     const parsed = JSON.parse(raw)
     if (!parsed || parsed.v !== 1) return false
-    return isValidWorkspace(normalize(parsed))
+    return isValidWorkspace(normalize(withSavedProjectAsPlace(parsed)))
   } catch {
     return false
   }
@@ -919,19 +974,15 @@ export function closeTab(ws, tabKey) {
   })
 }
 
-// Project deletion retires the project browser and every independently-opened
-// artifact preview backed by that project.  Keep this as one workspace
-// transition so tabs in different panes and the phone's single-screen slot
-// cannot disagree about whether the deleted resource still exists.
+// Project deletion leaves the project if it is open and retires every
+// independently-opened artifact preview backed by it.  Keep this as one
+// workspace transition so tabs in different panes and the phone's single-screen
+// slot cannot disagree about whether the deleted resource still exists.
 export function closeProjectTabs(ws, projectId) {
   const target = String(projectId)
-  const belongsToProject = (tab) => {
-    if (tab?.kind === 'project') return String(tab.id) === target
-    if (tab?.kind === 'remote-chat') return tabModel.parseRemoteChatTabId(tab.id)?.projectId === target
-    if (tab?.kind !== 'artifact') return false
-    return tabModel.parseArtifactTabId(tab.id)?.projectId === target
-  }
-  let next = ws
+  const belongsToProject = tab => tab?.kind === 'artifact'
+    && tabModel.parseArtifactTabId(tab.id)?.projectId === target
+  let next = ws.project === target ? openProject(ws, null) : ws
   for (const tab of flatten(ws)) {
     if (belongsToProject(tab)) next = closeTab(next, tabModel.tabKey(tab))
   }
@@ -1180,19 +1231,6 @@ export function focusPane(ws, paneId) {
   return commit(ws, { ...ws, focusedPaneId: paneId })
 }
 
-// Bring a tab to the front of Builder: open it where no pane holds it yet,
-// then activate it and focus its pane. Standard's one screen is its slot,
-// which navigation sets, so Standard comes back unchanged: opening something
-// never switches the owner into Builder or leaves a tab behind.
-export function revealInBuilder(ws, tab) {
-  if (ws.viewMode === 'single') return ws
-  const key = tabModel.tabKey(tab)
-  const next = paneOf(ws, key) ? ws : openTab(ws, tab)
-  const pane = paneOf(next, key)
-  if (!pane) return next
-  return focusPane(setActiveTab(next, pane.id, key), pane.id)
-}
-
 function setSplitRatio(node, splitId, ratio) {
   if (!isSplit(node)) return null
   if (node.id === splitId) return { ...node, ratio: clampRatio(ratio) }
@@ -1220,11 +1258,10 @@ function toIdSet(ids) {
 
 // Whether the single-screen slot's backing chat/app is still live. A null/home
 // slot is always "live" (nothing to prune). A null live set means "unknown, keep".
-function slotIsLive(slot, chats, apps, projects) {
+function slotIsLive(slot, chats, apps) {
   if (!slot || typeof slot !== 'object') return true
   if (slot.kind === 'chat') return chats == null || chats.has(String(slot.id))
   if (slot.kind === 'app') return apps == null || apps.has(String(slot.id))
-  if (slot.kind === 'project') return projects == null || projects.has(String(slot.id))
   if (slot.kind === 'apps') return true
   if (slot.kind === 'projects') return true
   return true
@@ -1244,7 +1281,6 @@ export function prune(ws, { liveChatIds, liveAppIds, liveProjectIds } = {}) {
   const keep = (tab) => {
     if (tab.kind === 'chat') return chats == null || chats.has(tab.id)
     if (tab.kind === 'app') return apps == null || apps.has(tab.id)
-    if (tab.kind === 'project') return projects == null || projects.has(tab.id)
     return true
   }
   const panes = {}
@@ -1261,9 +1297,10 @@ export function prune(ws, { liveChatIds, liveAppIds, liveProjectIds } = {}) {
   // via CLOSE_TAB reason:'deleted'. This slot check exists so PRUNE remains
   // CORRECT if a bulk-reconcile caller is ever wired; it is not the delete path.
   const slotDead = ('singleScreen' in ws) && !!ws.singleScreen
-    && !slotIsLive(ws.singleScreen, chats, apps, projects)
-  if (!changed && !slotDead) return ws
-  const candidate = { ...ws, panes }
+    && !slotIsLive(ws.singleScreen, chats, apps)
+  const projectDead = !!ws.project && projects != null && !projects.has(ws.project)
+  if (!changed && !slotDead && !projectDead) return ws
+  const candidate = { ...openProject(ws, projectDead ? null : ws.project), panes }
   if (slotDead) candidate.singleScreen = null
   return commit(ws, candidate)
 }
@@ -1705,7 +1742,7 @@ export function parseWorkspace(raw) {
     if (typeof raw !== 'string' || raw.length === 0) return seedFromFlatTabs([])
     const parsed = JSON.parse(raw)
     if (!parsed || parsed.v !== 1) return seedFromFlatTabs([])
-    const normalized = normalize(parsed)
+    const normalized = normalize(withSavedProjectAsPlace(parsed))
     if (!isValidWorkspace(normalized)) return seedFromFlatTabs([])
     return normalized
   } catch {
@@ -1734,7 +1771,8 @@ export function initialWorkspaceState(ws) {
 //   Clears the slot on change:  SET_ACTIVE, FOCUS, OPEN_TAB, PRUNE,
 //                               RESET_FLAT, and a CLOSE_TAB
 //                               with reason:'deleted'.
-//   Preserves the slot:         SET_VIEW_MODE — a pure view flip is ORTHOGONAL to
+//   Preserves the slot:         OPEN_PROJECT, which changes nothing beneath, and
+//                               SET_VIEW_MODE — a pure view flip is ORTHOGONAL to
 //                               the tree, so it neither creates nor clears an undo
 //                               target (a pending tab-move stays undoable). (There is
 //                               no longer a 'mode-convert' close: Settings tabs
@@ -1941,6 +1979,12 @@ export function workspaceReducer(state, action) {
       if (next === ws) return state
       return { ws: next, undo }
     }
+    case 'OPEN_PROJECT': {
+      // Going into a project, or with a null id leaving it, changes nothing
+      // beneath it, so a pending undo still applies there.
+      const next = openProject(ws, action.projectId)
+      return next === ws ? state : { ws: next, undo }
+    }
     case 'UNDO_LAST': {
       if (!undo) return state
       // Restore the captured tree. A slot flagged `restoreViewMode` reverts the
@@ -1964,7 +2008,7 @@ export function workspaceReducer(state, action) {
           ? { ...restored, singleScreen: ws.singleScreen }
           : restored
       }
-      return { ws: restored, undo: null }
+      return { ws: openProject(restored, ws.project), undo: null }
     }
     case 'RESET_FLAT': {
       const seeded = seedFromFlatTabs(action.tabs)
@@ -1972,6 +2016,7 @@ export function workspaceReducer(state, action) {
       // current world and single-screen slot unless the reset removed every tab,
       // in which case the shared no-empty-Builder invariant resolves to Standard.
       const candidate = { ...seeded, viewMode: ws.viewMode }
+      if (ws.project) candidate.project = ws.project
       if ('singleScreen' in ws) candidate.singleScreen = ws.singleScreen
       else if (candidate.viewMode === 'single') {
         // First boot of a legacy/flat active chat into Standard: the derivations no

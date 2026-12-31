@@ -52,13 +52,6 @@ export function projectChatStatus(chat) {
   return null
 }
 
-// A pane tab is narrow: name it for the conversation, not the project, so the
-// title survives truncation. An untitled chat still says which project it is in.
-export function projectChatTabLabel({ title, projectName } = {}) {
-  if (title) return title
-  return projectName ? `${projectName} · New chat` : 'New chat'
-}
-
 // A shared (confined) project keeps its chats in its agent room: their history
 // holds what members wrote. Remove from project is offered only once the
 // owner's collaboration view says the project is not confined.

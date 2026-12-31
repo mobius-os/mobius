@@ -1,16 +1,14 @@
 // Project icons on the surfaces that put them over something other than the
 // page (projectIconsMounted.test.js), over an in-page fake backend. `surface`
-// picks the Projects list, the search window or the sidebar's project label.
+// picks the Projects list or the search window.
 // Atlas Guide is linked to an app whose icon does not load here, so it shows
 // the app's initials. Content invented.
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import ProjectsDirectory from '../../components/Projects/ProjectsDirectory.jsx'
-import ProjectIdentityIcon from '../../components/Projects/ProjectIdentityIcon.jsx'
 import GlobalSearch from '../../components/GlobalSearch/GlobalSearch.jsx'
 import '../../index.css'
-import '../../components/Drawer/Drawer.css'
 
 // The stock palettes (backend app/theme.py).
 const STOCK = {
@@ -44,15 +42,6 @@ const surfaces = {
     <ProjectsDirectory projects={PROJECTS} templates={[]} status="ready" onColor={() => {}} onRename={() => {}} onDelete={() => {}} />
   </div>,
   search: () => <GlobalSearch onClose={() => {}} />,
-  // The label's own markup, as DrawerRow draws it.
-  label: () => <div style={{ display: 'grid', justifyItems: 'start', gap: 12, padding: 20 }}>
-    {PROJECTS.map(project => (
-      <button key={project.id} type="button" className="drawer__project-chip" style={{ maxWidth: 90 }}>
-        <ProjectIdentityIcon project={project} size={16} />
-        <span>{project.name}</span>
-      </button>
-    ))}
-  </div>,
 }
 const Surface = surfaces[query.get('surface')]
 createRoot(document.getElementById('root')).render(<QueryClientProvider client={client}><main><Surface /></main></QueryClientProvider>)

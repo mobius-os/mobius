@@ -27,7 +27,6 @@ import ListRow from '../ui/ListRow.jsx'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import UpdateWaitingDot from './UpdateWaitingDot.jsx'
-import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
   computePinnedDrag,
   observePinnedOrderHandoff,
@@ -58,11 +57,11 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
+  oldestPinnedFirst,
 } from './drawerInformationArchitecture.js'
 import RecentsDateHeading from './RecentsDateHeading.jsx'
 import { useRecentsByDate } from './recentsByDate.js'
 import { isDrawerAppShareEligible } from './appShareState.js'
-import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
   clampDrawerRowWindow,
   drawerListMinHeight,
@@ -161,7 +160,6 @@ function Drawer({
   activeView,
   activeAppId,
   projects = EMPTY_LIST,
-  activeProjectChatProjectId,
   onProject,
   onProjectsOpen,
   chats,
@@ -245,12 +243,9 @@ function Drawer({
   const attentionSet = attentionChatIds || EMPTY_SET
   const newAppSet = newAppIds || EMPTY_SET
   // Projects are reached only through the Projects entry, so it stays lit on
-  // the Projects screen, inside a project, and in a project's chat — the same
-  // rule as the collapsed rail.
-  const projectsActive = activeView === 'projects'
-    || activeView === 'project'
-    || Boolean(activeProjectChatProjectId)
-  const projectsById = useMemo(() => new Map(projects.map(project => [String(project.id), project])), [projects])
+  // the Projects screen and inside a project — the same rule as the collapsed
+  // rail.
+  const projectsActive = activeView === 'projects' || activeView === 'project'
   // One source of truth for which row the focused pane is showing, so a chat
   // and an app are selected by the same rule wherever the row is rendered.
   const isRowActive = ({ kind, item }) => (
@@ -470,13 +465,6 @@ function Drawer({
 
     const rowKey = `${activeChatRow.kind}:${activeChatRow.id}`
     if (revealedActiveChatRef.current === rowKey) return
-    // A project chat is reached from its project folder, not Recents, so never
-    // scroll the drawer down looking for it.
-    if (activeProjectChatProjectId) {
-      revealedActiveChatRef.current = rowKey
-      return
-    }
-
     const isActiveChat = ({ kind, item }) => `${kind}:${item.id}` === rowKey
     const isPinned = pinnedItems.some(isActiveChat)
     const listIndex = listItems.findIndex(isActiveChat)
@@ -502,7 +490,6 @@ function Drawer({
   }, [
     activeChatRow.kind,
     activeChatRow.id,
-    activeProjectChatProjectId,
     activeView,
     listItems,
     open,
@@ -598,8 +585,7 @@ function Drawer({
       else if (kind === 'remote-chat') current.onReceivedChat?.(parseRemoteChatTabId(id).inviteId)
       else current.onApp(id, { intent })
     },
-    // A project chat's chip, or an app's "Open project" action, opens the
-    // owning project.
+    // An app's "Open project" action opens the owning project.
     openProject(project) {
       const current = rowActionInputsRef.current
       current.resetAppsSurfaceUi({ restoreFocus: false })
@@ -811,12 +797,18 @@ function Drawer({
         visibleKeys.length < 2
         || visibleKeys.every((key, index) => key === currentKeys[index])
       ) return false
-      // Pinned projects live only on the Projects screen, but the server's
-      // atomic reorder covers every pin, so carry them after the drawer rows.
-      const hiddenProjectKeys = (queryClient.getQueryData(projectQueries.keys.all) || projects)
-        .filter(project => project.pinned_at)
-        .map(project => `project:${project.id}`)
-      const sentKeys = [...visibleKeys, ...hiddenProjectKeys]
+      // Pinned projects live only on the Projects screen and their pinned chats
+      // only inside them, but the server's atomic reorder covers every pin, so
+      // carry those after the drawer rows, in the order they have.
+      const hiddenPins = [
+        ...(queryClient.getQueryData(chatQueries.keys.all) || chats)
+          .filter(chat => chat.pinned_at && !chat.archived_at && !visibleKeys.includes(`chat:${chat.id}`))
+          .map(item => ({ kind: 'chat', item })),
+        ...(queryClient.getQueryData(projectQueries.keys.all) || projects)
+          .filter(project => project.pinned_at)
+          .map(item => ({ kind: 'project', item })),
+      ].sort(oldestPinnedFirst)
+      const sentKeys = [...visibleKeys, ...hiddenPins.map(({ kind, item }) => `${kind}:${item.id}`)]
       const items = sentKeys.map(key => {
         const sep = key.indexOf(':')
         return { kind: key.slice(0, sep), id: key.slice(sep + 1) }
@@ -1255,7 +1247,6 @@ function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
-                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1403,7 +1394,6 @@ function Drawer({
                       key={`${kind}:${item.id}`}
                       kind={kind}
                       item={item}
-                      project={item.project && projectsById.get(String(item.project.id))}
                       surface="drawer"
                       needsOwnerInput={kind === 'chat'
                         ? ownerInputSet.has(item.id)
@@ -1643,8 +1633,6 @@ function SharedMark({ people }) {
 const DrawerRow = memo(function DrawerRow({
   kind,
   item,
-  // Chat rows only: the full record of the chat's project, for its icon.
-  project,
   variant = 'row',
   surface = 'drawer',
   active,
@@ -1665,7 +1653,6 @@ const DrawerRow = memo(function DrawerRow({
   const id = item.id
   const name = kind === 'chat' ? item.title : item.name
   const label = itemDisplayName(kind, name)
-  const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
   const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
   const received = kind === 'remote-chat'
@@ -2012,7 +1999,7 @@ const DrawerRow = memo(function DrawerRow({
   }
 
   return (
-    <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
+    <div className={`drawer__row${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
       <ListRow
         ref={itemButtonRef}
         active={active}
@@ -2064,26 +2051,6 @@ const DrawerRow = memo(function DrawerRow({
           openMenuFromKey(event)
         }}
       />
-      {projectChip && (
-        // A sibling of the row button (never nested — a button inside a button is
-        // invalid). Opens the chat's owning project.
-        <button
-          type="button"
-          className="drawer__project-chip"
-          title={`Open ${projectChip.name}`}
-          aria-label={`Open project ${projectChip.name}`}
-          onClick={(event) => {
-            event.stopPropagation()
-            actions.openProject({ id: projectChip.id, name: projectChip.name })
-          }}
-        >
-          <ProjectIdentityIcon
-            project={project || projectChip}
-            size={16}
-          />
-          <span>{projectChip.name}</span>
-        </button>
-      )}
     </div>
   )
 })
