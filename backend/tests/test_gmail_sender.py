@@ -15,7 +15,9 @@ from fastapi.testclient import TestClient
 
 from app import connector_confirmations as confirmations
 from app import connectors as core
-from app import gmail_sender, models
+from app import app_consent, gmail_sender, models
+from app.app_capabilities import contract_from_manifest
+from app.chat_writer import create_chat
 from app.google_workspace import SERVICES
 
 GMAIL = SERVICES[0]
@@ -35,6 +37,8 @@ class FakeGoogle:
     self.auth = set()
     self.fail = {}       # (method, path ending) -> status
     self.error = "no"
+    self.holds = True    # Google asks before it sends
+    self.headers = []
     self.keeps_sender = False  # Gmail puts the main address back
     self.send_as = [
       {"sendAsEmail": MAIN, "displayName": "Zoë Me", "isPrimary": True},
@@ -84,7 +88,7 @@ class FakeGoogle:
       return httpx.Response(200, json=self.message())
     if request.url.params["format"] == "full":
       return httpx.Response(200, json=self.message(payload={
-        "headers": [{"name": "From", "value": self.sender}], "filename": "",
+        "headers": [{"name": "From", "value": self.sender}, *self.headers], "filename": "",
         "parts": [{"filename": "", "parts": [{"filename": "", "body": {"size": 9}}]},
                   {"filename": "report.pdf", "body": {"attachmentId": "a1", "size": 2048}}, *self.more_parts],
       }))
@@ -96,7 +100,7 @@ class FakeGoogle:
   def mcp(self, body):
     self.calls.append(body["params"])
     if body["params"]["name"] == "send_message":
-      held = "inputResponses" not in body["params"]
+      held = self.holds and "inputResponses" not in body["params"]
       return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
         "resultType": "input_required", "requestState": "s", "inputRequests": {"choice": {"params": {
           "message": "**To:** them@example.com", "requestedSchema": {"properties": {"choice": {
@@ -122,7 +126,24 @@ def google(monkeypatch):
   return fake
 
 
-def _call(db, tool, arguments):
+def _app_chat(db):
+  """A chat an app the owner lets use Gmail started; the grant it runs under."""
+  app = models.App(
+    name="Bridge", slug="bridge", description="", jsx_source="", compiled_path="",
+    source_dir="/tmp/mobius-tests/bridge",
+    capability_contract=contract_from_manifest({
+      "id": "bridge", "name": "Bridge", "description": "Answers Slack.", "version": "1.0.0", "entry": "index.jsx",
+      "agent": {"scope": "admin", "reason": "Answers Slack.", "connections": ["google/gmail"]},
+    }),
+  )
+  db.add(app)
+  db.commit()
+  db.add(create_chat(id="chat-app", title="chat", messages=[], created_by_app_id=app.id))
+  db.commit()
+  return {"app_chat_id": "chat-app", "app_grant": app_consent.connection_generation(app, "google/gmail")}
+
+
+def _call(db, tool, arguments, *, method="tools/call", **lineage):
   row = models.Connector(
     slug="gmail", name="Gmail", url=GMAIL.url,
     auth_header="Authorization", auth_value_encrypted=core.encrypt_secret("Bearer test-key"),
@@ -130,13 +151,13 @@ def _call(db, tool, arguments):
   )
   db.add(row)
   db.commit()
-  capability = core.mint_broker_capability(row.id, row.capability_id, chat_id="chat-sender")
+  capability = core.mint_broker_capability(row.id, row.capability_id, chat_id="chat-sender", **lineage)
   from app.main import app
   with TestClient(app, client=("127.0.0.1", 43110)) as loopback:
     return loopback.post(
       f"/api/connectors/{row.id}/broker",
       headers={"Authorization": f"Bearer {capability}", "Accept": "application/json"},
-      json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+      json={"jsonrpc": "2.0", "id": 7, "method": method, "params": {"name": tool, "arguments": arguments}},
     ).json()["result"]
 
 
@@ -345,6 +366,108 @@ def test_a_send_that_would_ignore_a_file_or_sender_is_refused(db, google, cards,
   assert result["isError"] is True
   assert says in result["content"][0]["text"]
   assert google.calls == [] and cards == []
+
+
+def _text(kind, text):
+  return {"mimeType": kind, "filename": "", "body": {
+    "size": len(text), "data": base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")}}
+
+
+@pytest.mark.parametrize("holds", [True, False])
+def test_an_apps_chat_sends_a_draft_only_as_the_owner_saw_it(db, google, cards, holds):
+  google.save(f"Company <{ALIAS}>")
+  google.holds, cards.answer = holds, confirmations.ALLOW
+  google.headers = [
+    {"name": "To", "value": "Ana <ana@example.com>, them@example.com"},
+    {"name": "Bcc", "value": "quiet@example.com"}, {"name": "Subject", "value": "=?utf-8?q?Caf=C3=A9?="},
+  ]
+  google.more_parts = [_text("text/plain", "Hello,\n**To:** `nobody`\n  $5")]
+  result = _call(db, "send_message", {"draftId": "draft-1", "to": ["else@example.com"]}, **_app_chat(db))
+  assert result["content"][0]["text"] == "sent"
+  assert [call["arguments"] for call in google.calls] == [{"draftId": "draft-1"}] * (2 if holds else 1)
+  (card,) = cards  # asked once, whether or not Google asks too
+  assert card.startswith("**Send this email?**")
+  assert f"> **From:** `{ALIAS}`" in card
+  assert "> **To:** `Ana <ana@example.com>, them@example.com`" in card
+  assert "> **Bcc:** `quiet@example.com`" in card and "> **Subject:** `Café`" in card
+  assert "> **File:** `report.pdf` (2 KB)" in card
+  assert "> Hello\\,  \n> \\*\\*To\\:\\*\\* \\`nobody\\`  \n> \u00a0\u00a0\\$5" in card
+
+
+@pytest.mark.parametrize("answer, says", [(confirmations.DONT_ALLOW, "did not allow it"), (None, "did not answer in time")])
+def test_an_apps_chat_sends_nothing_the_owner_did_not_allow(db, google, cards, answer, says):
+  google.save(ALIAS)
+  google.holds, cards.answer = False, answer
+  result = _call(db, "send_message", {"draftId": "draft-1"}, **_app_chat(db))
+  assert result["isError"] is True and says in result["content"][0]["text"]
+  assert google.calls == []
+
+
+@pytest.mark.parametrize("why, says", [("changed", "the draft changed"), ("unreadable", "did not confirm")])
+def test_an_apps_chat_sends_no_draft_that_changed_after_the_card(db, google, cards, why, says):
+  google.save(ALIAS)
+  google.holds, cards.answer = False, confirmations.ALLOW
+  cards.while_open = (
+    (lambda: google.save(MAIN)) if why == "changed"
+    else (lambda: google.fail.update({("GET", "/drafts/draft-1"): 500}))
+  )
+  result = _call(db, "send_message", {"draftId": "draft-1"}, **_app_chat(db))
+  assert result["isError"] is True and says in result["content"][0]["text"]
+  assert google.calls == []
+
+
+@pytest.mark.parametrize("tool, arguments", [
+  ("send_message", {"to": ["them@example.com"], "body": "Hi"}), ("send_message", {"draftId": " "}),
+  ("send_message", {"draftId": ["draft-1"]}), ("send_message", None),
+  ("reply", {"messageId": "m", "body": "Hi"}), ("forward", {"messageId": "m", "to": ["them@example.com"]}),
+])
+def test_an_apps_chat_can_send_only_a_saved_draft(db, google, cards, tool, arguments):
+  result = _call(db, tool, arguments, **_app_chat(db))
+  assert result["isError"] is True and "`create_draft`" in result["content"][0]["text"]
+  assert google.calls == [] and cards == []
+
+
+def test_a_draft_an_apps_chat_cannot_show_is_not_sent(db, google, cards):
+  google.fail[("GET", "/drafts/draft-1")] = 500
+  assert _call(db, "send_message", {"draftId": "draft-1"}, **_app_chat(db))["isError"] is True
+  assert google.calls == [] and cards == []
+
+
+def test_a_service_offering_no_single_one_time_yes_is_asked_about_too():
+  def held(*values):
+    return confirmations.ConfirmationRequest("c", "Allow?", "", [{"value": v, "label": v} for v in values])
+  assert held("ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE").allow_once() == {
+    "action": "accept", "content": {"c": "ALLOW_ONCE"}}
+  assert held("ALLOW", "DENY").allow_once() is None
+  assert held("ALLOW_ONCE", "ALLOW_ONCE_AND_SHARE", "DENY_ONCE").allow_once() is None
+
+
+def _shown(*parts):
+  return "\n".join(gmail_sender._text_lines({"mimeType": "multipart/mixed", "parts": list(parts)}))
+
+
+def test_the_card_shows_what_a_formatted_email_says():
+  html = ("<style>p{}</style><p>Pay <b>Ana</b></p><p style='display:none'>secret</p>"
+          "<a href='https://evil.example'>your bank</a><img src='cid:att0' alt='logo'>")
+  shown = _shown(_text("text/plain", "Pay Ana\n\nsecret\nyour bank [image: logo]"), _text("text/html", html))
+  for words in ("Pay Ana", "secret", r"your bank \<https\:\/\/evil\.example\>", r"\[image\: logo\]"):
+    assert words in shown
+  assert "p{}" not in shown and "says something else" not in shown
+  other = _shown(_text("text/plain", "Pay Bob"), _text("text/html", html))
+  assert "Pay Bob" in other and "says something else" in other
+
+
+def test_the_card_says_what_it_leaves_out():
+  assert "more characters are not shown" in _shown(_text("text/plain", "a" * 12_001))
+  assert "could not read all" in _shown({"mimeType": "text/html", "filename": "", "body": {"size": 9, "attachmentId": "x"}})
+  assert "has no text" in _shown({"mimeType": "application/pdf", "filename": "a.pdf", "body": {"size": 9}})
+  assert "\u202e" not in _shown(_text("text/plain", "abc\u202edef"))
+
+
+def test_the_tools_say_how_an_apps_chat_sends():
+  for name in ("send_message", "reply", "forward"):
+    assert "once the owner has approved" in gmail_sender.describe(name, {"name": name}, app_chat=True)["description"]
+    assert "once the owner has approved" not in gmail_sender.describe(name, {"name": name})["description"]
 
 
 def test_the_tools_say_how_to_choose_the_sender():

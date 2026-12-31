@@ -67,6 +67,15 @@ class ConfirmationRequest:
     value = (response.get("content") or {}).get(self.field)
     return value is not None and not value.upper().startswith(_REFUSALS)
 
+  def allow_once(self) -> dict | None:
+    """The answer that allows this one action and nothing later, for a call
+    the owner already approved; None unless exactly one option says that."""
+    once = [
+      option["value"] for option in self.options
+      if not _is_refusal(option) and "ONCE" in option["value"].upper()
+    ]
+    return {"action": "accept", "content": {self.field: once[0]}} if len(once) == 1 else None
+
 
 def parse_input_required(result: object) -> tuple[ConfirmationRequest, str] | None:
   """Read an ``input_required`` result into (request, requestState), or None."""
@@ -280,6 +289,13 @@ def _option_note(option: dict, provider: str) -> str:
   if "ALWAYS" in option["value"].upper():
     return f"{provider} remembers this choice."
   return "Just this time."
+
+
+def own_request(question: str, message: str) -> ConfirmationRequest:
+  """A confirmation Möbius asks for itself, before the service sees the call."""
+  return ConfirmationRequest(field="choice", question=question, message=message, options=[
+    {"value": "ALLOW_ONCE", "label": ALLOW}, {"value": "DENY_ONCE", "label": DONT_ALLOW},
+  ])
 
 
 async def ask_owner(

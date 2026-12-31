@@ -73,11 +73,17 @@ def _connected(db: Session, service: Any) -> bool:
   return bool(oauth is not None and oauth.access_token_encrypted)
 
 
+def _asks_before_sending(service: Any) -> bool:
+  return service.adapter is not None and service.adapter.ASKS_BEFORE_APP_SENDS
+
+
 def status(db: Session, app: models.App) -> dict[str, Any]:
   """Where each optional connection stands, for the app's own screens.
 
   ``allowed`` is the owner's answer; ``connected`` whether the owner has set
-  the connection up in Möbius at all, and ``settings_section`` where to."""
+  the connection up in Möbius at all, and ``settings_section`` where to.
+  ``asks_before_sending``: whether the owner approves each message the app's
+  agents send with it, as it is; a Möbius that does not say so may not ask."""
   granted = set(app_consent.granted_connections(app))
   connections = []
   for name in app_consent.optional_connections(app):
@@ -90,6 +96,7 @@ def status(db: Session, app: models.App) -> dict[str, Any]:
       "name": service.name,
       "allowed": name in granted,
       "connected": _connected(db, service),
+      "asks_before_sending": _asks_before_sending(service),
       "managed_in": manager.name if manager else None,
       "settings_section": manager.settings_section if manager else None,
     })
@@ -106,6 +113,11 @@ def confirm_sheet(db: Session, app_id: int, choice: ConnectionChoice) -> tuple[s
     "value": (f"{app.name}'s agents can use your {service.name} connection as you, "
               "with the permissions you gave Möbius. You can turn it off in the app."),
   }]
+  if _asks_before_sending(service):
+    facts.append({
+      "label": "Before it sends",
+      "value": "Möbius shows you each email in full and sends it only if you allow it.",
+    })
   if not _connected(db, service) and manager is not None:
     facts.append({
       "label": "Not connected yet",

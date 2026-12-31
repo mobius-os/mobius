@@ -239,7 +239,7 @@ def test_the_app_reads_where_each_stands_and_another_app_cannot(bridge):
   [gmail] = read.json()["connections"]
   assert gmail == {"connection": "google/gmail", "name": "Gmail", "allowed": False,
                    "connected": False, "managed_in": "Settings › Google",
-                   "settings_section": "google"}
+                   "settings_section": "google", "asks_before_sending": True}
   assert bridge.call("GET", "other").status_code == 403
 
 

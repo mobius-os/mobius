@@ -2174,6 +2174,15 @@ the app's permission popup, and Möbius enforces it outside the agent:
   asks the owner again. Revoking the app's access or reinstalling it forgets
   every answer. A Möbius older than this
   field refuses the manifest.
+- **Email from an app's chat waits for the owner.** With `google/gmail`, an
+  app's agents (helpers included) can send only a saved draft: `create_draft`,
+  then `send_message` with its `draftId`. Möbius shows the owner that whole
+  draft on a card in the chat and sends it only if they allow it and it has not
+  changed since; without an answer in 5 minutes nothing is sent. `reply`,
+  `forward` and an email written straight into `send_message` are refused.
+  `GET /api/apps/<id>/connections` says so with `asks_before_sending: true`; an
+  app that promises this approval must keep email off where the field is
+  missing (an older Möbius).
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.

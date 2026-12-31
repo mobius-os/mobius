@@ -806,7 +806,7 @@ def _granted_tool_views(
     if (takes := service.files.get(name)) is not None:
       tool = connection_files.describe(tool, takes)
     if service.adapter is not None:
-      tool = service.adapter.describe(name, tool)
+      tool = service.adapter.describe(name, tool, app_chat=_from_app_chat(snapshot))
     if service.allows_tool(name, snapshot.granted_scopes):
       views.append((tool, None))
     elif (permission := service.permission_for(name)) is not None:
@@ -815,6 +815,12 @@ def _granted_tool_views(
         f"Calling it asks the owner to grant it on {manager.connection}'s consent screen, then runs."
       )))
   return views
+
+
+def _from_app_chat(snapshot: _BrokerSnapshot) -> bool:
+  """Whether an app started the chat this credential belongs to, or the chat
+  whose helper holds it (``connectors.build_turn_plan``)."""
+  return "app_chat_id" in (snapshot.lineage or {})
 
 
 def _with_note(tool: dict, note: str | None) -> dict:
@@ -1162,6 +1168,20 @@ async def _broker_managed_exchange(
     )
 
 
+async def _after_owner(connector_id: int, snapshot: _BrokerSnapshot, echoes):
+  """The connection once the owner answered. They may have disconnected it
+  while deciding, and the access token may have aged past its refresh margin:
+  both are checked again before the call goes out."""
+  if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
+    raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
+  previous_secret = snapshot.secret
+  with SessionLocal() as db:
+    snapshot = await _attach_oauth_token(db, connector_id, snapshot)
+  if snapshot.secret != previous_secret:
+    echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+  return snapshot, echoes
+
+
 async def _managed_call(
   request: Request,
   connector_id: int,
@@ -1217,11 +1237,29 @@ async def _managed_call(
     try:
       prepared = await service.adapter.prepare(
         tool, message["params"].get("arguments"), _service_headers(snapshot),
+        app_chat=_from_app_chat(snapshot),
       )
     except connection_managers.CallRefused as exc:
       return _tool_error(original_id, f"{exc} Nothing was sent; {tool} did not run.")
     if "arguments" in message["params"]:
       message["params"] = {**message["params"], "arguments": prepared.arguments}
+  approved = False  # by the owner, on the card Möbius asks itself
+  if prepared.ask:
+    own_request = confirmations.own_request(prepared.ask, prepared.card)
+    answer = await confirmations.ask_owner(
+      own_request, chat_id=chat_id, service=snapshot.name or "This connection", provider="Möbius",
+    )
+    if not own_request.allowed_by(answer):
+      return _tool_error(original_id, (
+        "The owner did not answer in time." if answer["action"] == "cancel" else "The owner did not allow it."
+      ) + f" Nothing was sent; {tool} did not run.")
+    approved = waited = True
+    snapshot, echoes = await _after_owner(connector_id, snapshot, echoes)
+    try:
+      if prepared.recheck is not None:
+        await prepared.recheck(_service_headers(snapshot))
+    except connection_managers.CallRefused as exc:
+      return _tool_error(original_id, f"{exc} Nothing was sent.")
   for round_number in range(confirmations.MAX_CONFIRMATION_ROUNDS + 1):
     # After any wait on the owner, the call goes out only if its turn is
     # still the chat's live one, checked last, just before it is sent.
@@ -1263,23 +1301,20 @@ async def _managed_call(
         headers=headers,
       )
     held_request, state = held
-    answer = await confirmations.ask_owner(
-      held_request,
-      chat_id=chat_id,
-      service=snapshot.name or "This connection",
-      provider=manager.connection,
-      details=connection_files.owner_summary(files) + prepared.card,
-    )
+    # The owner already approved this exact call: the service's own question
+    # about it is answered for this one time, not asked again.
+    answer = held_request.allow_once() if approved else None
+    approved = False
+    if answer is None:
+      answer = await confirmations.ask_owner(
+        held_request,
+        chat_id=chat_id,
+        service=snapshot.name or "This connection",
+        provider=manager.connection,
+        details=connection_files.owner_summary(files) + prepared.card,
+      )
     waited = True
-    # The owner may have disconnected while deciding, and the access token may
-    # have aged past its refresh margin: recheck both before replaying.
-    if not await asyncio.to_thread(_broker_lineage_active, connector_id, snapshot):
-      raise HTTPException(status_code=401, detail="MCP broker capability rejected.")
-    previous_secret = snapshot.secret
-    with SessionLocal() as db:
-      snapshot = await _attach_oauth_token(db, connector_id, snapshot)
-    if snapshot.secret != previous_secret:
-      echoes = await asyncio.to_thread(_broker_secret_echoes, snapshot)
+    snapshot, echoes = await _after_owner(connector_id, snapshot, echoes)
     if prepared.recheck is not None and held_request.allowed_by(answer):
       try:
         await prepared.recheck(_service_headers(snapshot))
