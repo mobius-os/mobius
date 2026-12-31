@@ -72,7 +72,10 @@ def test_invisible_characters_are_taken_out_of_a_name(client, auth, db):
 
 
 # Each shows nothing, and none is a control or format character.
-BLANKS = ["\u034f", "\u115f", "\u17b4", "\u180b", "\u2800", "\u3164", "\uffa0", "\ufe0f", "\U000e0100"]
+BLANKS = [
+  "\u034f", "\u115f", "\u17b4", "\u180b", "\u2065", "\u2800", "\u3164", "\uffa0", "\ufe0f", "\ufff0", "\ufff8",
+  "\U000e0100",
+]
 
 
 @pytest.mark.parametrize("blank", BLANKS, ids=lambda blank: f"U+{ord(blank):04X}")
