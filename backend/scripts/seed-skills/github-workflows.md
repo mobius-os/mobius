@@ -406,8 +406,10 @@ the card first, always. Once it was shown, the owner may answer in their own
 words instead of ticking ("yes, update the PR on GitHub"), on the card or in a
 later message here: cite those words as below (`request_id` for the card, `cid`
 for a message) and apply. A message from before the card was shown, or about a
-version that changed since, is refused. With follow-ups on, only the card's tick
-publishes, as for `follow`, and a conversation an app created cannot ask.
+version that changed since, is refused. With follow-ups on, or for `ready`, only
+the card's tick approves it, and a conversation an app created cannot ask. When
+the owner already said in words to open a draft for review, use the `ready`
+action below instead: it takes their words, with the conditions the server checks.
 
 A merged-parent successor is not offered: the owner sends it with Update PR in
 Contribute. Assigning someone to a pull request is not offered to agents either:
@@ -421,8 +423,8 @@ a review held back because the PR moved: it saves the proposal, worded for the
 version it covered, and sends nothing; then ask once with that proposal's
 `verdict` card. Only their cards approve them.
 
-A conversation an app created (its chat has `created_by_app_id`) can only
-publish, ask for a review or merge (`publish`, `request-review`,
+A conversation an app created (its chat has `created_by_app_id`) can only open
+or update a pull request, ask for a review or merge (`publish`, `request-review`,
 `request-reviewers`, `merge`), and only on the owner's yes from their own
 signed-in Möbius: their tick on that card there, or a message they typed there.
 The app may show that chat in its own frame, where an answer does not prove the

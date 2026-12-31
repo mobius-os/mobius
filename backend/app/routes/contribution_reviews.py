@@ -2001,19 +2001,28 @@ class ChatStatusIntent(BaseModel):
 
   @property
   def allows(self) -> str:
-    """The action whose approval rules apply. Opening a pull request with follow-ups on also starts following."""
+    """The action whose approval rules apply. Opening a pull request with follow-ups on also starts following, and
+    publishing a draft as ready is ``ready``."""
     if self.action == "publish":
       publication = ChatPublish.model_validate(self.payload)
       if publication.operation == "submit" and publication.autopilot:
         return "follow"
+      if publication.operation == "ready":
+        return "ready"
     return self.action
+
+  @property
+  def tick_only(self) -> bool:
+    """Whether only the tick on its own card approves it, as for a publication that is also another action."""
+    return self.allows in CARD_ONLY_ACTIONS or (self.action == "publish" and self.allows != "publish")
 
   @model_validator(mode="after")
   def card_only(self):
     # A review or a response goes out in the owner's name in words only its card quotes, so only their tick on it
     # sends one.
-    if self.allows in CARD_ONLY_ACTIONS and self.owner_message is not None:
-      what = {"verdict": "verdict is submitted", "publish": "publish with follow-ups on is approved"}.get(
+    if self.tick_only and self.owner_message is not None:
+      what = {"verdict": "verdict is submitted",
+              "publish": "publish with follow-ups on, or of a draft as ready, is approved"}.get(
         self.action, f"{self.action} is approved")
       raise ValueError(f"a {what} "
                        "only on its own card: ask without owner_message")
@@ -2025,10 +2034,11 @@ class ChatStatusIntent(BaseModel):
     return self
 
 
-# What a conversation an app created may ask for: a pull request published, sent for review or merged.
+# What a conversation an app created may ask for: a pull request opened, updated, sent for review or merged.
 APP_CHAT_ACTIONS = frozenset({"merge", "publish", "request-review", "request-reviewers"})
-APP_CHAT_REFUSED = ("An app created this conversation, so it can publish a pull request, ask for its review or merge "
-                    "it, but do nothing else here. Use an ordinary chat or Contribute. Nothing was sent.")
+APP_CHAT_REFUSED = ("An app created this conversation, so it can open a pull request with follow-ups off, update one, "
+                    "ask for its review or merge it, but do nothing else here. Use an ordinary chat or Contribute. "
+                    "Nothing was sent.")
 
 
 def _chat_status_actor(db, principal, action: str):
@@ -2509,7 +2519,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         normalized["links"] = sheet["links"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
-      normalized["tick_only"] = intent.allows in CARD_ONLY_ACTIONS
+      normalized["tick_only"] = intent.tick_only
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
       claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
                          run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])

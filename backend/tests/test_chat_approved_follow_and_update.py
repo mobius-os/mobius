@@ -7,6 +7,7 @@ publish card mints the one chat_publish grant its route accepts from that
 conversation (a send, a Ready or an update), in place of the owner's own press.
 """
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -435,8 +436,8 @@ def test_words_open_a_pull_request_with_follow_ups_off(unsent):
 
 @pytest.mark.parametrize("payload, allows", [
   ({"operation": "submit", "autopilot": "true"}, "follow"), ({"operation": "submit", "autopilot": "false"}, "publish"),
-  ({"operation": "update_existing", "autopilot": True}, "publish"), ({"operation": "ready", "autopilot": True}, "publish")])
-def test_only_opening_a_pull_request_with_follow_ups_on_starts_following(payload, allows):
+  ({"operation": "update_existing", "autopilot": True}, "publish"), ({"operation": "ready", "autopilot": True}, "ready")])
+def test_a_publication_that_is_also_another_action_takes_its_rules(payload, allows):
   assert routes.ChatStatusIntent(action="publish", payload={"record_id": "rec1", "head_sha": NEXT, **payload}).allows == allows
 
 
@@ -446,6 +447,48 @@ def test_an_app_created_conversation_opens_a_pull_request_only_with_follow_ups_o
   db.commit()
   assert refused(ask, db, principal, new_pull_request(record, autopilot=True)) == 403
   assert ask(db, principal, new_pull_request(record))["state"] == "waiting_for_owner"
+
+
+@pytest.fixture
+def draft(follow, monkeypatch):
+  """A pull request Contribute sent that is still a draft."""
+  from app import github_contributions as contributions
+  db, principal, record, _live = follow
+  _write(1, {**record, "status": "draft"})
+  connect()
+  monkeypatch.setattr(contributions, "_personal_ready_target",
+                      lambda _record: SimpleNamespace(repo=NAME, number=NUMBER, head_sha=HEAD))
+  return db, principal, routes.ChatStatusIntent(action="publish", payload={
+    "record_id": "rec1", "operation": "ready", "head_sha": HEAD})
+
+
+def test_only_the_tick_opens_a_draft_for_review_through_its_publish_card(draft):
+  """The ``ready`` action takes the owner's words, with conditions this card does not check."""
+  db, principal, intent = draft
+  card_id = ask(db, principal, intent)["approval_id"]
+  card = db.get(models.OwnerInputRequest, card_id).spec_json
+  assert (card["prompt"], requests.typed_words_route(card)) == (f"Open {NAME}#{NUMBER} for review", "tick")
+  show(db, principal.chat_id)
+  say(db, principal.chat_id, principal.owner.id, "yes, open it for review")
+  with pytest.raises(ValueError, match="only on its own card"):
+    with_citation(intent, principal.chat_id)
+  answer(db, card_id)
+  granted = apply(db, principal, card_id, intent)
+  assert (granted["route"], granted["request"]) == (
+    "/api/github/contributions/1/rec1/ready", {"expected_head_sha": HEAD})
+
+
+def test_an_app_created_conversation_cannot_open_a_draft_for_review_by_publishing(draft):
+  db, principal, intent = draft
+  card_id = ask(db, principal, intent)["approval_id"]
+  answer(db, card_id)
+  db.get(models.Chat, principal.chat_id).created_by_app_id = 1
+  db.commit()
+  for attempt in (lambda: ask(db, principal, intent), lambda: apply(db, principal, card_id, intent)):
+    with pytest.raises(HTTPException) as caught:
+      attempt()
+    assert (caught.value.status_code, caught.value.detail) == (403, routes.APP_CHAT_REFUSED)
+  assert db.query(models.OwnerGrant).count() == 0
 
 
 def test_the_publish_grant_is_spent_only_while_the_cards_account_is_connected(update):
