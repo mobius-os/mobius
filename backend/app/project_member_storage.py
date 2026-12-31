@@ -1,8 +1,8 @@
 """The room a shared project's members are given on the owner's disk.
 
 Members (the people the owner shares a project with, and their own
-assistants) write onto her Möbius's disk. Two limits hold what they add; the
-owner and her agents are held to neither:
+assistants) write onto her Möbius's disk. These limits hold what they add; the
+owner and her agents are held to none:
 
 - ``MEMBER_DISK_RESERVE_BYTES``: nothing a member adds may leave the data
   volume with less than this free above its critical line, where every new
@@ -18,6 +18,9 @@ owner and her agents are held to neither:
 - ``MEMBER_VERSIONS_MAX_BYTES``: the versions members' changes have kept
   outside one project while the store may still hold them
   (``project_versions.UNREFERENCED_GRACE_S``).
+- ``MEMBER_PROJECT_MAX_FOLDERS``: how many folders a project may hold, whoever
+  made them, for a member to make another (``require_folder_room``). A folder
+  has no size to count, yet takes room and slows every listing and search.
 
 What members added is counted per file, beside the project's other private
 state (``project_knowledge.state_dir``), outside the tree members can edit.
@@ -80,6 +83,7 @@ log = logging.getLogger(__name__)
 MEMBER_DISK_RESERVE_BYTES = 256 * MIB
 MEMBER_PROJECT_MAX_BYTES = 1 * GIB
 MEMBER_VERSIONS_MAX_BYTES = 1 * GIB
+MEMBER_PROJECT_MAX_FOLDERS = 20_000
 _COUNTS_FILE = "member-bytes.json"
 # The versions members' changes kept, as ``[[kept at, bytes], ...]``.
 _VERSIONS_FILE = "member-versions.json"
@@ -161,6 +165,25 @@ def reserved(actor_key: str, needed: int, *, removes: bool = False) -> Iterator[
   finally:
     with _reserving:
       _reserved -= needed
+
+
+def require_folder_room(root: Path, actor_key: str, new: int) -> None:
+  """Refuse (``StorageRefused``) a member's change that would make ``new``
+  folders in a project that then holds more than
+  ``MEMBER_PROJECT_MAX_FOLDERS``. Counted as the project stands, under its
+  source lock, so removing folders always makes room. Walks the project's
+  folders: call it off the event loop."""
+  if not actor_key.startswith("member:") or new <= 0:
+    return
+  held = new
+  for _folder, inside, _files in os.walk(root):
+    held += len(inside)
+    if held > MEMBER_PROJECT_MAX_FOLDERS:
+      raise StorageRefused(
+        "project_storage_limit",
+        f"This project can’t hold more than {MEMBER_PROJECT_MAX_FOLDERS:,} folders while collaborators add to it. "
+        "Remove folders you no longer need, or ask the project owner to make room.",
+      )
 
 
 def _counts_path(project_id: str) -> Path:
@@ -371,7 +394,8 @@ def _counted(project_id: str, root: Path, actor_key: str, landing: project_write
   (``Landing.volume_bytes``, the large originals it copies included), with
   the counts, would leave less than the reserve free (``reserved``), or
   when what it leaves in the version store would take what members kept
-  there this week past ``MEMBER_VERSIONS_MAX_BYTES`` (``_admitted``). A
+  there this week past ``MEMBER_VERSIONS_MAX_BYTES`` (``_admitted``), or for
+  the folders it makes (``require_folder_room``). A
   removal always passes both limits, so members can make room, and past the
   first so does an edit that adds nothing.
 
@@ -390,6 +414,7 @@ def _counted(project_id: str, root: Path, actor_key: str, landing: project_write
   files stood before."""
   by_member = actor_key.startswith("member:")
   writes = landing.writes
+  require_folder_room(root, actor_key, len(landing.folders))
   stored = _stored(project_id)
   before = _as_files_stand(root, stored)
   after = _counts_after(root, actor_key, landing.made(), before)
