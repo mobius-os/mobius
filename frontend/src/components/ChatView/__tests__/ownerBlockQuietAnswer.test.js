@@ -57,6 +57,32 @@ for (const [kind, device, viewport, mobile] of [
   })
 }
 
+for (const [device, viewport, mobile] of SIZES) {
+  test(`a message queued before a restart that needs Resume leaves the open question until the turn resumes (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '&onlyPublish=1&parked=restart&manual=1', async page => {
+      await page.waitForFunction(() => document.body.textContent.includes('Also check the links.'))
+      await settled(page)
+      assert.equal(await live(page).count(), 1)
+      await shot(page, `restart-queued-${device}.png`)
+      await page.evaluate(() => window.turn.start())
+      await live(page).waitFor({ state: 'detached' })
+    })
+  })
+}
+
+test('a message queued before a restart that continues by itself keeps the open question aside (desktop)', { skip }, async () => {
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
+  try {
+    const page = await context.newPage()
+    await page.goto(`${shell.origin}/shell/?chat=quiet&onlyPublish=1&parked=restart`)
+    await page.waitForSelector('.chat__scroll:not([aria-hidden="true"])')
+    // The one chat read brings the queued message and the open question.
+    await page.waitForFunction(() => document.body.textContent.includes('Also check the links.'))
+    await settled(page)
+    assert.equal(await live(page).count(), 0)
+  } finally { await context.close() }
+})
+
 test('after a run failed before replying the block ends the conversation, below the owner\'s message (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&failedStart=1', async page => {
     assert.equal(await live(page).count(), 1)
