@@ -116,7 +116,7 @@ def confirm_sheet(db: Session, app_id: int, choice: ConnectionChoice) -> tuple[s
   if _asks_before_sending(service):
     facts.append({
       "label": "Before it sends",
-      "value": "Möbius shows you each email in full and sends it only if you allow it.",
+      "value": "Möbius shows you each email, says when to check something in Gmail, and sends it only if you allow it.",
     })
   if not _connected(db, service) and manager is not None:
     facts.append({

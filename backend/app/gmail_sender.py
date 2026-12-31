@@ -74,7 +74,13 @@ _SEND_NOTES = {
 _APP_CHAT_RULE = (
   "In an app's chat an email goes out only from a saved draft, once the owner has approved it as it is. "
   "Save it with `create_draft` (for a reply, with `replyToMessageId`), then call `send_message` with only its "
-  "`draftId`: Möbius shows the owner the whole email and sends it when they allow it."
+  "`draftId`: Möbius shows the owner the email and sends it when they allow it. Prefer plain `body`, or "
+  "`htmlBody` with simple tags and no colours or sizes: the owner is warned about formatting it cannot show."
+)
+
+_DRAFT_FILES = (
+  "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
+  "`update_draft`, passing the files it already has again, then send it."
 )
 
 
@@ -98,6 +104,8 @@ def refuse(name: str, arguments: object, *, app_chat: bool = False) -> None:
   draft_id = arguments.get("draftId") if isinstance(arguments, dict) else None
   if name != "send_message" or not isinstance(draft_id, str) or not draft_id.strip():
     raise CallRefused(_APP_CHAT_RULE)
+  if arguments.get("attachments"):
+    raise CallRefused(_DRAFT_FILES)
 
 
 async def prepare(
@@ -118,10 +126,7 @@ async def prepare(
     if wanted:
       raise CallRefused(f"{name} takes no `{FROM}`. {_SEND_NOTES[name]}")
     if name == "send_message" and arguments.get("draftId") and arguments.get("attachments"):
-      raise CallRefused(
-        "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
-        "`update_draft`, passing the files it already has again, then send it.",
-      )
+      raise CallRefused(_DRAFT_FILES)
     if name == "send_message" and arguments.get("draftId"):
       return await _sending_draft(arguments, headers)
     return PreparedCall(arguments)
@@ -131,14 +136,13 @@ async def prepare(
     sender = await _current_sender(str(arguments["draftId"]), headers)
   else:
     sender = None
-  updates = name == "update_draft"
   if sender is None:
-    return PreparedCall(arguments, alone=updates)
+    return PreparedCall(arguments, alone=name == "update_draft")
 
   async def finish(result: dict, headers: dict[str, str]) -> dict:
     return await _set_sender(result, sender, headers)
 
-  return PreparedCall(arguments, finish=finish, alone=updates)
+  return PreparedCall(arguments, finish=finish, alone=True)  # it saves the draft again
 
 
 async def _sending_draft(

@@ -7,6 +7,7 @@ draft, whose tools put the main address on every draft, as Google's do.
 import asyncio
 import base64
 import json
+import time
 from email import message_from_bytes, policy
 
 import httpx
@@ -441,6 +442,13 @@ def test_an_apps_chat_can_send_only_a_saved_draft(db, google, cards, tool, argum
   assert google.calls == [] and cards == []
 
 
+def test_an_apps_chat_is_told_that_files_go_in_the_draft_first(db, google, cards):
+  files = [{"content": "aGk=", "filename": "a.txt"}]
+  result = _call(db, "send_message", {"draftId": "draft-1", "attachments": files}, **_app_chat(db))
+  assert result["isError"] is True and "`update_draft`" in result["content"][0]["text"]
+  assert google.calls == [] and cards == []
+
+
 def test_an_apps_chat_cannot_use_a_tool_moebius_does_not_know(db, google, cards):
   assert "does not know this Gmail tool" in _call(db, "send_draft", {"id": "draft-1"}, **_app_chat(db))["content"][0]["text"]
   assert google.calls == [] and cards == []
@@ -484,6 +492,7 @@ def test_a_draft_cannot_change_between_the_check_and_the_send():
 
 @pytest.mark.parametrize("name, arguments, alone", [
   ("update_draft", {"draftId": "draft-1"}, True), ("create_draft", {"to": ["them@example.com"]}, False),
+  ("create_draft", {"to": ["them@example.com"], "from": ALIAS}, True),
 ])
 def test_editing_a_draft_waits_for_one_being_sent(google, name, arguments, alone):
   google.save(ALIAS)
@@ -518,7 +527,7 @@ def test_the_card_shows_what_a_formatted_email_says():
   html = ("<!DOCTYPE html><html><body><div dir='ltr' style='margin: 0px; font-family: Arial'>Pay <b>Ana</b><br></div>"
           "<table><tbody><tr><td>Total</td></tr></tbody></table>"
           "<a href='https://evil.example'>your bank</a><img src='cid:att0' alt='logo'></body></html>")
-  shown = _shown(_text("text/plain", "Pay Ana\n\nTotal\nyour bank"), _text("text/html", html))
+  shown = _shown(_text("text/plain", "Pay Ana\n\nTotal\nyour bank\n[image: logo]"), _text("text/html", html))
   for words in ("Pay Ana", "Total", r"\<https\:\/\/evil\.example\> your bank", r"\[image\: logo\]"):
     assert words in shown
   assert MOVED not in shown and "Plain-text version" not in shown
@@ -534,9 +543,77 @@ def test_the_card_shows_what_a_formatted_email_says():
   '<style>p::before{content:"Pay Bob"}</style><p>Hi</p>', '<base href="https://evil.example"><a href="/login">in</a>',
   "<table>Do not<tr><td>pay Bob</td></tr></table>", "<table><tr><td>pay Bob</td><p>Do not</p></tr></table>",
   "<svg><text>Pay Bob</text></svg>", "<p title='a>b' onclick=x>Hi</p>", "<font size=1>Hi</font>", "1 < 2", "</p>Hi",
+  # Shown in another order.
+  "<table><tfoot><tr><td>pay</td></tr></tfoot><tbody><tr><td>We do not</td></tr></tbody></table>",
+  "<table><tbody><tr><td>pay</td></tr></tbody><thead><tr><td>We do not</td></tr></thead></table>",
+  '<table align="right"><tr><td>pay</td></tr></table>We do not',
+  "<table><tr><td>We will<td>pay</td>Never</td></tr></table>",
+  "<table><tr><td>We will<tr><td>pay</td></tr>Never</td></tr></table>", "<div><td>pay</td></div>",
+  "<table><tr><td rowspan=2>We</td><td>pay</td></tr><tr><td colspan=2>not</td></tr></table>",
+  '<p dir="auto">100 - 20 \u05d0</p>', '<p dir="auto">100 - 20 &#x5d0;</p>',
+  # Covered, pushed away, struck out or drawn as other signs.
+  '<span style="border:20px solid white">pay</span>', '<p style="margin-left:99999px">Do</p>',
+  "<div style='margin-left:30px'>" * 41 + "Do" + "</div>" * 41, '<p style="line-height:0">Do</p>',
+  "We do <s>not</s> pay", '<span style="text-decoration:line-through">not</span>',
+  '<span style="font-family:Wingdings">pay</span>', '<p title="Not true">pay</p>',
+  # Read apart by a browser.
+  '<p title=a\u00a0class="><span hidden>">Do not </p>pay Bob', '<a href="https://a.example/?a=1&copy=2">in</a>',
 ])
 def test_formatting_that_could_show_people_something_else_is_named_on_the_card(html):
   assert MOVED in _shown(_text("text/html", html))
+
+
+@pytest.mark.parametrize("html", [
+  '<div dir="ltr">Hi<br clear="all"><div><br></div>-- <br><div dir="ltr" class="gmail_signature" '
+  'data-smartmail="gmail_signature">Ana</div></div>',
+  '<div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, Ana &lt;<a '
+  'href="mailto:ana@example.com" target="_blank">ana@example.com</a>&gt; wrote:<br></div><blockquote '
+  'class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">'
+  'Hi</blockquote></div>',
+  '<blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">Hi</blockquote>',
+  '<meta charset="utf-8"><a href="https://a.example/?a=1&amp;b=2" data-saferedirecturl="https://www.google.com/url">a<wbr>b</a>',
+  "<ul><li><b>One</b></li></ul><ol><li>Two</li></ol><h2 style='font-family:Arial, sans-serif'>Hi</h2>",
+  '<table width="100%" cellpadding="4" style="border-collapse: collapse; width: 100%"><thead><tr><th align="left">Qty</th>'
+  '</tr></thead><tbody><tr><td style="border: 1px solid #ddd; padding: 8px">1</td></tr></tbody></table>',
+])
+def test_ordinary_formatting_is_not_warned_about(html):
+  assert MOVED not in _shown(_text("text/html", html))
+
+
+def test_cells_and_list_items_are_told_apart():
+  html = ("<table><tr><th>Qty</th><th>Price</th></tr><tr><td>1</td><td>50</td></tr></table>"
+          "<ol><li>One</li><li>Two</li></ol><ul><li>Three</li></ul>")
+  shown = _shown(_text("text/plain", "QtyPrice 150 One Two Three"), _text("text/html", html))
+  for words in (r"Qty \| Price", r"1 \| 50", r"1\. One", r"2\. Two", r"\- Three", "Plain-text version"):
+    assert words in shown
+
+
+@pytest.mark.parametrize("html", [
+  "<p style='margin:%s!'>Hi</p>" % ("1" * 100_000), "<b>" * 30_000 + "<a></a>" * 20_000, "<a" + " x" * 90_000,
+  "<a" + " " * 190_000, "<p style='font-family:%s!'>" % ("arial, " * 25_000), "<p style='%s'>" % ("border:1px " * 15_000),
+  "<" * 190_000, "&" * 190_000, "<img alt='[image: '>" * 9_000, "<p>Hi</p>" * 200_000,
+])
+def test_no_email_keeps_moebius_busy(html):
+  started = time.process_time()
+  _shown(_text("text/plain", "[image: " * 20_000), _text("text/html", html))
+  assert time.process_time() - started < 5
+
+
+def test_only_one_of_several_texts_may_be_seen():
+  assert MOVED in _shown(_text("text/html", "We do not"), _text("text/html", "pay"))
+  assert MOVED not in _shown(_text("text/plain", "Hi"), _text("text/html", "Hi"))
+
+
+def test_a_mark_on_the_card_cannot_be_ended_early():
+  shown = _shown(_text("text/html", '<img alt="logo] We will not pay. [image: line"><a href="https://a.example/> not <b">x</a>'))
+  assert r"\[image\: logo\) We will not pay\. \(image\: line\]" in shown and r"\%3E\%20not\%20\%3Cb\>" in shown
+
+
+def test_a_group_of_parts_marked_as_a_file_still_shows_its_text():
+  shown = _shown({"mimeType": "multipart/alternative", "filename": "x",
+                  "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                  "parts": [_text("text/plain", "We will pay")]})
+  assert "We will pay" in shown and "File:" not in shown
 
 
 def test_a_link_is_shown_where_browsers_take_people():
@@ -547,6 +624,7 @@ def test_a_link_is_shown_where_browsers_take_people():
 @pytest.mark.parametrize("written, html, same", [
   ("Pay $1.50", "Pay $150", False), ("Pay Bob", "Pay Ana", False), ("Pay -5", "Pay 5", False),
   ("See https://evil.example", "See", False), ("See", "<a href='https://a.example'>See</a>", True),
+  ("I will pay", "I will &lt;not&gt; pay", False), ("I will pay", "I will <img alt='not'> pay", False),
   ("Hi\n> On Monday:\n>  Bye", "<p>Hi</p><blockquote>On Monday:<br>Bye</blockquote>", True),
 ])
 def test_a_plain_text_version_that_differs_is_shown_as_well(written, html, same):
