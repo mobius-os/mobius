@@ -218,12 +218,12 @@ def test_someone_elses_or_a_closed_pull_request_is_refused_at_ask_naming_it(gith
 
 
 def test_a_conversation_an_app_created_has_no_set_card(github, client, owner_token):
-  """An app can show that conversation in its own frame, so only its merge has its own proof of the owner's hand."""
+  """An app can show that conversation in its own frame, and a set card has no proof there of the owner's hand."""
   app_id, _token = _app_token(client, owner_token)
   card_id = approved(github, 17)
   github.db.query(models.Chat).filter_by(id=github.chat.id).update({"created_by_app_id": app_id})
   github.db.commit()
-  assert ask_card(github, 18, status=403) == routes.APP_CHAT_ONLY_MERGES
+  assert ask_card(github, 18, status=403) == routes.APP_CHAT_REFUSED
   assert step(github, "request-review", 17, card_id, extra={"reviewers": ["sam"]}).status_code == 403
 
 

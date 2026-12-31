@@ -294,7 +294,7 @@ def shown_whole(spec: dict[str, Any]) -> bool:
 def typed_words_route(spec: dict[str, Any]) -> str:
   """What the owner's words typed on an approval can do: "settle" it, be
   "cite"d for its guarded GitHub action, or nothing until they "tick" it (an
-  installed app's approval, words sent in the owner's name, or a set card,
+  installed app's approval, a review or reply sent in the owner's name, or a set card,
   whose ticks say which pull requests it covers). A platform card saved before
   ``tick_only`` was recorded on each of them may be any of these."""
   if spec.get("app_approval") or spec.get("pull_set") or spec.get("tick_only", bool(spec.get("platform_status"))):
@@ -1826,7 +1826,8 @@ def set_muted(db: Session, chat_id: str, shown: list[tuple[str, int]], muted: bo
         or row.shown_revision is None or row.revision != revision
         or is_muted(row) == muted):
       continue
-    row.muted_revision = row.revision if muted else None
+    # Timed like a show: words typed before this choice no longer answer the request.
+    row.muted_revision, row.updated_at = (row.revision if muted else None), now_naive_utc()
     changed = True
   return changed
 
@@ -2396,7 +2397,8 @@ def stage_shown(
       continue
     if row.shown_revision is None and kind in (QUESTION, APPROVAL):
       _stage_decision_shown(db, chat, row)
-    row.shown_revision = row.revision
+    # The time tells a message typed about what was shown from an earlier one (contribution_reviews._answers_shown_card).
+    row.shown_revision, row.updated_at = row.revision, now_naive_utc()
     # A reword the owner muted before this turn end (they saw it at once,
     # engaged in the block) is stamped quietly: never pushed.
     if not is_muted(row):
