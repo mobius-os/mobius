@@ -159,10 +159,11 @@ def _renewals(peers):
   return [path for _method, path in peers["calls"] if path.endswith("/member-access/renew")]
 
 
-def test_access_is_renewed_shortly_before_it_runs_out(client, auth, db, peers, joined):
+@pytest.mark.parametrize("left", [timedelta(days=28, hours=23), timedelta(days=2)])
+def test_access_a_day_old_is_renewed_so_weeks_offline_never_end_it(client, auth, db, peers, joined, left):
   asyncio.run(remote_project_access.renew_due())
   assert _renewals(peers) == []  # a fresh token is left alone
-  _expire_in(db, joined["invite"], timedelta(days=2))
+  _expire_in(db, joined["invite"], left)
   asyncio.run(remote_project_access.renew_due())
   assert len(_renewals(peers)) == 1
   db.expire_all()
@@ -171,6 +172,8 @@ def test_access_is_renewed_shortly_before_it_runs_out(client, auth, db, peers, j
   new = _token(db, joined["invite"])
   assert new
   assert client.get(f"/api/projects/{joined['project']}", headers={"Authorization": f"Bearer {new}"}).status_code == 200
+  asyncio.run(remote_project_access.renew_due())
+  assert len(_renewals(peers)) == 1  # not again until that one is a day old
 
 
 def test_an_expired_or_refused_renewal_leaves_access_as_it_was(client, auth, db, peers, joined):
