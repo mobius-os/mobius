@@ -2178,8 +2178,11 @@ the app's permission popup, and Möbius enforces it outside the agent:
   app's agents (helpers included) can send only a saved draft: `create_draft`,
   then `send_message` with its `draftId`. Möbius shows the owner that
   draft on a card in the chat, says when something must be checked in Gmail, and
-  sends it only if they allow it and it has not changed since; without an answer in 5 minutes nothing is sent. `reply`,
-  `forward` and an email written straight into `send_message` are refused.
+  sends it only if they allow it and it has not changed since; without an answer
+  in 5 minutes nothing is sent. The owner answers in their own Möbius: the card
+  refuses an answer from the app or from the chat embedded in it, so link to
+  the chat. `reply`, `forward` and an email written straight into
+  `send_message` are refused.
   `GET /api/apps/<id>/connections` says so with `asks_before_sending: true`; an
   app that promises this approval must keep email off where the field is
   missing (an older Möbius). This holds for the chat's own Gmail tools; an

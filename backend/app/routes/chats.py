@@ -33,6 +33,7 @@ from app import (
   chat_archive,
   chat_failure_activity,
   chat_search,
+  connector_confirmations,
   drawer_pins,
   guest_responses,
   models,
@@ -5074,6 +5075,10 @@ async def save_question_answers(
 
   require_chat_embed_operation(principal, "chat:send")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  # The card named and the one waiting: an answer may name no card.
+  named, waiting = questions.saved_question(chat, body.question_id), questions.get(chat_id)
+  connector_confirmations.refuse_answer(chat, principal, (named or {}).get("questions"))
+  connector_confirmations.refuse_answer(chat, principal, waiting and waiting.questions)
   if not is_owner_input_principal(principal):
     if not body.question_id:
       raise HTTPException(

@@ -14,9 +14,11 @@ the chat whose agent made the call (``question_bridge.park_question``): the
 card sits in the conversation, stays with its answer, and puts the chat in its
 "waiting for you" state. The card is marked owner-only (``OWNER_ONLY``), so
 the shell draws it as an approval (its label and look are the shell's) and
-the chat route refuses an agent's answer: an agent can never approve its own
-held action or grant itself a permission. An unanswered card is closed as
-expired after a bounded wait, which the service then sees as a cancellation.
+the chat routes refuse an agent's answer: an agent can never approve its own
+held action or grant itself a permission. In a chat an app created they also
+refuse the app's own view of it (``refuse_answer``). An unanswered card is
+closed as expired after a bounded wait, which the service then sees as a
+cancellation.
 A permission card also names a sign-in (``SIGN_IN``) that only direct owner
 input may open, from the click that allows it.
 """
@@ -167,6 +169,29 @@ def owner_only_card(card: dict | None) -> bool:
     isinstance(question, dict) and question.get(OWNER_ONLY)
     for question in card.get("questions") or []
   )
+
+
+def refuse_answer(chat, principal, questions: list[dict] | None) -> None:
+  """Refuse an answer to an owner-only card from anyone but the owner.
+
+  An app opens a session for a chat it created with nothing but its own token
+  and can answer through it unseen. So no embedded view of a chat answers, and
+  in an app's chat only the owner's own signed-in Möbius does (as for a guarded
+  pull request, ``owner_input_requests.OwnerSessionRequired``). That is a 409,
+  whose reason the question card shows.
+  """
+  from fastapi import HTTPException
+  from app.deps import is_owner_input_principal, is_owner_typed_principal
+
+  if not owner_only_card({"questions": questions}):
+    return
+  if not is_owner_input_principal(principal):
+    raise HTTPException(status_code=403, detail="Only the owner can answer this.")
+  framed = principal.scope == "chat_embed" or chat.created_by_app_id is not None
+  if framed and not is_owner_typed_principal(principal):
+    raise HTTPException(
+      status_code=409, detail="Open this chat in your own signed-in Möbius to answer.",
+    )
 
 
 async def start_sign_in(sign_in_id: str) -> str | None:
