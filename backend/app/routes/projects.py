@@ -68,7 +68,8 @@ from app.deps import (
 )
 from app.path_utils import validate_path_within_base
 from app.storage_io import (
-  make_parent_folders, require_existing_parent_folder, require_parent_folders, require_same_source,
+  BLOCK_BYTES, make_parent_folders, missing_parent_folders, require_existing_parent_folder, require_parent_folders,
+  require_same_source,
 )
 from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
@@ -892,6 +893,16 @@ def _storage_refusals():
     if not is_disk_full(exc):
       raise
     raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+
+
+async def _folder_room(root: Path, actor: str, new: int) -> int:
+  """The bytes ``new`` folders take, once ``actor`` may make them (413
+  otherwise, ``project_member_storage.require_folder_room``)."""
+  with _storage_refusals():
+    await asyncio.to_thread(  # unsettled: read-only
+      project_member_storage.require_folder_room, root, actor, new,
+    )
+  return new * BLOCK_BYTES
 
 
 async def _save_project_file(
@@ -3029,10 +3040,13 @@ async def create_project_folder(
   async with fs_locks.source_dir_lock(str(root)):
     require_parent_folders(target)
     project_names.require_new_names(root, [(target.relative_to(root).as_posix(), None)])
-    try:
-      target.mkdir(parents=True, exist_ok=False)
-    except FileExistsError as exc:
-      raise HTTPException(409, "A file or folder already uses that path.") from exc
+    actor, _by = _change_actor(principal)
+    room = await _folder_room(root, actor, 1 + len(missing_parent_folders(target)))
+    with _storage_refusals(), project_member_storage.reserved(actor, room):
+      try:
+        target.mkdir(parents=True, exist_ok=False)
+      except FileExistsError as exc:
+        raise HTTPException(409, "A file or folder already uses that path.") from exc
   project.updated_at = now_naive_utc()
   change = _record_project_change(
     db, project, principal, kind="folder_created",
@@ -4409,7 +4423,9 @@ async def move_project_path(
       _require_file_path(body.to_path)
     from_path = source.relative_to(root).as_posix()
     project_names.require_new_names(root, [(dest.relative_to(root).as_posix(), from_path)], frees=[from_path])
-    with _storage_refusals(), project_member_storage.moving(
+    actor, _by = _change_actor(principal)
+    room = await _folder_room(root, actor, len(missing_parent_folders(dest)) if body.create_parents else 0)
+    with _storage_refusals(), project_member_storage.reserved(actor, room), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):
       if body.create_parents:

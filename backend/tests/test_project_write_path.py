@@ -2287,6 +2287,66 @@ def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, 
   assert not (root / "b.txt").exists()
 
 
+def _folder_requests(client, headers, project_id, at):
+  """Every way someone makes folders: New folder, saving a file at a new path,
+  a changeset (what an agent publishes) and a move there."""
+  _save(client, headers, project_id, f"{at}.txt", at, None)
+  return {
+    "folder": lambda: client.post(f"/api/projects/{project_id}/folder", headers=headers, json={"path": f"{at}-1/b/c"}),
+    "file": lambda: client.put(
+      f"/api/projects/{project_id}/file?path={at}-2/b/c/f.txt", headers=headers,
+      json={"content": "", "expected_revision": None},
+    ),
+    "changeset": lambda: client.post(f"/api/projects/{project_id}/changeset", headers=headers, json={
+      "txn_id": f"txn-folders-{at}", "changes": [{"path": f"{at}-3/b/c/f.txt", "content": ""}],
+    }),
+    "move": lambda: client.post(
+      f"/api/projects/{project_id}/move", headers=headers,
+      json={"from_path": f"{at}.txt", "to_path": f"{at}-4/b/c/f.txt"},
+    ),
+  }
+
+
+def _folders(root) -> int:
+  return sum(len(inside) for _folder, inside, _files in os.walk(root))
+
+
+@pytest.mark.parametrize("way", ["folder", "file", "changeset", "move"])
+def test_a_member_makes_no_folder_past_the_projects_limit(client, auth, db, monkeypatch, way):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  (root / "old/one").mkdir(parents=True)
+  before = _folders(root)
+  # Room for two more; each request makes three.
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_FOLDERS", before + 2)
+  request = _folder_requests(client, mo, project_id, "m")[way]
+  refused = request()
+  assert refused.status_code == 413, refused.text
+  assert refused.json()["detail"]["code"] == "project_storage_limit"
+  assert "folders" in refused.json()["detail"]["message"]
+  assert _folders(root) == before
+  # What makes no folder still lands, and removing folders makes room.
+  _save(client, mo, project_id, "old/one/f.txt", "y", None)
+  assert client.delete(f"/api/projects/{project_id}/file?path=old", headers=mo).status_code == 200
+  assert request().status_code == 200
+  # The owner is not held to it.
+  for by_owner in _folder_requests(client, auth, project_id, "o").values():
+    assert by_owner().status_code == 200
+
+
+@pytest.mark.parametrize("way", ["folder", "move"])
+def test_while_the_disk_is_low_a_member_makes_no_folder_and_the_owner_does(client, auth, db, monkeypatch, way):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  requests = _folder_requests(client, mo, project_id, "m")
+  _disk_room(monkeypatch, False)
+  before = _folders(root)
+  refused = requests[way]()
+  assert refused.status_code == 413, refused.text
+  assert refused.json()["detail"]["code"] == "storage_low"
+  assert _folders(root) == before
+  assert _folder_requests(client, auth, project_id, "o")[way]().status_code == 200
+
+
 def test_members_keep_a_fixed_reserve_free_above_the_volumes_critical_line(monkeypatch):
   from types import SimpleNamespace
 
