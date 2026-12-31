@@ -753,11 +753,32 @@ UNFINISHED_IS_NOT_A_RESULT = (
 
 def _reported_outcome(previous, body, row, principal):
   """Build private review evidence once; callers add only transition facts."""
-  return {**previous, "state": body.state, "summary": body.summary, "scope": body.scope,
+  found = (reviews.found_now(previous, body.head_sha) if _finds_problems(body) else reviews.reported_findings(previous))
+  return {**previous, "reported_findings": found, "state": body.state, "summary": body.summary, "scope": body.scope,
     "tests": body.tests, "tests_passed": body.tests_passed,
     "reviewed_base_sha": body.reviewed_base_sha, "independent_receipt_id": body.independent_receipt_id,
     "head_sha": body.head_sha, "blocking": body.blocking, "blocked": body.blocked,
     "review_chat_id": row.chat_id, "review_run_id": principal.run_id}
+
+
+def _finds_problems(body) -> bool:
+  return body.state == "needs_you" and body.blocking and not body.blocked
+
+
+async def _keep_findings_after_verdict(db, row, item_key, body, principal):
+  """Problems the chat finds after its all-clear, or once its verdict is frozen or its merge started, change none
+  of these. Kept beside them, they still hold a set card's merge. A verdict sent again finds nothing new."""
+  previous = (row.outcomes_json or {}).get(item_key, {})
+  settled_verdict = previous.get("state") == "all_clear" or public.is_frozen(previous) or _merge_attempted(previous)
+  if (not _finds_problems(body) or not settled_verdict
+      or public.evidence(body.model_dump()) == (previous.get("frozen_evidence") or public.evidence(previous))):
+    return
+  async with chat_queue.get_transition_lock(f"review-admission:{row.id}"):
+    _parent(db, row, principal)  # Refresh before considering any private evidence.
+    current = (row.outcomes_json or {}).get(item_key, {})
+    if current.get("state") != "merged":
+      reviews.save_outcome(db, row, item_key, {
+        **current, "reported_findings": reviews.found_now(current, body.head_sha)})
 
 
 async def _name_receipt_later(db, row, item_key, body, principal):
@@ -880,6 +901,7 @@ async def report_outcome(app_id: int | None, run_id: str, body: ReviewOutcome,
     target = reviews.effective_target(row, original) if original else None
     if target is None or target["head_sha"] != body.head_sha:
       raise HTTPException(409, "This head was not in the approved selection.")
+    await _keep_findings_after_verdict(db, row, item_key, body, principal)
     previous = row.outcomes_json.get(item_key, {})
     if public.require_same_evidence(previous, body.model_dump()) and not _merge_continues(row, previous):
       await _name_receipt_later(db, row, item_key, body, principal)
@@ -2243,13 +2265,18 @@ def _all_clear_receipt(item: dict, target: dict) -> dict:
   return receipt
 
 
-def _chat_run_item(db, principal, body):
-  """The newest review run this conversation owns that names this PR, or None."""
+def _chat_runs_naming(db, principal, body) -> list:
+  """The review runs this conversation owns that name this PR, newest first."""
   wanted = reviews.key(body.model_dump())
   runs = db.query(models.ContributionReviewRun).filter_by(
     owner_id=principal.owner.id, chat_id=principal.chat_id).order_by(
       models.ContributionReviewRun.created_at.desc()).all()
-  return next((run for run in runs if any(reviews.key(t) == wanted for t in run.targets_json or [])), None)
+  return [run for run in runs if any(reviews.key(t) == wanted for t in run.targets_json or [])]
+
+
+def _chat_run_item(db, principal, body):
+  """The newest review run this conversation owns that names this PR, or None."""
+  return next(iter(_chat_runs_naming(db, principal, body)), None)
 
 
 def _run_evidence(db, principal, body) -> dict | None:
@@ -2640,7 +2667,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     if set_card is not None:
       # A Stop, a newer card or the card's end withdraws it, up to the write.
       pull_set_approval.require_step(db, principal.chat_id, set_card["id"], body.repo, body.number, pinned_actor)
-    if evidence and _run_evidence(db, principal, body) != evidence:
+    if (evidence and _run_evidence(db, principal, body) != evidence
+        or set_card is not None and checked and pull_set_approval.open_findings(db, principal, body) != checked[2]):
       raise HTTPException(409, "The review evidence changed. Nothing was sent.")
     released = status_approval_released(db, principal.owner.id, row)
     if released:
@@ -2652,7 +2680,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if not burned:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  merge_guard = (pull_set_approval.merge_guard(evidence, body, checked[1])
+  merge_guard = (pull_set_approval.merge_guard(evidence, body, checked[1], checked[2])
                  if checked and set_card is not None and intent.action == "merge"
                  else _cited_merge_guard(evidence, body.head_sha, checked[1])
                  if checked and intent.action == "merge" else None)
@@ -3171,7 +3199,8 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
           "target-base advance, or ask the owner for a new grant.")
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
-        "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
+        "state": previous.get("state", "reviewing"), "independent_reviews": receipts,
+        "reported_findings": reviews.reported_findings(previous)})
       return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
@@ -3303,6 +3332,11 @@ async def repair_checkout(app_id: int | None, run_id: str, body: RepairCheckout,
       _log.exception("repair checkout GC failed before checkout preparation for review run %s", run_id)
     target = _target(row, body)
     previous = row.outcomes_json.get(reviews.key(target), {})
+    # First of all, whatever stops the repair itself: they hold a set card's merge until it is pushed.
+    _parent(db, row, principal)
+    previous = {**previous, "state": previous.get("state", "reviewing"),
+                "repair_findings": reviews.found_now(previous, target["head_sha"])}
+    reviews.save_outcome(db, row, reviews.key(target), previous)
     target = _repair_target_with_scope(target, previous)
     _require_ready_attempt_resolved(previous, target)
     attempts = previous.get("repair_attempts", [])

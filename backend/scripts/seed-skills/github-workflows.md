@@ -497,10 +497,12 @@ add `"set_card": "<id>"` beside `action` and `payload` in step 1 for
 `submit` or `update-existing` body to push a reviewed version. It does not
 replace the other cards or a cited message: closing, draft or ready, reviews,
 replies, verdicts, repairs and following keep their own approvals. A merge
-still needs green checks on the exact head and a passing review of that head
-(an approval by another account with write access or, while the pull request
-is in this conversation's own review run, that run's all-clear) with no
-outstanding change request; a push needs the prepared change's review all
+still needs green checks on the exact head and a passing review with no
+outstanding change request: another account with write access approved that
+head, or an earlier one when only the target branch was merged in since; or
+this conversation's own review run gave its all-clear on that head and the
+live target branch. A version that run found problems in needs a fixed,
+reviewed one. A push needs the prepared change's review all
 clear for its exact head and diff. The tick fixes everything else about a
 prepared pull request: its repository, branch, title, description, labels and
 screenshots must stay as they were when you asked, and its branch must not

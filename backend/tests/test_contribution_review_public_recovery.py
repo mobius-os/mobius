@@ -265,6 +265,8 @@ def test_failed_live_read_cannot_replace_refused_public_all_clear(setup, monkeyp
     report(setup, **changed)
   assert error.value.status_code == 409
   db.refresh(row)
+  # Only the problems it reported are kept, beside the unchanged verdict.
+  saved['reported_findings'] = {'head_sha': ITEM['head_sha'], 'after': 0}
   assert row.outcomes_json[domain.key(ITEM)] == saved
   monkeypatch.setattr(domain, 'current_pull', current_pull)
   monkeypatch.setattr(domain, 'read', lambda *a: {'id': 42})

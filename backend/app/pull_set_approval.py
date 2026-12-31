@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import re
 import uuid
@@ -90,8 +91,11 @@ ACCOUNT_CHANGED = "The connected GitHub account is not the one this set card was
 NO_CARD = "There is no set card with that id in this conversation."
 REVIEW_MISSING = ("A push under a set card needs the prepared change's review to be all clear for exactly this "
                   "version and diff. Nothing was sent.")
-NOT_REVIEWED = ("A merge under a set card needs a passing review of this exact version: an approval on it from "
-                "another account, or this conversation's independent all-clear. Nothing was sent.")
+NOT_REVIEWED = ("A merge under a set card needs a passing review of this version: another account's approval of it, "
+                "or of an earlier version when only its target branch was merged in since, or this conversation's "
+                "independent all-clear on it and the current target branch. Nothing was sent.")
+FINDINGS_OPEN = ("This conversation's own independent review did not clear this version, so another account's approval "
+                 "is not enough. Fix what it found and have the new version reviewed. Nothing was sent.")
 CHANGES_REQUESTED = "A reviewer's latest review of this pull request asks for changes. Nothing was sent."
 REVIEWS_UNREADABLE = "GitHub could not show every review of this pull request, so nothing was sent."
 
@@ -504,9 +508,40 @@ def review_opinions(gh, cwd, pr_id: str) -> list[dict]:
   raise HTTPException(409, REVIEWS_UNREADABLE)
 
 
-def _require_reviewed_head(repo: str, number: int, head_sha: str, *, approval_needed: bool) -> None:
-  """No reviewer's latest review asks for changes and, without this chat's all-clear, another account
-  that may write to the repository approved exactly ``head_sha``."""
+def open_findings(db: Session, principal, body) -> frozenset:
+  """The versions this conversation's newest review run with a verdict on the pull request found problems in since
+  its last independent all-clear."""
+  from app import contribution_review_runs as reviews
+  from app.routes import contribution_reviews as routes
+  wanted = reviews.key(body.model_dump())
+  for run in routes._chat_runs_naming(db, principal, body):  # newest first
+    db.refresh(run)
+    verdicts = reviews.verdicts((run.outcomes_json or {}).get(wanted, {}))
+    if verdicts:
+      since = itertools.takewhile(lambda verdict: verdict.get("state") != "all_clear", reversed(verdicts))
+      return frozenset(verdict.get("head_sha") for verdict in since)
+  return frozenset()
+
+
+def _approved_by_another(repo: str, head_sha: str, base_sha: str, me: str, opinions: list[dict], *,
+                         carry: bool) -> bool:
+  """Whether another account that may write to the repository approved ``head_sha`` or, with ``carry``, an earlier
+  version whose own change is proven the same against the target branch's tip ``base_sha`` (contribution_same_work)."""
+  from app import contribution_same_work as same_work
+  from app.routes import contribution_reviews as routes
+  approvals = [dict(o) for o in opinions if o["state"] == "APPROVED" and o["writer"] and o["by"] and o["by"] != me]
+  if any(approval["commit"] == head_sha for approval in approvals):
+    return True
+  if carry:
+    same_work.mark_carried_approvals(routes._gh, _platform(), repo, base_sha, head_sha, approvals, author=me)
+  return any(approval.get("sameWork") is True for approval in approvals)
+
+
+def _require_reviewed_head(repo: str, number: int, head_sha: str, base_sha: str, findings: frozenset, *,
+                           approval_needed: bool) -> None:
+  """No reviewer's latest review asks for changes and, without this chat's all-clear, another account's
+  approval covers ``head_sha``. While this chat's own review has ``findings``, only an approval of a later
+  version itself does: merging the target branch in fixes nothing."""
   from app.routes import contribution_reviews as routes
   pull = _read(f"repos/{repo}/pulls/{number}")
   actor = _read("user")
@@ -515,33 +550,47 @@ def _require_reviewed_head(repo: str, number: int, head_sha: str, *, approval_ne
   opinions = review_opinions(routes._gh, _platform(), pull["node_id"])
   if any(opinion["state"] == "CHANGES_REQUESTED" for opinion in opinions):
     raise HTTPException(403, CHANGES_REQUESTED)
-  me = str(actor.get("login") or "").lower()
-  if approval_needed and not any(opinion["state"] == "APPROVED" and opinion["commit"] == head_sha
-                                 and opinion["writer"] and opinion["by"] and opinion["by"] != me for opinion in opinions):
+  if not approval_needed:
+    return
+  if head_sha in findings:
+    raise HTTPException(403, FINDINGS_OPEN)
+  if not _approved_by_another(repo, head_sha, base_sha, str(actor.get("login") or "").lower(), opinions,
+                              carry=not findings):
     raise HTTPException(403, NOT_REVIEWED)
 
 
-async def merge_conditions(db: Session, principal, body) -> tuple[dict, object]:
-  """What a merge under a set card needs, read from GitHub on the exact head: the cited-message conditions (own
-  pull request, every check passed, and for a pull request in this conversation's review run its independent
-  all-clear on this head and the live base), no outstanding change request, and outside such a run an approval
-  of this exact head by another account with write access. Returns the run evidence ({} outside a run) and the account id."""
+async def merge_conditions(db: Session, principal, body) -> tuple[dict, object, frozenset]:
+  """What a merge under a set card needs, read from GitHub now: the owner's own pull request, every check on the
+  exact head passed, no outstanding change request, and a passing review. That review is this conversation's
+  independent all-clear on this head and the live base, or another account's approval (`_approved_by_another`):
+  a run whose all-clear is missing, or was outrun by the target branch, asks for no more than having no run.
+  Returns the run evidence ({} when the approval decides), the account id and the open findings judged here:
+  the merge is refused when these change before its write."""
   from app.routes import contribution_reviews as routes
-  evidence, actor_id = await routes._cited_conditions(db, principal, "merge", body)
-  await asyncio.to_thread(_require_reviewed_head, body.repo, body.number, body.head_sha,
+  findings = open_findings(db, principal, body)
+  try:
+    # An all-clear older than the open findings, whichever version they are about, does not count.
+    evidence = routes._run_evidence(db, principal, body) if not findings else None
+  except HTTPException:  # the run has no all-clear on this head
+    evidence = None
+  facts = await asyncio.to_thread(routes._read_cited_facts, routes._gh, _platform(), body, "merge")  # unsettled: read-only (GitHub account, pull request, base tip and checks)
+  if evidence is not None and evidence["base_sha"] != facts["base_sha"]:
+    evidence = None
+  routes._check_cited_facts(facts, evidence, "merge", body.head_sha)
+  await asyncio.to_thread(_require_reviewed_head, body.repo, body.number, body.head_sha, facts["base_sha"], findings,  # unsettled: read-only (GitHub pull request, reviews and comparisons)
                           approval_needed=not evidence)
-  return evidence, actor_id
+  return evidence or {}, facts["actor_id"], findings
 
 
-def merge_guard(evidence: dict, body, actor_id):
+def merge_guard(evidence: dict, body, actor_id, findings: frozenset):
   """The same conditions on the facts the merge itself reads, and the reviews read again just before the write."""
   from app.routes import contribution_reviews as routes
   cited = routes._cited_merge_guard(evidence, body.head_sha, actor_id)
 
   async def guard(target, pull, checks):
     cited(target, pull, checks)
-    await asyncio.to_thread(_require_reviewed_head, body.repo, body.number, body.head_sha,
-                            approval_needed=not evidence)
+    await asyncio.to_thread(_require_reviewed_head, body.repo, body.number, body.head_sha, target["base_sha"],  # unsettled: read-only (GitHub pull request, reviews and comparisons)
+                            findings, approval_needed=not evidence)
   return guard
 
 
