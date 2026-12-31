@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from app import contribution_autopilot as autopilot
-from app import models, owner_input_requests as requests, transcript_rows
+from app import models, owner_input_requests as requests, owner_typed_messages, transcript_rows
 from app.chat_writer import AppendPending, get_writer
 from app.routes import contribution_owner_grants as grants
 from app.routes import contribution_reviews as routes
@@ -476,6 +476,26 @@ def test_only_the_tick_opens_a_draft_for_review_through_its_publish_card(draft):
   granted = apply(db, principal, card_id, intent)
   assert (granted["route"], granted["request"]) == (
     "/api/github/contributions/1/rec1/ready", {"expected_head_sha": HEAD})
+
+
+def test_words_that_approved_a_draft_for_review_before_it_needed_a_tick_grant_nothing(draft):
+  db, principal, intent = draft
+  chat_id = principal.chat_id
+  card = db.get(models.OwnerInputRequest, ask(db, principal, intent)["approval_id"])
+  show(db, chat_id)
+  say(db, chat_id, principal.owner.id, "yes, open it for review")
+  cited = owner_typed_messages.verify(db, principal, routes.OwnerMessageCitation(chat_id=chat_id, cid="yes"))
+  assert requests.stage_answered(db, card, routes._owner_message_answer(cited), revision=card.revision,
+                                 by=requests.OWNER_MESSAGE_ANSWER)
+  db.commit()
+  with pytest.raises(HTTPException) as caught:
+    apply(db, principal, card.id, intent)
+  assert (caught.value.status_code, caught.value.detail) == (403, routes.TICK_NEEDED)
+  assert db.query(models.OwnerGrant).count() == 0
+  fresh = ask(db, principal, intent)
+  assert fresh["state"] == "waiting_for_owner" and fresh["approval_id"] != card.id
+  answer(db, fresh["approval_id"])
+  assert apply(db, principal, fresh["approval_id"], intent)["state"] == "granted"
 
 
 def test_an_app_created_conversation_cannot_open_a_draft_for_review_by_publishing(draft):

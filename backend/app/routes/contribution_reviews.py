@@ -2387,6 +2387,10 @@ PUBLISH_CARD_NOT_READ = (
   "longer matches the prepared version, withdraw it first. Nothing was sent.")
 
 
+TICK_NEEDED = ("The owner's words no longer approve this action, only the tick on its card. Ask again without "
+               "owner_message. Nothing was sent.")
+
+
 def _answers_shown_card(card: models.OwnerInputRequest | None, cited: dict, identity: dict) -> bool:
   """Whether the cited words can approve the publication ``card`` shows: a message, or words typed on that card
   itself, from after it was shown and any "Not now" on it, while it is open and pins exactly what would be sent."""
@@ -2614,6 +2618,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     cited = (row.answer_json or {}).get("owner_message")
     if not isinstance(cited, dict):
       raise HTTPException(403, "The owner has not approved this exact status change.")
+    if intent.tick_only:  # saved before this action needed its tick
+      raise HTTPException(403, TICK_NEEDED)
   set_card = pull_set_approval.step_card(row)
   pinned_actor = (row.spec_json.get("github_identity") or {}).get("actor_id")
   if set_card is not None:
