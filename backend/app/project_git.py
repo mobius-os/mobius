@@ -48,6 +48,7 @@ from app import github_auth
 _GIT_TIMEOUT_SECONDS = 5
 _STATUS_OUTPUT_MAX = 512 * 1024
 _DIFF_OUTPUT_MAX = 1024 * 1024
+_CHANGED_PATHS_MAX = 32 * 1024 * 1024
 _TREE_OUTPUT_MAX = 16 * 1024 * 1024
 _CHANGE_LIMIT = 1000
 _LINE_LIMIT = 5000
@@ -431,6 +432,20 @@ def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[Discar
   return steps
 
 
+def in_last_commit(root: Path, paths: Sequence[str]) -> set[str]:
+  """Which of these project files the last commit holds, so that discarding
+  would bring that version back."""
+  context = _discover(root)
+  if context is None:
+    return set()
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  code, output, _truncated = _run_git(
+    context.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD", "--", *(prefix + path for path in paths),
+  )
+  held = {path.decode("utf-8", "surrogateescape") for path in output.split(b"\0")} if code == 0 else set()
+  return {path for path in paths if prefix + path in held}
+
+
 def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[bytes | None, bool]:
   """A file's content in HEAD and whether it is executable there; (None,
   False) when HEAD does not have it."""
@@ -682,8 +697,13 @@ def fetch_project(root: Path) -> dict:
   return project_remote_status(root)
 
 
-def pull_project(root: Path, expected_head: str | None = None) -> dict:
-  """Fast-forward a clean project; never merge, rebase, or discard work."""
+def pull_project(
+  root: Path, expected_head: str | None = None, *,
+  before_replacing: Callable[[list[str]], None] = lambda _paths: None,
+) -> dict:
+  """Fast-forward a clean project; never merge, rebase, or discard work.
+  ``before_replacing`` is told every path the pull adds, changes or removes,
+  before it does."""
   context = _owned_context(root)
   status = project_remote_status(root)
   if status["dirty"]:
@@ -700,8 +720,20 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
     return status
   if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
+  before_replacing(_changed_paths(context, tracking_ref))
   _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
+
+
+def _changed_paths(context: _GitContext, revision: str) -> list[str]:
+  """Every path that differs between the last commit and ``revision``."""
+  code, output, truncated = _run_git(
+    context.repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "HEAD", revision, "--",
+    limit=_CHANGED_PATHS_MAX,
+  )
+  if code != 0 or truncated:
+    raise GitProjectError("Git could not list what this pull would change.")
+  return [path.decode("utf-8", "surrogateescape") for path in output.split(b"\0") if path]
 
 
 def push_project(
