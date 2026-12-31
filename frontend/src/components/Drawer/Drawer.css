@@ -586,6 +586,7 @@
    less the 2px top and bottom gutters is 10px across and 8px down, so the
    rim and the pigment are one rounded shape without a second contour. */
 .drawer__item:is(.drawer__item--active, [data-menu-open]):not(.drawer__row--project-owned > .drawer__item)::before,
+.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before,
 .drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before {
   content: "";
   position: absolute;
@@ -984,7 +985,35 @@
 
 /* ── Inline rename ─────────────────────────────────── */
 
-.drawer__item--editing {
+/* Fill the row inside its rim, leaving height and title inset to the row. */
+.drawer__item--editing:has(> .drawer__chat-rename) {
+  position: relative;
+  isolation: isolate;
+}
+
+.drawer__item.drawer__item--editing:has(> .drawer__chat-rename:focus)::before {
+  border-color: var(--focus-edge, var(--accent));
+}
+
+.drawer__item.drawer__item--editing > .drawer__chat-rename {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding-block: 0;
+  padding-inline: inherit;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+}
+
+.drawer__item--active .drawer__chat-rename {
+  -webkit-text-stroke: 0.6px currentColor;
+}
+
+.drawer__item--editing:where(:has(> .drawer__rename-input)) {
   padding: 4px 6px;
 }
 

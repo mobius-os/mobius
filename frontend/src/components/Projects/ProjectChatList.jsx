@@ -140,7 +140,7 @@ function ChatRename({ chat, onSubmit, onCancel }) {
   return (
     <div className="drawer__item drawer__item--editing">
       <InlineRenameInput
-        className="drawer__rename-input"
+        className="drawer__chat-rename"
         initialValue={chat.title || ''}
         maxLength={drawerNameMaxLength('chat')}
         ariaLabel="Rename chat"
