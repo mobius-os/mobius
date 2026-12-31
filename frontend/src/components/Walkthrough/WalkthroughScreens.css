@@ -326,9 +326,8 @@
 .wt-themed.is-themed::before { opacity: 1; }
 .wt-themed .wt-chatmock__chat, .wt-themed .wt-chatmock__pane { background: transparent; }
 .wt-themed .wt-chatmock__chat { border-right: 0; }
-.wt-themed .chat__action, .wt-themed .wt-pill, .wt-themed .wt-menu, .wt-themed .wt-user, .wt-themed .shell__wordmark { transition: background-color .9s ease, border-color .9s ease, color .9s ease, box-shadow .9s ease; }
-/* The composer button keeps the real chat's own quick swap between send and stop. */
-.wt-themed .chat__action { transition: background-color .16s ease, color .16s ease, border-color .16s ease, transform .16s ease; }
+.wt-themed .wt-pill, .wt-themed .wt-menu, .wt-themed .wt-user, .wt-themed .shell__wordmark { transition: background-color .9s ease, border-color .9s ease, color .9s ease, box-shadow .9s ease; }
+/* The composer's buttons are left out: they keep the real chat's own motion. */
 .wt-themed.is-themed .shell__wordmark { color: #f1d8c5; }
 .wt-themed.is-themed .wt-pill { border-color: #a35a34; border-radius: 18px; background: linear-gradient(145deg, rgba(43, 22, 34, .98), rgba(27, 17, 24, .98)); box-shadow: 0 14px 30px rgba(0, 0, 0, .36), inset 0 0 0 1px rgba(255, 163, 87, .08); }
 .wt-themed .wt-chatmock__log, .wt-themed .wt-chatmock__composer { position: relative; z-index: 1; }

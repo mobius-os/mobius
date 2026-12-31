@@ -5928,12 +5928,14 @@ class ChatWriterActor:
     held_results = holds_background_results(db, cmd.chat_id)
     from app.agent_coordination import without_carriers_kept_from_room
     from app.chat_shares import may_still_run
+    from app.owner_input import closed_question_blocker
     runnable = [
       row for row in without_carriers_kept_from_room(db, cmd.chat_id, pending)
       if row.get("delivery_status") != "rejected"
       if not (held_results and row.get("kind") == DELEGATION_RESULT_MESSAGE_KIND)
       if not wait_result_message_blocker(db, cmd.chat_id, row)
       if not dependency_result_message_blocker(db, cmd.chat_id, row)
+      if not closed_question_blocker(db, cmd.chat_id, row)
       # A removed guest's row never runs, even before `drop_queued` takes it.
       if may_still_run(db, chat, row)
       if not goal_clear_requested(str(row.get("content") or ""))
@@ -8145,15 +8147,16 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   # A saved answer belongs at the reply where its live block sat, not at the
   # aggregate asking anchor. Validate within this same transcript transaction.
   answer_site = validated_answer_site(db, chat, cmd.answer_site_run_id)
+  guest = cmd.author if chat_authors.is_guest_author(cmd.author) else None
   reports = stage_owner_answers(
     db, chat, cmd.owner_answers, owner=cmd.owner_input,
     guest=cmd.browser_grant_id is not None, owner_session=cmd.owner_session, files=files,
+    author=guest,
   )
   rows = [db.get(models.OwnerInputRequest, item["request_id"]) for item in cmd.owner_answers]
   # Each answer keeps what it answered, so the transcript can show the
   # block where it was asked; the history row names a participant other
   # than the owner as such.
-  guest = cmd.author if chat_authors.is_guest_author(cmd.author) else None
   answers = [{**report, "asked": {**shown[row.id], "revision": row.revision},
               **({} if cmd.owner_input else {"by": "participant"}),
               **({"author": guest.get("handle")} if guest else {})}

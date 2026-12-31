@@ -88,7 +88,8 @@ and what the agent asked (its own `owner_input` tool call).
 Every request has a `kind` (default `question`), settled on its own:
 
 - `question`: options with immutable ids (`multiple: true` for several), free
-  text always allowed; or free text alone.
+  text always allowed; or free text alone. In a shared chat it may name the
+  one person it is `for` (next section).
 - `approval`: `prompt`, two or three options, and `work_key`, the exact action.
 - `restart`: no other fields.
 - `secret`: `title`, `description`, sealed `fields` and the pre-authored
@@ -98,6 +99,40 @@ Every request has a `kind` (default `question`), settled on its own:
 
 An option has a label and an optional description; there is no quiet close:
 every answer reaches the agent.
+
+### Who a question is for
+
+In a shared chat (`ChatShare`) a question is for anyone in it, unless the agent
+names one person with `for`: `"owner"` or a guest's `"@handle"`. The row keeps
+who that is in this chat, as their messages do (`chat_authors`: role, handle,
+member id), so someone invited again later under the same handle is not them.
+
+- **Everyone reads it, one person answers.** Every view is served the entry
+  with `for` (role and handle; `anyone` when nobody is named and others are in
+  the chat). `may_answer` takes an answer only from that person's own session:
+  the owner cannot answer for a guest, nor a guest, an app or a lent browser
+  for the owner. The panel draws someone else's question greyed, with nothing
+  to press (`WAITING`), and the record an answer leaves says who gave it.
+- **Attention follows it.** A question for a guest neither marks the chat as
+  needing the owner nor notifies them. It still fences what it `blocks`, and a
+  Goal waiting on named people only tells the owner so (`waiting_for` on its
+  handoff): "Waiting for @alice". Guests are not sent the Goal.
+- **It never outlives the person.** Their leaving or being removed withdraws
+  the questions only they could answer, with that reason, in the same commit,
+  and a request naming them is refused when they went before it was written.
+  Access that merely ran out does not: they can be let back in as themselves.
+- **Work that waited on nothing else goes on.** An answer starts the turn that
+  uses it, so the withdrawal starts one too, for the Goal or the plain work
+  that asked (`owner_input.continue_without_answer`), told which question
+  closed and why. While a turn runs or the chat is held, it waits in the queue
+  as an answer does, and is dropped there when that work has ended or something
+  else moves it by then (`closed_question_blocker`).
+- **Words typed for it are kept.** When the agent gives a question to someone
+  else, what this person had typed or attached moves to their message box, as
+  for a question that closed.
+- The agent may name someone else, or `"anyone"`, with an ordinary update.
+  Approvals, secrets, restarts and edit mode are always the owner's and take
+  no `for`.
 
 ### One tool
 
@@ -264,7 +299,7 @@ nudge counts only requests that are not muted.
 
 **Where the block sits.** At the end of the conversation, always: below the last message, the reply being written, the Thinking row and any answer waiting for its turn. Only the current answer's footer line follows it.
 
-**While the agent works** the open requests step aside: from the start of a turn (or the press of the Submit, or the sent message, that starts one) until no turn runs or waits, they are not drawn, and then they come back below the reply. A message queued behind a provider-limit pause is no waiting turn: nothing runs until the reset, which can be hours away, so the requests stay to be answered. `useOwnerBlockAside` decides it once per stretch of work, as it starts: if the owner is in the middle of answering (`ownerBlockInUse`: a pick, typed text or a file on an open request, focus in one, or text in a secure input) the block stays for all of it, so nothing is ever taken from under them. Hiding it once shortened the chat and pulled the view up; so the scroll controller first holds the conversation's place (`holdPlaceForQuestions`, contract R1), and the reply fills the room they left. What the owner already pressed or entered is not hidden. Two more things keep the open requests out: a barring card (the projection's `hidden`; a press or secure input the owner already sent stays until its record) and a loaded window of older history (`detached`), whose last row is not the conversation's end. The place needs no server field and no memory of its own, so a reload, a second tab and a return to the chat agree by construction.
+**While the agent works** the open requests step aside: from the start of a turn (or the press of the Submit, or the sent message, that starts one) until no turn runs or waits, they are not drawn, and then they come back below the reply. A message queued behind a pause that waits (a provider limit, storage, memory, processes, a busy host or model) is no waiting turn: nothing runs until the pause ends, which can be hours away, so the requests stay to be answered. `useOwnerBlockAside` decides it once per stretch of work, as it starts: if the owner is in the middle of answering (`ownerBlockInUse`: a pick, typed text or a file on an open request, focus in one, or text in a secure input) the block stays for all of it, so nothing is ever taken from under them. Hiding it once shortened the chat and pulled the view up; so the scroll controller first holds the conversation's place (`holdPlaceForQuestions`, contract R1), and the reply fills the room they left. What the owner already pressed or entered is not hidden. Two more things keep the open requests out: a barring card (the projection's `hidden`; a press or secure input the owner already sent stays until its record) and a loaded window of older history (`detached`), whose last row is not the conversation's end. The place needs no server field and no memory of its own, so a reload, a second tab and a return to the chat agree by construction.
 
 The server still stamps `chats.owner_block_run_id` (`block_site`, moved by `_move_block_site` when a `ChatRun` leaves `running`) and each record's `owner_block_run_id`. They place nothing now; a record saved before requests carried `asking_run_id` reads its site as the reply that asked. The move bumps `owner_requests_version`, and boot reconcile's rebuild of `pending_question_id` bumps it too.
 
@@ -397,7 +432,8 @@ card hides it.
   together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
-  question, and attaches no files.
+  question, one that names a person only when that is them (409
+  `answer_invalid`), and attaches no files.
 - Files are uploaded as for a message and go with a question's or an
   approval's answer: like typed text they answer a question and leave an
   approval open; a restart takes none. They stay on the continuation.
@@ -531,7 +567,8 @@ sent nothing.
 
 ## Limits and failure cases
 
-- **Not covered.** A restart request asked by a turn that parks stays
+- **Not covered.** A guest is not notified of a question for them: they see it
+  in the chat. A restart request asked by a turn that parks stays
   unshown until the resumed turn ends. Every park other than a provider
   limit (`usage_limit`, `rate_limit`) is short and shows nothing of its own:
   the automatic retries (model capacity, memory, processes), a planned

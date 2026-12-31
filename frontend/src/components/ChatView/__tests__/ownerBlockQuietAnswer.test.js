@@ -42,6 +42,21 @@ for (const [device, viewport, mobile] of SIZES) {
   })
 }
 
+for (const [kind, device, viewport, mobile] of [
+  ['storage', ...SIZES[0]], ['storage', ...SIZES[1]], ['memory', ...SIZES[1]], ['model_capacity', ...SIZES[1]],
+]) {
+  test(`a message queued before a ${kind} pause leaves the open question until the turn resumes (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, `&onlyPublish=1&parked=${kind}`, async page => {
+      await page.waitForFunction(() => document.body.textContent.includes('Also check the links.'))
+      await settled(page)
+      assert.equal(await live(page).count(), 1)
+      await shot(page, `${kind}-queued-${device}.png`)
+      await page.evaluate(() => window.turn.start())
+      await live(page).waitFor({ state: 'detached' })
+    })
+  })
+}
+
 test('after a run failed before replying the block ends the conversation, below the owner\'s message (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&failedStart=1', async page => {
     assert.equal(await live(page).count(), 1)

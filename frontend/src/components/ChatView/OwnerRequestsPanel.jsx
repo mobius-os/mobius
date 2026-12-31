@@ -10,6 +10,7 @@ import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
+import { answeredLabel, forLabel, mayAnswer, OWNER_VIEWER } from './chatPeople.js'
 import { disclosureIsOpen, persistDisclosureOpen, useDisclosureState } from './disclosureState.js'
 import { openInternalLink } from './internalLink.js'
 import { preserveTogglePosition } from './preserveTogglePosition.js'
@@ -17,7 +18,7 @@ import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmissi
 import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive, ownerRequestsRescuing, useOwnerRequestsLocal } from './ownerRequestsStore.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
-  UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
+  UPDATED, WAITING, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
   isApproved, isEditable, isRestartPress, isSetCard, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, sentRecord,
   shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
@@ -85,8 +86,7 @@ export function newCid() {
 }
 
 /**
- * `requests` is the chat's shown `owner_requests`; `guest` says the viewer is
- * a guest of someone else's chat. `onSubmitAnswers({answers, attachments, cid}, {inUnanswered, pressing, record})`
+ * `requests` is the chat's shown `owner_requests`. `onSubmitAnswers({answers, attachments, cid}, {inUnanswered, pressing, record})`
  * (`inUnanswered`: the owner is still in an entry this Submit does not
  * answer; `pressing`: the ids of the restarts picked in the same Submit;
  * `record`: what is sent, for the chat to draw as its record meanwhile) and
@@ -151,13 +151,15 @@ export function newCid() {
  * `aside`: a turn runs, so the open requests are not drawn until it ends
  * (useOwnerBlockAside); drafts and closures are kept as ever, and what the
  * owner already pressed or entered stays until its record.
+ * `viewer` (chatPeople.js) is who looks at a shared chat: a question for
+ * someone else is drawn greyed, and nothing in it can be pressed.
  */
 export default function OwnerRequestsPanel({
-  chatId, requests, authoritative = false, hidden = false, offscreen = false, detached = false, aside = false, guest = false, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
+  chatId, requests, authoritative = false, hidden = false, offscreen = false, detached = false, aside = false, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
-  suggestion = null, submitGate = null, onSubmitAccepted, onlyListed = false,
+  suggestion = null, submitGate = null, onSubmitAccepted, onlyListed = false, viewer = OWNER_VIEWER,
 }) {
   const [local, dispatch] = useOwnerRequestsLocal(chatId)
   const rescuing = () => ownerRequestsRescuing(chatId)
@@ -200,6 +202,11 @@ export default function OwnerRequestsPanel({
   // for the owner's own submission whose response was lost while the read
   // after it could not tell whether it was saved (it most likely landed).
   const shownRef = useRef(new Set())
+  // Open to this viewer. One the agent gave someone else to answer (a shared
+  // chat) has closed for them just the same: it stays drawn, but holds nothing
+  // of theirs.
+  const openHere = () => new Set((requests || [])
+    .filter(request => request?.id && mayAnswer(request.for, viewer)).map(request => request.id))
   const restoredDraftsCheckedRef = useRef(false)
   // Coming on screen before the list can be judged (a barring card, or no
   // authoritative projection yet): its one judgement waits, and the live
@@ -228,7 +235,7 @@ export default function OwnerRequestsPanel({
   // Closed requests among the record's drafts and files and the entries this
   // copy showed, judged once against an authoritative list.
   const judgeClosed = (drafts, files) => {
-    const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
+    const open = openHere()
     for (const id of open) shownRef.current.add(id)
     const closed = [...new Set([...Object.keys(drafts), ...files.map(file => file.group), ...shownRef.current])]
       .filter(id => id && !open.has(id) && !local.held[id])
@@ -256,7 +263,7 @@ export default function OwnerRequestsPanel({
       judgeClosed(local.drafts, getFiles())
       return
     }
-    const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
+    const open = openHere()
     for (const id of open) shownRef.current.add(id)
     rescueClosed([...shownRef.current].filter(id => !open.has(id) && !local.held[id]))
     // Also once a submission settles: answers it held may have closed meanwhile.
@@ -266,7 +273,7 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => {
     if (restoredDraftsCheckedRef.current || !authoritative || hidden || offscreen) return
     restoredDraftsCheckedRef.current = true
-    const open = new Set((requests || []).map(request => request.id))
+    const open = openHere()
     const stale = [...new Set([...Object.keys(local.drafts), ...getFiles().map(file => file.group)])]
       .filter(id => id && !open.has(id) && !shownRef.current.has(id))
     rescueClosed(stale)
@@ -291,7 +298,7 @@ export default function OwnerRequestsPanel({
     if (recordedPress) dispatch({ type: 'press_recorded', id: recordedPress })
   }, [recordedPress, dispatch])
   const drawn = onlyListed ? { ...local, held: heldOf(requests, local.held) } : local
-  const view = ownerRequestsView(aside ? NONE : requests, drawn, new Set(recorded))
+  const view = ownerRequestsView(aside ? NONE : requests, drawn, new Set(recorded), viewer)
   const { submit } = view
 
   // The server bounds one submission's files: count those of open entries,
@@ -366,13 +373,13 @@ export default function OwnerRequestsPanel({
     try {
       await onSubmitAnswers({ answers: answerItems(sending), attachments: answerAttachments(sending), cid },
         { inUnanswered, pressing: presses.map(entry => entry.id),
-          record: sentRecord({ cid, sent: sending, left: entries.filter(entry => !sending.includes(entry)) }) })
+          record: sentRecord({ cid, sent: sending, left: entries.filter(entry => !sending.includes(entry)), viewer }) })
     } catch (error) {
       // A lost response whose answers the chat then found recorded is an
       // accepted Submit: never shown unsent, nor resent.
       if (!error?.answersRecorded) {
         const code = refusalCode(error)
-        dispatch({ type: 'submit_refused', code: code === 'answer_invalid' && guest && answerAttachments(sending).length ? 'files_refused' : code, requestIds: error?.detail?.request_ids,
+        dispatch({ type: 'submit_refused', code: code === 'answer_invalid' && viewer.role === 'guest' && answerAttachments(sending).length ? 'files_refused' : code, requestIds: error?.detail?.request_ids,
           notRecorded: !!error?.answersNotRecorded })
         return false
       }
@@ -479,6 +486,7 @@ export default function OwnerRequestsPanel({
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
+                  viewer,
                   onSubmitShortcut: (_card, event) => submitFrom(event),
                   canSubmit: submit.ready,
                   onInternalNav,
@@ -525,9 +533,11 @@ const heldOf = (requests, held) => Object.fromEntries((requests || []).filter(({
 /** An entry still open. */
 const isOpenEntry = entry => isEditable(entry.state) || entry.state === SECRET_OPEN || entry.state === SECRET_CONSUMING
 
-function entryHead(entry) {
-  // Only an approval is labelled: its choice is an authority, not an answer.
-  const label = entry.request.kind === 'approval' ? APPROVAL_LABEL : ''
+function entryHead(entry, viewer) {
+  // An approval is labelled: its choice is an authority, not an answer. In a
+  // shared chat a question says who it is for, and its record who answered.
+  const who = (entry.answeredBy && answeredLabel(entry.answeredBy, viewer)) || forLabel(entry.request.for, viewer)
+  const label = entry.request.kind === 'approval' ? APPROVAL_LABEL : who && <span className="owner-requests__who">{who}</span>
   const tag = entry.state === UPDATED || entry.state === CHANGED ? 'Updated' : ''
   if (!label && !tag) return null
   return (
@@ -703,11 +713,12 @@ function requestLinks(links, onInternalNav) {
 // prompt, the context and the links.
 export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
-  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null, viewer = OWNER_VIEWER,
 }) {
   const { request, state, answer, files } = entry
   const { prompt, links } = linkedPrompt(request)
   const editable = isEditable(state)
+  const waiting = state === WAITING
   // A draft for an older revision keeps its text; its picks answered other options.
   const picked = state === UPDATED ? [] : (answer?.selected || [])
   // A pressed restart says so in its option's place, so nothing moves.
@@ -726,7 +737,7 @@ export function answerEntry({
   const replyOn = Boolean(answer?.text) && !aside
   return (
     <>
-      {!nested && entryHead(entry)}
+      {!nested && entryHead(entry, viewer)}
       {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={prompt} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{contextText(request)}</div>}
       {!nested && requestChanges(request)}
@@ -755,7 +766,7 @@ export function answerEntry({
               descriptionId: `${textId}-opt${option.id}`,
               role,
               active: picked.includes(option.id),
-              dimmed: !editable && !picked.includes(option.id),
+              dimmed: !editable && !waiting && !picked.includes(option.id),
               inactive: !editable,
               selectionRef,
               onPick: () => dispatch({ type: 'pick', request, optionId: option.id }),
@@ -782,7 +793,8 @@ export function answerEntry({
             </div>
           )}
           <CustomAnswerArea
-            answered={!editable}
+            answered={!editable && !waiting}
+            disabled={waiting}
             canSubmit={canSubmit}
             placeholder={request.kind === 'restart' ? 'Or tell me what you’d like to do instead…'
               : request.kind === 'approval' || request.kind === 'edit_mode' ? 'Or reply without deciding…'
@@ -884,10 +896,10 @@ export function SecretEntry({ chatId, entry, onDone }) {
  * entries as they were sent, read-only, in the block's own layout (the picks
  * marked, the typed reply in its box, the files under it). The rest of the
  * block is not drawn here; it stays open below. `answers` and `attachments` are a hidden request
- * continuation's `owner_answers` and `attachments`. Memoized: a chat with many
+ * continuation's `owner_answers` and `attachments`; `viewer` is who looks. Memoized: a chat with many
  * answers holds many of these, and the chat renders on every written word.
  */
-export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav, sending = false }) {
+export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav, sending = false, viewer = OWNER_VIEWER }) {
   const baseId = useId()
   const selectionRef = useRef(null)
   const details = useChecklistDetails(chatId)
@@ -900,7 +912,7 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
   // A closure without an answer draws nothing: the reply's activity has it.
   if (!view.entries.length) return null
   return (
-    <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Your answers">
+    <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Answers">
       <div className="qcard__questions">
         {view.entries.flatMap(entry => [
           entry === checklist[0] && checklistHead({ checklist }),
@@ -925,6 +937,7 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
                   textId: `${baseId}-${entry.index}`,
                   selectionRef,
                   dispatch: () => {},
+                  viewer,
                   canSubmit: false,
                   onInternalNav,
                   chatId,

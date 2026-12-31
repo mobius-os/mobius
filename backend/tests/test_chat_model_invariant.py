@@ -192,6 +192,7 @@ def test_programmatic_start_callers_share_one_model_guard():
     "app/agent_coordination.py:_wake_idle_recipient",
     "app/app_part_checks.py:ask_agent",
     "app/contribution_autopilot.py:spawn_round_turn",
+    "app/owner_input.py:continue_without_answer",
     "app/platform_update.py:resume_platform_conflict_resolver",
     "app/platform_update.py:spawn_platform_conflict_chat",
     "app/routes/apps.py:_start_conflict_resolver_turn",
