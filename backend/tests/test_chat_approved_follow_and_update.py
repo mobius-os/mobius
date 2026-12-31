@@ -433,6 +433,13 @@ def test_words_open_a_pull_request_with_follow_ups_off(unsent):
   assert apply(db, principal, card_id, cited)["request"]["autopilot"] is False
 
 
+@pytest.mark.parametrize("payload, allows", [
+  ({"operation": "submit", "autopilot": "true"}, "follow"), ({"operation": "submit", "autopilot": "false"}, "publish"),
+  ({"operation": "update_existing", "autopilot": True}, "publish"), ({"operation": "ready", "autopilot": True}, "publish")])
+def test_only_opening_a_pull_request_with_follow_ups_on_starts_following(payload, allows):
+  assert routes.ChatStatusIntent(action="publish", payload={"record_id": "rec1", "head_sha": NEXT, **payload}).allows == allows
+
+
 def test_an_app_created_conversation_opens_a_pull_request_only_with_follow_ups_off(unsent):
   db, principal, record = unsent
   db.get(models.Chat, principal.chat_id).created_by_app_id = 1

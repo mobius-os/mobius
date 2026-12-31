@@ -2001,8 +2001,12 @@ class ChatStatusIntent(BaseModel):
 
   @property
   def allows(self) -> str:
-    """The action whose approval rules apply. Publishing with follow-ups on also starts following."""
-    return "follow" if self.action == "publish" and self.payload.get("autopilot") else self.action
+    """The action whose approval rules apply. Opening a pull request with follow-ups on also starts following."""
+    if self.action == "publish":
+      publication = ChatPublish.model_validate(self.payload)
+      if publication.operation == "submit" and publication.autopilot:
+        return "follow"
+    return self.action
 
   @model_validator(mode="after")
   def card_only(self):
