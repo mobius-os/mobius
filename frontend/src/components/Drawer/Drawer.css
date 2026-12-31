@@ -564,8 +564,7 @@
 /* The selected row is the open chat's title on the composer's frosted
    pigment with a one-pixel raised rim: no accent wash or accent text, but
    visible at a glance. It stays the same under the pointer, so the --surface
-   hover never competes with it. A project-owned chat paints the same surface
-   around both its controls. The fill is the row's own background, clipped to
+   hover never competes with it. The fill is the row's own background, clipped to
    the padding box so the transparent row gutters stay clear. The fallback
    restates the composer's recipe from index.css so the theme contrast audit,
    which knows only the palette, measures the title on the real pigment.
@@ -575,9 +574,6 @@
   color: var(--text);
   background: var(--drawer-selected, color-mix(in srgb, var(--surface-2) 60%, transparent));
   background-clip: padding-box;
-}
-.drawer__item:is(.drawer__item--active, [data-menu-open]),
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) {
   position: relative;
   isolation: isolate;
 }
@@ -585,8 +581,7 @@
 /* The one-pixel rim traces the fill's padding-box edge: the 10px corner
    less the 2px top and bottom gutters is 10px across and 8px down, so the
    rim and the pigment are one rounded shape without a second contour. */
-.drawer__item:is(.drawer__item--active, [data-menu-open]):not(.drawer__row--project-owned > .drawer__item)::before,
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open]))::before {
+.drawer__item:is(.drawer__item--active, [data-menu-open])::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -727,29 +722,6 @@
   min-width: 0;
 }
 
-/* Project-owned Recents rows select as one surface even though the destination
-   and project chip remain separate, valid buttons. The wrapper owns the wash;
-   both controls sit above it and therefore read as one full-width selection. */
-.drawer__row--project-owned {
-  width: 100%;
-  border: 0 solid transparent;
-  border-block-width: 2px;
-  background-clip: padding-box;
-  border-radius: 10px;
-}
-
-.drawer__row--project-owned:is(.drawer__row--active, :has(> [data-menu-open])) {
-  color: var(--text);
-  background: var(--drawer-selected);
-  background-clip: padding-box;
-}
-
-.drawer__row--project-owned.drawer__row--active .drawer__item,
-.drawer__row--project-owned .drawer__item[data-menu-open] {
-  color: inherit;
-  background: transparent;
-}
-
 /* The selected row reads as bold so the current destination is easy to spot:
    chats, Projects, Apps and Settings alike. A stroke over the
    regular glyphs thickens them like a semibold face while keeping every glyph
@@ -766,64 +738,11 @@
   --nav-icon-stroke: 0.75px;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .drawer__row--project-owned:not(.drawer__row--active, :has(> [data-menu-open])):hover {
-    background-color: var(--surface);
-  }
-
-  .drawer__row--project-owned:hover .drawer__item {
-    color: var(--text);
-    background: transparent;
-  }
-}
-
 /* Forced colours paint even transparent borders, so hide the row gutters on
    the canvas. The selected row's ::before rim stays forced visible and marks
    the selection on its own. */
 @media (forced-colors: active) {
-  .drawer__item,
-  .drawer__row--project-owned { border-block-color: Canvas; }
-}
-
-/* Quiet project context: artwork carries identity while the name stays
-   secondary to the chat or artifact that owns the row. */
-.drawer__project-chip {
-  flex: 0 0 auto;
-  position: relative;
-  z-index: 1;
-  max-width: 34%;
-  min-height: 28px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-right: 6px;
-  padding: 2px 4px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--muted);
-  background: transparent;
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.drawer__project-chip .project-identity-icon { flex: 0 0 16px; }
-.drawer__project-chip > span:last-child {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.drawer__project-chip:hover {
-  color: var(--text);
-  background: var(--surface);
-}
-.drawer__project-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-/* The project chip needs more colour to hold its identity on a light canvas. */
-[data-theme="light"] .drawer__project-chip {
-  color: color-mix(in srgb, var(--project-color) 72%, var(--text));
-  border-color: color-mix(in srgb, var(--project-color) 42%, var(--border-light));
-  background: color-mix(in srgb, var(--project-color) 20%, var(--bg));
+  .drawer__item { border-block-color: Canvas; }
 }
 
 /* Every quick row swipe uses native scrolling, including pins. Only a

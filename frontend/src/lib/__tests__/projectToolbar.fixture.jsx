@@ -2,7 +2,10 @@
 // an in-page fake backend (projectToolbarMounted.test.js). `?show=` picks what
 // is open: website, unbuilt (a website not built yet), pdf (built from sources that changed since, so it says so),
 // editor (a changed file whose edits the server refuses), or file (a changed PDF
-// in the project). `window.lostOutput` makes a rebuilt artifact's output fail. `?name=1` adds the
+// in the project). `?text=` names the file the editor opens and `&chars=` how long
+// it is; `&beside=` names a second, short file, shown by
+// `window.showFile(path)`. `window.changeElsewhere(chars)` gives the edited
+// file that length, as someone else's change. `window.lostOutput` makes a rebuilt artifact's output fail. `?name=1` adds the
 // Back button and name the bar has where no tab says them, and `?project=` names
 // the project Back leads to. All content invented.
 import React from 'react'
@@ -53,24 +56,40 @@ window.fetch = async (input, options) => {
   return json({})
 }
 
-const change = { path: show === 'file' ? 'notes/plan.pdf' : 'notes/plan.md', status: 'modified', additions: 1200, deletions: 340 }
+const beside = params.get('beside') && `notes/${params.get('beside')}`
+const change = { path: show === 'file' ? 'notes/plan.pdf' : `notes/${params.get('text') || 'plan.md'}`, status: 'modified', additions: 1200, deletions: 340 }
+const table = chars => 'day,loaves\n'.padEnd(chars, `1,${'rye '.repeat(200)}\n`)
+let text = params.has('chars') ? table(Number(params.get('chars'))) : 'Plant beans.\n'
+let revision = 1
+window.changeElsewhere = chars => {
+  text = table(chars)
+  revision += 1
+  window.dispatchEvent(new CustomEvent('mobius:project-change', { detail: { projectId: 'garden', change: { path: change.path } } }))
+}
 const fileSource = {
   id: 'garden',
   readOnly: false,
+  liveSync: true,
+  changes: async () => json({ cursor: 1, changes: [] }),
   filesKey: path => ['files', path],
   gitStatusKey: () => ['git'],
   gitDiffKey: path => ['git', path],
   files: async path => json({ path, entries: path ? [{ name: change.path.split('/').pop(), path: change.path, type: 'file', size: 20 }] : [{ name: 'notes', path: 'notes', type: 'directory' }] }),
   gitStatus: async () => json({ available: true, branch: 'main', head: 'abc', repository_scope: 'project', changes: [change], counts: { modified: 1 }, line_stats: change }),
   gitDiff: async () => json({ available: true, ...change, patch: 'diff --git a/notes/plan.md b/notes/plan.md\n--- a/notes/plan.md\n+++ b/notes/plan.md\n@@ -1 +1 @@\n-Old\n+New\n' }),
-  readFile: async path => show === 'file' ? new Response(twoPagePdf(), { headers: { 'Content-Type': 'application/pdf' } }) : json({ path, content: 'Plant beans.\n', revision: 'r1' }),
+  readFile: async path => show === 'file' ? new Response(twoPagePdf(), { headers: { 'Content-Type': 'application/pdf' } }) : json({ path, content: path === beside ? 'Plant beans.\n' : text, revision: path === beside ? 'r1' : `r${revision}` }),
   writeFile: async () => json({ detail: 'The disk is full.' }, 507),
   invalidate: async () => {},
 }
 
 const requestedFile = { path: change.path, key: 1 }
+function Tabs() {
+  const [file, setFile] = React.useState(change.path)
+  window.showFile = setFile
+  return <ProjectFinder projectId="garden" projectName="Garden" fileSource={fileSource} file={file} openFiles={[change.path, beside].filter(Boolean)} onOpenFile={setFile} />
+}
 const screen = ['editor', 'file'].includes(show)
-  ? <ProjectFinder projectId="garden" projectName="Garden" fileSource={fileSource} {...(named ? { requestedFile } : { file: change.path, openFiles: [change.path], onOpenFile() {} })} />
+  ? named ? <ProjectFinder projectId="garden" projectName="Garden" fileSource={fileSource} requestedFile={requestedFile} /> : <Tabs />
   : <ArtifactWorkspace projectId="garden" projectName={params.get('project') || 'Garden'} artifactId={show} onOpenProject={named ? () => {} : undefined} allowOpenInNewTab />
 
 createRoot(document.getElementById('root')).render(

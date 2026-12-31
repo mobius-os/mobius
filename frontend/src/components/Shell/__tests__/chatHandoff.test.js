@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 
 const shell = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
 const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
+const intentNavigation = readFileSync(new URL('../useAppIntentNavigation.js', import.meta.url), 'utf8')
 const paneChatView = readFileSync(new URL('../PaneChatView.jsx', import.meta.url), 'utf8')
 const drawer = readFileSync(new URL('../../Drawer/Drawer.jsx', import.meta.url), 'utf8')
 const drawerCss = readFileSync(new URL('../../Drawer/Drawer.css', import.meta.url), 'utf8')
@@ -389,7 +390,7 @@ test('direct chat actions hand focus to the destination composer', () => {
   assert.match(selectChat,
     /navTo\('chat', \{ chatId: id \}\)[\s\S]*if \(focusComposer\) focusSelectedChatComposer\(id\)/,
     'drawer and settings chat selection must focus after requesting navigation')
-  assert.match(shell,
+  assert.match(intentNavigation,
     /target\.focusComposer === true[\s\S]*requestComposer\(target\.chatId, \{ focus: true \}\)/,
     'the shared header navigation boundary preserves title-only search focus')
   assert.match(chatView,

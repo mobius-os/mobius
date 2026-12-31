@@ -183,21 +183,21 @@ test('archived chats leave Pinned and Recents for Archived, newest archive first
   assert.deepEqual(result.archived.map(row => row.item.id), ['newer', 'older', 'stale-pin'])
 })
 
-test('project chats stay out of Recents but keep an explicit pin', () => {
+// The project's own sidebar lists them all; one waiting on the owner marks its
+// project in the Projects list (Shell's projectLiveStates), archived or not.
+test("a project's chats are in none of the drawer's sections, pinned and archived included", () => {
   const project = { id: 'p1', name: 'Thesis' }
-  const plain = { id: 'plain', has_messages: true, activity_at: '2026-11-05T09:00:00' }
-  const inProject = {
-    id: 'in-project', has_messages: true, activity_at: '2026-11-05T10:00:00', project,
-  }
-  const pinnedInProject = {
-    id: 'pinned-in-project', has_messages: true, project,
-    pinned_at: '2026-11-05T08:00:00',
-  }
-
-  const result = buildDrawerSections([plain, inProject, pinnedInProject], [], [])
+  const inProject = { has_messages: true, activity_at: '2026-11-05T10:00:00', project }
+  const result = buildDrawerSections([
+    { id: 'plain', has_messages: true, activity_at: '2026-11-05T09:00:00' },
+    { ...inProject, id: 'in-project' },
+    { ...inProject, id: 'pinned-in-project', pinned_at: '2026-11-05T08:00:00' },
+    { ...inProject, id: 'archived-in-project', archived_at: '2026-11-05T08:00:00', owner_input_kind: 'question' },
+  ], [])
 
   assert.deepEqual(result.recents.map(row => row.item.id), ['plain'])
-  assert.deepEqual(result.pinned.map(row => row.item.id), ['pinned-in-project'])
+  assert.deepEqual(result.pinned, [])
+  assert.deepEqual(result.archived, [])
 })
 
 test('an archived chat waiting on the owner stays in Archived, not Recents', () => {
@@ -217,19 +217,6 @@ test('an archived chat waiting on the owner stays in Archived, not Recents', () 
     assert.deepEqual(result.pinned, [], 'a stale archived pin never resurfaces in Pinned')
     assert.deepEqual(result.archived.map(row => row.item.id), ['update-resolver'])
   }
-})
-
-test('a waiting archived project chat stays in Archived, never out of sight', () => {
-  const row = {
-    id: 'project-chat', has_messages: true, archived_at: '2026-09-20T08:00:00',
-    project: { id: 'p1', name: 'Project' }, owner_input_kind: 'question',
-  }
-
-  const result = buildDrawerSections([row], [], [])
-
-  assert.deepEqual(result.recents, [])
-  assert.deepEqual(result.pinned, [])
-  assert.deepEqual(result.archived.map(entry => entry.item.id), ['project-chat'])
 })
 
 test('an ordinary waiting chat keeps its usual Pinned or Recents place', () => {

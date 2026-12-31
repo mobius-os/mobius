@@ -60,6 +60,25 @@ test('a plain click on a link to another origin is never taken over, even with s
   }
 })
 
+test('a link the shell has no place for is followed normally instead of being swallowed', () => {
+  const NOT_PLACES = [
+    'https://mobius.test/apps/social/',
+    '/shell/',
+    '/shell/?view=unknown',
+    '/shell/?chat=..%2Fstorage',
+  ]
+  for (const href of NOT_PLACES) {
+    const event = clickEvent()
+    const handled = withWindowLocation('https://mobius.test/shell?chat=current', () => (
+      openInternalLink(event, href, () => {
+        throw new Error('the shell has nothing to open for this link')
+      })
+    ))
+    assert.equal(handled, false, href)
+    assert.equal(event.prevented, false, href)
+  }
+})
+
 test('modified and secondary clicks keep the browser default for an internal link', () => {
   for (const extra of MODIFIED_OR_SECONDARY_CLICKS) {
     const event = clickEvent(extra)

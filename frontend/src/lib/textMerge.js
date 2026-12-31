@@ -107,14 +107,21 @@ function touches(first, second) {
   return first.start < second.end && second.start < first.end
 }
 
+// One at a time: a call takes only so many arguments, fewer than a long file
+// has lines, so `out.push(...lines)` would throw.
+function append(out, lines) {
+  for (const line of lines) out.push(line)
+}
+
 function applyWithin(base, start, end, changes) {
   const out = []
   let at = start
   for (const change of changes) {
-    out.push(...base.slice(at, change.start), ...change.lines)
+    append(out, base.slice(at, change.start))
+    append(out, change.lines)
     at = change.end
   }
-  out.push(...base.slice(at, end))
+  append(out, base.slice(at, end))
   return out
 }
 
@@ -175,26 +182,26 @@ export function mergeText(base, mine, theirs, { keepBothAdditions = false } = {}
   const clashes = []
   let at = 0
   for (const group of groups) {
-    out.push(...baseLines.slice(at, group.start))
+    append(out, baseLines.slice(at, group.start))
     const own = group.changes.filter(change => change.side === 'mine')
     const other = group.changes.filter(change => change.side === 'theirs')
     const mineText = applyWithin(baseLines, group.start, group.end, own)
     if (own.length && other.length) {
       const theirText = applyWithin(baseLines, group.start, group.end, other)
       if (keepBothAdditions && group.start === group.end) {
-        out.push(...bothAdditions(mineText, theirText))
+        append(out, bothAdditions(mineText, theirText))
       } else {
         if (mineText.join('') !== theirText.join('')) {
           clashes.push({ line: out.length, mine: mineText.join(''), theirs: theirText.join('') })
         }
-        out.push(...mineText)
+        append(out, mineText)
       }
     } else {
-      out.push(...applyWithin(baseLines, group.start, group.end, own.length ? own : other))
+      append(out, applyWithin(baseLines, group.start, group.end, own.length ? own : other))
     }
     at = group.end
   }
-  out.push(...baseLines.slice(at))
+  append(out, baseLines.slice(at))
   return { text: out.join(''), clashes }
 }
 
