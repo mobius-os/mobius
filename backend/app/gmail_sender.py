@@ -75,7 +75,8 @@ _APP_CHAT_RULE = (
   "In an app's chat an email goes out only from a saved draft, once the owner has approved it as it is. "
   "Save it with `create_draft` (for a reply, with `replyToMessageId`), then call `send_message` with only its "
   "`draftId`: Möbius shows the owner the email and sends it when they allow it. Prefer plain `body`, or "
-  "`htmlBody` with simple tags and no colours or sizes: the owner is warned about formatting it cannot show."
+  "`htmlBody` with only paragraphs, headings, lists, links and bold or italic words: the owner is warned about "
+  "any other formatting, such as tables, colours and spacing."
 )
 
 _DRAFT_FILES = (

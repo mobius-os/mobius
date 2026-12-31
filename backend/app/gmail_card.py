@@ -216,9 +216,10 @@ def _html_text(html: str) -> tuple[str, str, bool]:
 
 
 # HTML whose words people see as ``_html_text`` reads them: well-formed, only
-# these tags, and only attributes and styles that cannot hide, cover, add or
-# move any. A list of what is safe, never of what is not: mail apps keep adding
-# ways. Every pattern reads a value in one way only, so none can run for long.
+# these tags, and nothing that says where or how large words are. Tables,
+# margins, sizes, colours and alignment are never taken for plain text: enough
+# of any of them hides, covers or moves words. Every pattern reads a value in
+# one way only, so none can run for long.
 _WS = "[ \\t\\r\\n\\f]"  # HTML's own: a browser keeps any other space as text
 _VALUE = r"\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+"
 _TAG = re.compile(
@@ -226,71 +227,42 @@ _TAG = re.compile(
   rf"(?P<attrs>(?:{_WS}+[a-zA-Z][a-zA-Z-]*(?:=(?:{_VALUE}))?)*){_WS}*/?>")
 _ATTR = re.compile(rf"{_WS}+([a-zA-Z][a-zA-Z-]*)(?:=({_VALUE}))?")
 _DOCTYPE = re.compile(r"\s*<!doctype html[^<>]*>", re.IGNORECASE)
-# What may be directly in each part of a table, and each part's only places.
-_ROWS = {"table": {"thead", "tbody", "tr"}, "thead": {"tr"}, "tbody": {"tr"}, "tr": {"td", "th"}}
-_IN_TABLES = frozenset().union(*_ROWS.values())
 _VOID = frozenset(("br", "hr", "img", "meta", "wbr"))
-_CELLS = frozenset(("td", "th"))
-_BLOCKS = frozenset("blockquote body div h1 h2 h3 h4 h5 h6 li ol p ul".split())
-_TAGS = frozenset("a b blockquote body code div em h1 h2 h3 h4 h5 h6 head html i li ol p span strong u "
-                  "ul".split()) | _VOID | _IN_TABLES | {"table"}
-# Deeper nesting could push words out of view, one small margin at a time.
+_HEADINGS = frozenset(("h1", "h2", "h3", "h4", "h5", "h6"))
+_INDENTS = frozenset(("blockquote", "ol", "ul"))
+_TAGS = frozenset("a b body code div em head html i li p span strong u".split()) | _VOID | _HEADINGS | _INDENTS
 _MOST_NESTED = 40
 _MOST_INDENTED = 6
-_NUMBER = r"\d{1,2}"
-_PERCENT = r"\d{1,2}%|100%"
 _ATTRS = {name: re.compile(value, re.IGNORECASE | re.DOTALL) for name, value in {
   **dict.fromkeys(("alt", "charset", "cite", "class", "id", "lang", "rel", "src", "target"), ".*"),
-  **dict.fromkeys(("border", "cellspacing"), _NUMBER),
-  "cellpadding": r"[1-9]\d?",  # without any, two cells' numbers read as one
-  "clear": "all|left|right|both", "dir": "ltr|auto", "valign": "top|middle|bottom|baseline",
+  "clear": "all|left|right|both", "dir": "ltr|auto",
+  **dict.fromkeys(("height", "width"), r"\d{1,3}"),  # of pictures; no other tag here heeds them
 }.items()}
-# These say something else on some tags, such as floating a table beside text.
-_ATTRS_OF = {
-  **{(tag, "align"): re.compile("left|center|right", re.IGNORECASE) for tag in _BLOCKS | _CELLS | {"tr"}},
-  **{(tag, "width"): re.compile(_PERCENT) for tag in _CELLS | {"table", "hr"}},
-  **{("img", name): re.compile(r"\d{1,3}") for name in ("width", "height")},
-}
-_LENGTH = r"(?:0|auto|[1-3]?\d(?:\.\d{1,2})?(?:px|pt)|40px|[0-2]?(?:\.\d{1,2})?(?:em|ex))"
-_LINE = r"(?:[0-3](?:px)?|solid|none|#[0-9a-f]{3,6}|rgb\([\d, ]{5,15}\)|[a-z]{1,20})"
 _FONT = (r"(?:arial|helvetica|\"?helvetica neue\"?|verdana|tahoma|calibri|georgia|\"?segoe ui\"?|roboto"
          r"|\"?times new roman\"?|\"?courier new\"?|sans-serif|serif|monospace|system-ui|-apple-system)")
-_LETTERS = (rf"font-family:{_FONT}(?:, ?{_FONT}){{0,7}}|font-weight:(?:normal|bold|[1-9]00)"
-            r"|font-style:(?:normal|italic)|text-decoration:(?:none|underline)")
-_PLACE = (r"text-align:(?:left|start|center|right)|line-height:(?:1(?:\.\d{1,3})?|2|normal)"
-          rf"|(?:margin|padding)(?:-(?:top|right|bottom|left))?:{_LENGTH}(?: {_LENGTH}){{0,3}}")
-_LINES = rf"border(?:-(?:top|right|bottom|left))?(?:-(?:width|style|color))?:{_LINE}(?: {_LINE}){{0,2}}"
-# A margin or border around words in a line can cover the lines beside it, so
-# only what has a place of its own may have one.
-_STYLES = {tag: re.compile("|".join((_LETTERS, *more)), re.IGNORECASE) for tag, more in {
-  **dict.fromkeys(_TAGS, ()),
-  **dict.fromkeys(_BLOCKS, (_PLACE, r"max-width:[3-9]\d\dpx")),
-  "blockquote": (_PLACE, _LINES),
-  "table": (_PLACE, _LINES, "border-collapse:(?:collapse|separate)", "width:100%"),
-  **dict.fromkeys(_CELLS, (_PLACE, _LINES, "vertical-align:(?:top|middle|bottom|baseline)")),
-}.items()}
-_INDENTS = re.compile("margin|padding", re.IGNORECASE)
-# Spaces a browser keeps, enough of them to push the next words out of view.
-_GAP = re.compile(r"[^\S \t\r\n\f]{20}")
+_STYLE = re.compile(
+  rf"font-family:{_FONT}(?:, ?{_FONT}){{0,7}}|font-weight:(?:normal|bold)"
+  r"|font-style:(?:normal|italic)|text-decoration:(?:none|underline)", re.IGNORECASE)
+# How Gmail itself indents what a reply quotes.
+_QUOTE_STYLE = re.compile(
+  r"margin:0(?:px)? 0(?:px)? 0(?:px)? 0?\.8ex|padding-left:1ex"
+  r"|border-left:1px (?:#ccc solid|solid (?:#ccc|rgb\(204, ?204, ?204\)))", re.IGNORECASE)
+# As many spaces that a browser keeps, with no ordinary one to break the line
+# at, push the next words out of view.
+_MOST_KEPT_SPACES = 20
 
 
 def _reads_as_written(html: str) -> bool:
   if len(html) > _HTML_CHARS:
     return False
-  words = html_entities.unescape(re.sub(r"<[^<>]*>", "", html))
-  if _runs_both_ways(words) or _GAP.search(re.sub(r"[ \t\r\n\f]+", "", words)):
-    return False
   at = doctype.end() if (doctype := _DOCTYPE.match(html)) else 0
   open_tags: list[str] = []
-  indents: list[bool] = []  # which of them move what is in them
-  before = ""  # the tag just read
+  texts: list[str] = []
   while at < len(html):
-    parent = open_tags[-1] if open_tags else ""
     if html[at] != "<":
       end = html.find("<", at)
       end = len(html) if end < 0 else end
-      if parent in _ROWS and html[at:end].strip(" \t\r\n\f"):
-        return False  # shown above the table, not in it
+      texts.append(html[at:end])
       at = end
       continue
     tag = _TAG.match(html, at)
@@ -298,34 +270,29 @@ def _reads_as_written(html: str) -> bool:
       return False
     at = tag.end()
     if tag["end"]:
-      if name != parent or tag["attrs"]:
+      if not open_tags or name != open_tags.pop() or tag["attrs"]:
         return False
-      open_tags.pop()
-      indents.pop()
-    else:
-      if (parent in _ROWS or name in _IN_TABLES) and name not in _ROWS.get(parent, ()):
-        return False
-      if name == "thead" and before != "table":
-        return False  # shown first wherever it is
-      if (name == "a" and "a" in open_tags) or len(open_tags) == _MOST_NESTED:
-        return False
-      if not _harmless(name, _ATTR.findall(tag["attrs"])):
-        return False
-      if name not in _VOID:
-        if tag[0].endswith("/>"):
-          return False  # a browser leaves it open
-        open_tags.append(name)
-        indents.append(name in ("blockquote", "ol", "ul") or bool(_INDENTS.search(tag["attrs"])))
-        if sum(indents) > _MOST_INDENTED:
-          return False
-    before = "/" * bool(tag["end"]) + name
-  return not open_tags
+      continue
+    if not _harmless(name, _ATTR.findall(tag["attrs"])):
+      return False
+    if name in _VOID:
+      continue
+    if tag[0].endswith("/>"):
+      return False  # a browser leaves it open
+    if (name == "a" and "a" in open_tags) or (name in _HEADINGS and not _HEADINGS.isdisjoint(open_tags)):
+      return False
+    open_tags.append(name)
+    if len(open_tags) > _MOST_NESTED or sum(tag in _INDENTS for tag in open_tags) > _MOST_INDENTED:
+      return False
+  return not open_tags and _reads_in_order(html_entities.unescape("".join(texts)))
 
 
-def _runs_both_ways(words: str) -> bool:
-  """Whether they have letters written right to left, which can change the order
-  numbers and other words are read in."""
-  return any(unicodedata.bidirectional(char) in ("R", "AL", "AN") for char in words)
+def _reads_in_order(words: str) -> bool:
+  """Whether nothing in the words themselves moves them: letters written right
+  to left, which can change the order numbers are read in, or wide gaps."""
+  if any(unicodedata.bidirectional(char) in ("R", "AL", "AN") for char in words):
+    return False
+  return all(sum(map(str.isspace, stretch)) < _MOST_KEPT_SPACES for stretch in re.split(r"[ \t\r\n\f]+", words))
 
 
 def _harmless(tag: str, attrs: list[tuple[str, str]]) -> bool:
@@ -339,11 +306,10 @@ def _harmless(tag: str, attrs: list[tuple[str, str]]) -> bool:
       if html_entities.unescape(bare) != bare:
         return False
     elif name == "style":
-      if not all(_STYLES[tag].fullmatch(_one_spaced(rule)) for rule in value.replace("&quot;", '"').split(";") if rule.strip()):
+      rules = [_one_spaced(rule) for rule in value.replace("&quot;", '"').split(";") if rule.strip()]
+      if not all(_STYLE.fullmatch(rule) or (tag == "blockquote" and _QUOTE_STYLE.fullmatch(rule)) for rule in rules):
         return False
-    elif name.startswith("data-"):
-      continue
-    elif (allowed := _ATTRS_OF.get((tag, name)) or _ATTRS.get(name)) is None or not allowed.fullmatch(value):
+    elif not name.startswith("data-") and (name not in _ATTRS or not _ATTRS[name].fullmatch(value)):
       return False
   return True
 

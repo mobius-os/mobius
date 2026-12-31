@@ -524,8 +524,7 @@ MOVED = "formatting may hide, add or move words"
 
 
 def test_the_card_shows_what_a_formatted_email_says():
-  html = ("<!DOCTYPE html><html><body><div dir='ltr' style='margin: 0px; font-family: Arial'>Pay <b>Ana</b><br></div>"
-          "<table><tbody><tr><td>Total</td></tr></tbody></table>"
+  html = ("<!DOCTYPE html><html><body><div dir='ltr' style='font-family: Arial'>Pay <b>Ana</b><br></div><p>Total</p>"
           "<a href='https://evil.example'>your bank</a><img src='cid:att0' alt='logo'></body></html>")
   shown = _shown(_text("text/plain", "Pay Ana\n\nTotal\nyour bank\n[image: logo]"), _text("text/html", html))
   for words in ("Pay Ana", "Total", r"\<https\:\/\/evil\.example\> your bank", r"\[image\: logo\]"):
@@ -561,9 +560,13 @@ def test_the_card_shows_what_a_formatted_email_says():
   '<blockquote style="margin:0 40px;padding:0 40px">' * 30 + "not" + "</blockquote>" * 30 + "pay",
   "<ul><li>" * 7 + "not" + "</li></ul>" * 7, '<div style="width:100%;padding-left:40px">not</div>',
   "<pre>We will" + " " * 400 + "not pay</pre>", "We will " + "&nbsp;" * 300 + "not pay",
-  "We will " + "\u00a0 <b></b>&#160;" * 20 + "not pay", '<p style="margin-left:9em">not</p>',
+  "We will " + "\u00a0<b></b>&#160;" * 20 + "not pay", '<p style="margin-left:9em">not</p>',
   '<table><tr><td width="900">We will</td><td>not</td></tr></table>',
   '<table cellpadding="0" cellspacing="0"><tr><td>10</td><td>00 EUR</td></tr></table>', "<ol/><li>Hi</li>",
+  "<table><tr><td>Hi</td></tr></table>", '<p style="margin:0">Hi</p>', '<p align="right">Hi</p>',
+  "<p>We will</p>" + "<h6><div>" * 2 + "not" + "</div></h6>" * 2,
+  "We will " + ("&nbsp;" * 19 + '<b class="> x"></b>') * 16 + "not pay",
+  "We will " + ("&nbsp;" * 19 + "\u200d") * 16 + "not pay", "We will " + ("&#8195;" * 9 + ".") * 16 + "not pay",
   # Read apart by a browser.
   '<p title=a\u00a0class="><span hidden>">Do not </p>pay Bob', '<a href="https://a.example/?a=1&copy=2">in</a>',
 ])
@@ -581,8 +584,6 @@ def test_formatting_that_could_show_people_something_else_is_named_on_the_card(h
   '<blockquote class="gmail_quote" style="margin:0 0 0 .8ex;border-left:1px #ccc solid;padding-left:1ex">Hi</blockquote>',
   '<meta charset="utf-8"><a href="https://a.example/?a=1&amp;b=2" data-saferedirecturl="https://www.google.com/url">a<wbr>b</a>',
   "<ul><li><b>One</b></li></ul><ol><li>Two</li></ol><h2 style='font-family:Arial, sans-serif'>Hi</h2>",
-  '<table width="100%" cellpadding="4" style="border-collapse: collapse; width: 100%"><thead><tr><th align="left">Qty</th>'
-  '</tr></thead><tbody><tr><td style="border: 1px solid #ddd; padding: 8px">1</td></tr></tbody></table>',
 ])
 def test_ordinary_formatting_is_not_warned_about(html):
   assert MOVED not in _shown(_text("text/html", html))
