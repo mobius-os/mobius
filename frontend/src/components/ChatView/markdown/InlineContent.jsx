@@ -139,32 +139,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
         target="_blank"
         rel="noopener noreferrer"
         title={token.title || undefined}
-        onClick={(event) => {
-          if (!onInternalNav || !isPlainLeftClick(event)) return
-          let url
-          try {
-            url = new URL(href, window.location.href)
-          } catch {
-            return
-          }
-          const chatPath = url.pathname.match(/^\/chat\/([^/]+)\/?$/)
-          if (chatPath) {
-            url.pathname = '/shell'
-            url.searchParams.set('chat', decodeURIComponent(chatPath[1]))
-          }
-          const hasInternalTarget = (
-            (url.searchParams.has('app') && url.searchParams.get('app'))
-            || (url.searchParams.has('chat') && url.searchParams.get('chat'))
-          )
-          if (
-            url.origin === location.origin
-            && /^\/shell\/?$/.test(url.pathname)
-            && hasInternalTarget
-          ) {
-            event.preventDefault()
-            onInternalNav(url)
-          }
-        }}
+        onClick={event => openInternalLink(event, href, onInternalNav)}
       >
         <InlineContent
           tokens={token.tokens}
