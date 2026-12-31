@@ -6853,7 +6853,11 @@ export default function ChatView({
   // ends the open questions step aside, unless the owner is answering, and no
   // way down to them is offered.
   const ownerHeld = useOwnerRequestsHeld(chatId)
-  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause)
+  // A restart that will not continue by itself starts nothing before the owner's
+  // Resume or next message; after a crash, also marked manual, the server may
+  // start a turn sooner, and the questions step aside then.
+  const restartNeedsResume = pendingResumeBlock?.pause?.kind === 'restart' && !!pendingResumeBlock.pause.manual
+  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause || restartNeedsResume)
   const turnUnderway = ownerSending != null
     || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, queuePaused })
   const ownerBlockAside = useOwnerBlockAside({

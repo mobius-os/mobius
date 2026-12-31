@@ -320,6 +320,7 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
 // drawn too, and the chat continues by itself hours later, so a message sent
 // meanwhile waits in the queue. Any other name (`?parked=storage`) is a pause
 // of that kind that began with a message already queued.
+// `&manual=1`: the server left that pause to the owner's Resume.
 if (params.get('parked')) {
   const parked = params.get('parked')
   const pause = parked === '1' ? null
@@ -330,7 +331,8 @@ if (params.get('parked')) {
   messages.push({ role: 'user', id: 'u-parked', cid: 'c-parked', ts: now - 200000, content: 'Check the screenshots too.' },
     { role: 'assistant', id: 'run-parked', ts: now - 199000, blocks: [{ type: 'text', content: 'Parked partway through the screenshots.' },
       ...(pause ? [{ type: 'error', message: pause.message, resumable: true,
-        pause: { kind: pause.kind, ...(pause.provider && { provider: pause.provider }), check_at: new Date(now + pause.wait).toISOString() } }] : [])] })
+        pause: { kind: pause.kind, ...(pause.provider && { provider: pause.provider }), check_at: new Date(now + pause.wait).toISOString(),
+          ...(params.get('manual') && { manual: true }) } }] : [])] })
   blockRunId = 'run-parked'
 }
 // `?failedStart=1`: the owner's next message started a run that failed before

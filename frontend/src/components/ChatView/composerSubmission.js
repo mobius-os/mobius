@@ -28,7 +28,8 @@ export function queueAwaitsOwnerSend({ turnActive, pendingMessages }) {
 /** Whether a turn runs or the queue is about to start one: not a queue a Stop
  * held, nor a rejected message kept only for the owner to recover, nor any
  * queue behind a pause that waits (`queuePaused`: a provider limit, storage,
- * memory, a busy model), which can last hours with nothing running. */
+ * memory, a busy model, a restart that needs Resume), which can last hours
+ * with nothing running. */
 export function turnRunsOrWaits({ turnActive, pendingMessages, queuePaused = false }) {
   return turnActive || (!queuePaused && !queueAwaitsOwnerSend({ turnActive, pendingMessages })
     && (pendingMessages || []).some(row => !row.recoveryAvailable))
