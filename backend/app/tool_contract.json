@@ -1,6 +1,6 @@
 {
- "revision": 11,
- "digest": "d5a09e9f0c5210687c41c74c6848991b291c3e500c0673f2e3217abe56fd2ee2",
+ "revision": 12,
+ "digest": "44eda40de1dd0310f6bbbfd0f01e1877df3da7faa7255a8438b53e4781e59f35",
  "tools": [
   {
    "name": "spawn_agent",
@@ -364,7 +364,7 @@
        "owner_message",
        "found"
       ],
-      "description": "With resolve: owner_message when the owner answered in an ordinary message; found when you established it yourself (code, a document, a result). Only question requests can be resolved."
+      "description": "With resolve: owner_message when the owner answered in an ordinary message; found when you established it yourself (code, a document, a result). An approval is resolved only by words the owner typed on it: owner_message, with that option's exact label as answer."
      }
     },
     "required": [

@@ -318,6 +318,10 @@ def test_typed_text_never_approves_a_set_card(github):
   github.db.commit()
   assert github.db.get(models.OwnerInputRequest, card_id, populate_existing=True).status == "open"
   assert detail(step(github, "merge", 17, card_id)) == cards.ENDED["open"]
+  # Nor may the agent settle it by those words: they name no pull requests.
+  with pytest.raises(requests.RequestError, match="own tick"):
+    requests.settle_by_typed_words(github.db, row, option="Approve these pull requests",
+                                   cited={"revision": row.revision}, unchanged_since=row.updated_at)
 
 
 def test_not_now_allows_nothing(github):

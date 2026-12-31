@@ -1991,8 +1991,9 @@ class ChatStatusIntent(BaseModel):
                   "post-findings", "held-verdict"]
   payload: dict
   # The owner's approval given in chat: a message they typed in their own
-  # session, cited instead of asking with a card. The server checks only its
-  # provenance (owner_typed_messages); the agent judges what it approves.
+  # session, or their typed reply on a request card, cited instead of asking
+  # with a card. The server checks only its provenance (owner_typed_messages);
+  # the agent judges what it approves.
   owner_message: OwnerMessageCitation | None = None
   # The owner's live set card in this conversation that covers this step
   # (pull_set_approval): the step is then saved already answered by it.
@@ -2357,6 +2358,43 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
                                               expected_identity=identity, pr_job=pr_job)
 
 
+def _asks_exactly(spec: dict, action: str, body) -> bool:
+  """Whether an agent's card names exactly this guarded action in its work_key, and nothing beyond its four facts."""
+  wanted = {"action": action, "repo": str(getattr(body, "repo", "")).lower(),
+            "number": getattr(body, "number", None), "head_sha": getattr(body, "head_sha", None)}
+  return (owner_input_requests.pr_action_of(spec.get("work_key")) == wanted
+          and set(body.model_dump(exclude_none=True)) == set(PullIdentity.model_fields))
+
+
+WRITTEN_CARD_ANSWER = ("The owner wrote that on your own card for this action, which it settles too: add answer to "
+                       "owner_message, the exact label of the option their words chose. If they declined, take no "
+                       "action and withdraw the card. Nothing was sent.")
+
+
+def _written_card(db, intent: ChatStatusIntent, body, cited: dict | None):
+  """(card, chosen option's id) when the cited words were written on an agent's own open card for exactly this
+  action: that card is answered too, by the option the agent names (an agent orders its own options)."""
+  card = db.get(models.OwnerInputRequest, cited["request_id"]) if cited and cited.get("request_id") else None
+  if card is None or card.status != "open" or not _asks_exactly(card.spec_json or {}, intent.action, body):
+    return None
+  chosen = owner_input_requests.option_id(card.spec_json, intent.owner_message.answer)
+  if chosen is None:
+    raise HTTPException(422, WRITTEN_CARD_ANSWER)
+  return card, chosen
+
+
+def _settle_written_card(db, written, cited: dict, read_at) -> None:
+  """Answer that card in the caller's transaction, unless the owner wrote on it again since ``read_at``."""
+  if written is None:
+    return
+  card, chosen = written
+  if not owner_input_requests.stage_answered(
+      db, card, {**_owner_message_answer(cited), "selected": [chosen]}, revision=cited["revision"],
+      by=owner_input_requests.OWNER_MESSAGE_ANSWER, unchanged_since=read_at):
+    db.rollback()
+    raise HTTPException(409, owner_typed_messages.NEWER_CARD_REPLY)
+
+
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
@@ -2387,8 +2425,13 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
     _chat_status_actor(db, principal, intent.action)
+    # Read before the words are checked: a reply the owner types on that card meanwhile changes it.
+    replied = (db.get(models.OwnerInputRequest, intent.owner_message.request_id)
+               if intent.owner_message is not None and intent.owner_message.request_id else None)
+    read_at = replied.updated_at if replied is not None else None
     cited = (owner_typed_messages.verify(db, principal, intent.owner_message)
              if intent.owner_message is not None else None)
+    written = _written_card(db, intent, body, cited)
     if cited is not None:
       # Refused here, before anything is saved, when the message cannot cover it.
       await _cited_conditions(db, principal, intent.action, body)
@@ -2409,11 +2452,13 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
       # The owner already said yes in chat or on their set card: that settles the open card.
       if not owner_input_requests.stage_answered(
-          db, existing, settled[1], revision=existing.revision, by=settled[0]):
+          db, existing, settled[1], revision=existing.revision, by=settled[0],
+          unchanged_since=read_at if existing is replied else None):
         db.rollback()
         raise HTTPException(409, "The open approval changed. Ask again.")
       if cited is not None:
         owner_input_requests.stage_owner_message_record(db, existing, cited)
+        _settle_written_card(db, written, cited, read_at)
       db.commit()
       return _approved_by_message(existing.id, spec, cited) if cited is not None else _approved_by_set_card(
         existing.id, spec, covered)
@@ -2426,6 +2471,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         normalized["links"] = sheet["links"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
+      normalized["tick_only"] = intent.action in CARD_ONLY_ACTIONS
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
       claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
                          run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
@@ -2446,6 +2492,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     if cited is not None:
       db.flush()
       owner_input_requests.stage_owner_message_record(db, row, cited)
+      _settle_written_card(db, written, cited, read_at)
     db.commit()
     if cited is not None:
       return _approved_by_message(row.id, spec, cited)
@@ -2470,8 +2517,8 @@ def _approved_by_set_card(approval_id: str, spec: dict, covered: dict) -> dict:
 
 def _recheck_owner_message(db, principal, cited) -> None:
   """The cited message still verifies and still has the words it was approved with."""
-  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(
-    chat_id=cited["chat_id"], cid=cited["cid"]))
+  ref = {"request_id": cited["request_id"]} if cited.get("request_id") else {"cid": cited["cid"]}
+  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(chat_id=cited["chat_id"], **ref))
   if again["content_sha256"] != cited["content_sha256"]:
     raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 

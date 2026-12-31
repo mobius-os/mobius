@@ -958,27 +958,39 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
   )
 })
 
+// What the server records for a guarded action the owner's words approved (owner_input_requests.OWNER_MESSAGE_APPROVED).
+const APPROVED_IN_MESSAGE = 'Approved in your message'
+
+// What the owner's words did. An approval they answered names the option they
+// chose, without the approval tick: it may be the one that says no, and only
+// its label tells.
+function messageOutcome({ kind, selected: [chosen] }) {
+  if (kind === 'edit_mode') return { icon: 'approved', outcome: chosen }
+  return chosen === APPROVED_IN_MESSAGE ? { icon: 'approved', outcome: 'You approved' }
+    : { icon: 'ask', outcome: `You answered \u201c${chosen}\u201d` }
+}
+
 /**
- * An approval the owner gave in a message they typed: one quiet line naming
- * the action, with their words on request. Nothing was asked or tapped, so it
- * is not drawn as an answered block; one message can cover several actions,
- * and its words would repeat under each. Leave to change Möbius counts in this
- * chat only, so its line says that instead of claiming an approval.
+ * An approval the owner settled in words they typed: one quiet line naming
+ * the action and what they decided, with their words on request. Nothing was
+ * tapped, so it is not drawn as an answered block; one message can cover
+ * several actions, and its words would repeat under each. Leave to change
+ * Möbius counts in this chat only, so its line says that instead.
  */
 export function MessageApprovalRecord({ chatId, rowKey, answers }) {
   const [open, setOpen] = useDisclosureState(chatId, rowKey)
   const detailId = useId()
   return (
     <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside owner-requests-row--approved" data-key={rowKey}>
-      {answers.map((answer, i) => (
+      {answers.map(answer => ({ answer, ...messageOutcome(answer) })).map(({ answer, icon, outcome }, i) => (
         <div key={answer.key || i} className="chat__tool chat__tool--done chat__tool--compact owner-requests__unanswered">
           <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={`${detailId}-${i}`}
             onClick={event => {
               preserveTogglePosition(event.currentTarget)
               setOpen(value => !value)
             }}>
-            <span className="chat__tool-icon" data-tool-kind="approved" aria-hidden="true"><ActivityTypeIcon kind="approved" /></span>
-            <span className="chat__tool-name">{answer.kind === 'edit_mode' ? answer.selected[0] : 'You approved'}: {answer.prompt}</span>
+            <span className="chat__tool-icon" data-tool-kind={icon} aria-hidden="true"><ActivityTypeIcon kind={icon} /></span>
+            <span className="chat__tool-name">{outcome}: {answer.prompt}</span>
           </button>
           <p id={`${detailId}-${i}`} className="owner-requests__approved-words" hidden={!open}>
             In your message: {answer.text}

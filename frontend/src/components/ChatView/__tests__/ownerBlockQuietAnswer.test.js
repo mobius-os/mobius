@@ -76,8 +76,6 @@ test('a second tab derives the same latest block (desktop)', { skip }, async () 
     const first = await context.newPage()
     await first.goto(`${shell.origin}/shell/?chat=quiet&ended=2`)
     await live(first).first().waitFor()
-    // The message box takes the focus as the chat opens; typing sooner lands there.
-    await first.waitForFunction(() => document.activeElement?.closest('.chat__input'))
     await first.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Shared draft')
     await first.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Shared draft'))
     const second = await context.newPage()

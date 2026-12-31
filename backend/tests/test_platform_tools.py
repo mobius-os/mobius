@@ -647,7 +647,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   assert "platform derives the exact restart" in properties["kind"]["description"]
   assert "never restart yourself" in properties["kind"]["description"]
   assert "never to you" in properties["kind"]["description"]
-  assert "Only question requests can be resolved" in properties["source"]["description"]
+  assert "An approval is resolved only by words the owner typed on it" in properties["source"]["description"]
   wait_schema = tools[platform_tools.WAIT_TOOL_NAME]["inputSchema"]
   # Each form names its own requirements (the handler refuses a wrong
   # combination by name), so the schema itself requires nothing.

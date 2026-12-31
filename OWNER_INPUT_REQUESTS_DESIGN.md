@@ -415,11 +415,20 @@ card hides it.
   same `cid` is acknowledged (`status: duplicate`) without a second answer.
 - Picks and typed text never mix: a pick is an option id, typed text is text.
   An approval is settled only by exactly one of its own option ids; typed
-  text alone reaches the agent as a message and leaves it open. On an
+  text alone reaches the agent as a message and leaves it open. When those
+  words clearly choose, the agent settles it by naming the option (`resolve`,
+  `settle_by_typed_words`): the server checks that the owner typed them, in
+  their own session, on that request at its current wording, and shows them
+  the line with the option they chose. A reply the owner types meanwhile makes
+  that settlement fail. An app's approval and one that sends words in the
+  owner's name (`tick_only`, saved on every platform card; a card without it is
+  read as one) still need the tick. On an
   approval and a one-choice question a picked option is the whole answer:
   the panel sends a pick or the owner's reply (text and files), never both,
   and the server refuses both together (`answer_invalid`), so a reply never
-  grants an approval; a multiple-choice question takes picks and a reply
+  settles an approval by itself (a guarded GitHub action takes its words as a
+  citation, `owner_typed_messages.py`, only when they approve; words that
+  decline withdraw the card); a multiple-choice question takes picks and a reply
   together. A restart
   takes text only (settling it without restarting). A secret is never
   answered here. A participant other than the owner may answer only a
@@ -543,7 +552,7 @@ sent nothing.
 | Nothing is settled at a revision the owner was not shown | `offered` on every settlement path; the writer's own write asserts that revision (an answer, a reply left open, a press, a secret's claim or Cancel), and a platform withdrawal never overwrites an answer | `test_state_transition_table`, `test_stale_batch_refuses_whole_and_still_waits`, `test_an_answer_never_lands_on_a_reword_committed_after_its_check`, `test_a_secret_is_never_used_or_cancelled_past_an_edit_after_its_check`, `test_a_platform_withdrawal_never_overwrites_an_answer_committed_after_its_read` |
 | Answering some requests leaves the rest answerable | answers per request id, no card to retire | `test_answering_some_requests_leaves_the_rest_answerable_now_and_again`, `test_partial_answers_leave_secret_and_restart_offered` |
 | Two requests are told apart even with one prompt | answers keyed by request id | `test_duplicate_prompts_from_concurrent_edits_answer_by_id` |
-| An approval is granted only by an explicit option | option ids and text apart; one id of its own options | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
+| An approval is granted only by the owner: an explicit option, or their own words on it that the agent reads as one | option ids and text apart; one id of its own options; `settle_by_typed_words` verifies the words, the session and the wording | `test_an_approved_action_completes_only_after_the_owner_chose`, `test_text_typed_beside_picks_is_kept_apart_from_them` |
 | A restart is dispatched at most once | the wait's approval commits with the answer; a repeat finds it | `test_restart_now_dispatches_once_and_settles_the_request`, `test_restart_dispatches_once`, `test_a_press_whose_commit_never_landed_can_be_pressed_again_once` |
 | A reply never grants an approval | on an approval and a one-choice question a pick is the whole answer; a pick with text or files is `answer_invalid` | `test_a_pick_sent_with_a_reply_is_refused_where_one_excludes_the_other` |
 | A pressed restart reads as restarted once it happened (a press after Stop excepted; see Limits) | the activation check settles the press in the wait's commit | `test_the_ready_boot_a_press_caused_reads_it_as_restarted`, `test_a_press_after_answers_from_its_block_is_shown_in_their_record`, `test_attached_activation_is_steered_into_the_running_recovery`, `test_an_activation_carrier_that_was_not_queued_leaves_the_wait_owed` |

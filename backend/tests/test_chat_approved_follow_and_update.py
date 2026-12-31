@@ -216,6 +216,7 @@ def test_publish_card_quotes_the_update_and_lets_this_chat_send_it_once(update):
   assert card["links"] == [{"label": "See it in Contribute", "url": "/shell/?app=contribute&intent=review%3Arec1"}]
   # The counts and files are Git's, not the record's diff_stat.
   assert requests.shown_whole(card) and card["changes"] == {"files": 2, "added": 2, "removed": 0}
+  assert requests.typed_words_route(card) == "tick"  # words typed on it never publish
   # update-existing refuses this conversation's agent until the owner ticks.
   assert refused(press, db, principal, staged) == 403
   answer(db, approval_id)
