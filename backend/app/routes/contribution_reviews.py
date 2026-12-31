@@ -1999,12 +1999,19 @@ class ChatStatusIntent(BaseModel):
   # (pull_set_approval): the step is then saved already answered by it.
   set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
+  @property
+  def allows(self) -> str:
+    """The action whose approval rules apply. Publishing with follow-ups on also starts following."""
+    return "follow" if self.action == "publish" and self.payload.get("autopilot") else self.action
+
   @model_validator(mode="after")
   def card_only(self):
     # A review or a response goes out in the owner's name in words only its card quotes, so only their tick on it
     # sends one.
-    if self.action in CARD_ONLY_ACTIONS and self.owner_message is not None:
-      raise ValueError(f"a {'verdict is submitted' if self.action == 'verdict' else self.action + ' is approved'} "
+    if self.allows in CARD_ONLY_ACTIONS and self.owner_message is not None:
+      what = {"verdict": "verdict is submitted", "publish": "publish with follow-ups on is approved"}.get(
+        self.action, f"{self.action} is approved")
+      raise ValueError(f"a {what} "
                        "only on its own card: ask without owner_message")
     if self.set_card is not None and self.owner_message is not None:
       raise ValueError("name either set_card or owner_message, not both")
@@ -2373,9 +2380,11 @@ def _answers_shown_card(card: models.OwnerInputRequest | None, cited: dict, iden
     return False
   if cited.get("request_id") not in (None, card.id):
     return False
-  # A card shown before showing it was timed still has its creation time, and only its tick counts. A reply typed on
-  # the card touches it just before the reply is stamped.
-  return card.created_at < card.updated_at < datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
+  # A card that needs its tick: also every one saved before showing and "Not now" were timed.
+  if owner_input_requests.typed_words_route(card.spec_json) != "cite":
+    return False
+  # A reply typed on the card touches it just before the reply is stamped.
+  return card.updated_at < datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
 
 
 def _asks_exactly(spec: dict, action: str, body) -> bool:
@@ -2430,7 +2439,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   publication counts it only once its own card was shown (``_answers_shown_card``).
   """
   # A set card has no proof of the owner's own session, so a conversation an app created cannot use one.
-  asks = "set-card" if intent.set_card is not None else intent.action
+  asks = "set-card" if intent.set_card is not None else intent.allows
   _chat_status_actor(db, principal, asks)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
@@ -2496,7 +2505,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         normalized["links"] = sheet["links"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
-      normalized["tick_only"] = intent.action in CARD_ONLY_ACTIONS
+      normalized["tick_only"] = intent.allows in CARD_ONLY_ACTIONS
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
       claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
                          run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
@@ -2580,7 +2589,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   the same action twice. A request GitHub received stays spent, even one it
   refused.
   """
-  _chat_status_actor(db, principal, intent.action)
+  _chat_status_actor(db, principal, intent.allows)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
@@ -2604,7 +2613,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 
   # A released or transferred claim cannot carry consent into another acquisition.
   def authorize():
-    _chat_status_actor(db, principal, intent.action)
+    _chat_status_actor(db, principal, intent.allows)
     if cited is not None:
       # A deleted or rewritten message withdraws the approval it gave.
       _recheck_owner_message(db, principal, cited)

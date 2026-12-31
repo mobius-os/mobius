@@ -364,6 +364,83 @@ def test_a_message_never_publishes_what_its_card_had_not_shown(update, when):
   assert refused(press, db, principal, staged) == 403
 
 
+@pytest.mark.parametrize("then_not_now", [False, True])
+def test_a_publish_card_from_before_showing_was_timed_takes_only_its_tick(update, then_not_now):
+  """Such cards were saved `tick_only`, with no time for showing or for "Not now", so no message can be placed after."""
+  db, principal, _staged, _live = update
+  chat_id = principal.chat_id
+  card = db.get(models.OwnerInputRequest, ask(db, principal, update_intent())["approval_id"])
+  card.spec_json, card.shown_revision = {**card.spec_json, "tick_only": True}, card.revision
+  if then_not_now:
+    card.muted_revision = card.revision
+  db.commit()
+  assert card.created_at <= card.updated_at
+  say(db, chat_id, principal.owner.id, "publish it")
+  assert refused(ask, db, principal, with_citation(update_intent(), chat_id)) == 403
+  answer(db, card.id)
+  assert apply(db, principal, card.id, update_intent())["state"] == "granted"
+
+
+def new_pull_request(record, **choices):
+  """The ask to open this prepared pull request with these choices."""
+  return routes.ChatStatusIntent(action="publish", payload={
+    "record_id": "rec1", "operation": "submit", "head_sha": record["plan"]["head_sha"], **choices})
+
+
+@pytest.fixture
+def unsent(update, monkeypatch):
+  """A reviewed pull request that was never sent."""
+  db, principal, staged, _live = update
+  plan = {key: value for key, value in staged["plan"].items() if key != "pr_metadata"}
+  record = {**{key: value for key, value in staged.items() if key not in ("number", "url")},
+            "plan": {**plan, "action": "pr"}, "quality_review": {"state": "all_clear", "reviewed_head_sha": NEXT}}
+  _write(1, record)
+
+  async def target(_record):
+    return grants.publication.publication_target(NAME, "octocat")
+
+  async def changes(_record, **_asked):
+    return {"files": 2, "added": 2, "removed": 0, "list": FILES, "earlier_list": [], "commits": 1}
+
+  monkeypatch.setattr(grants.publication, "submit_target", target)
+  monkeypatch.setattr(grants, "reviewed_changes", changes)
+  return db, principal, record
+
+
+def test_only_the_tick_opens_a_pull_request_with_follow_ups_on(unsent):
+  """It also starts following, which allows later pushes and replies."""
+  db, principal, record = unsent
+  chat_id, owner_id = principal.chat_id, principal.owner.id
+  intent = new_pull_request(record, autopilot=True)
+  card_id = ask(db, principal, intent)["approval_id"]
+  assert requests.typed_words_route(db.get(models.OwnerInputRequest, card_id).spec_json) == "tick"
+  show(db, chat_id)
+  say(db, chat_id, owner_id, "yes, open the PR")
+  with pytest.raises(ValueError, match="only on its own card"):
+    with_citation(intent, chat_id)
+  answer(db, card_id)
+  assert apply(db, principal, card_id, intent)["request"]["autopilot"] is True
+
+
+def test_words_open_a_pull_request_with_follow_ups_off(unsent):
+  db, principal, record = unsent
+  intent = new_pull_request(record)
+  card_id = ask(db, principal, intent)["approval_id"]
+  show(db, principal.chat_id)
+  say(db, principal.chat_id, principal.owner.id, "yes, open the PR")
+  cited = with_citation(intent, principal.chat_id)
+  assert ask(db, principal, cited)["approval_id"] == card_id
+  assert apply(db, principal, card_id, cited)["request"]["autopilot"] is False
+
+
+def test_an_app_created_conversation_opens_a_pull_request_only_with_follow_ups_off(unsent):
+  db, principal, record = unsent
+  db.get(models.Chat, principal.chat_id).created_by_app_id = 1
+  db.commit()
+  assert refused(ask, db, principal, new_pull_request(record, autopilot=True)) == 403
+  assert ask(db, principal, new_pull_request(record))["state"] == "waiting_for_owner"
+
+
 def test_the_publish_grant_is_spent_only_while_the_cards_account_is_connected(update):
   db, principal, staged, _live = update
   intent = update_intent()

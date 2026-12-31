@@ -406,7 +406,8 @@ the card first, always. Once it was shown, the owner may answer in their own
 words instead of ticking ("yes, update the PR on GitHub"), on the card or in a
 later message here: cite those words as below (`request_id` for the card, `cid`
 for a message) and apply. A message from before the card was shown, or about a
-version that changed since, is refused.
+version that changed since, is refused. With follow-ups on, only the card's tick
+publishes, as for `follow`, and a conversation an app created cannot ask.
 
 A merged-parent successor is not offered: the owner sends it with Update PR in
 Contribute. Assigning someone to a pull request is not offered to agents either:
