@@ -90,6 +90,10 @@ const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
 const WINDOW_CHARS = 200_000
+// Edit is offered up to the size people can type in together
+// (text_sessions.MAX_SESSION_BYTES). An editor already open never closes
+// because its file grows.
+const EDIT_CHARS = 2 * 1024 * 1024
 
 // Matches the `project-finder (min-width: 680px)` container query that shows
 // the side pane beside the file list.
@@ -683,7 +687,7 @@ export default function ProjectFinder({
     setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
     onRequestedFileHandled?.()
     if (selected === requestedPath && loadedFileRef.current === requestedPath) {
-      if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
+      if (!readOnly && fileKind === 'text' && content.length <= EDIT_CHARS) setEditing(true)
       pendingEditRef.current = null
       return
     }
@@ -737,14 +741,11 @@ export default function ProjectFinder({
     [fileKind, content],
   )
   const windowed = !!codeWindow?.windowed
+  const tooLargeToEdit = !readOnly && fileKind === 'text' && content.length > EDIT_CHARS
   const codeLike = selected && CODE_EXTS.has(extensionOf(selected))
   const htmlLike = selected && ['html', 'htm'].includes(extensionOf(selected))
   const markdownLike = selected && ['md', 'markdown'].includes(extensionOf(selected))
   const csvLike = selected && extensionOf(selected) === 'csv'
-  const csvRows = useMemo(
-    () => (fileKind === 'text' && csvLike && !windowed ? parseProjectCsv(content) : []),
-    [content, csvLike, fileKind, windowed],
-  )
   const selectedGitChange = useMemo(
     () => gitChanges.find(change => change.path === selected) || null,
     [gitChanges, selected],
@@ -763,6 +764,22 @@ export default function ProjectFinder({
   const fileView = viewSelection?.sourceId === source.id && viewSelection.path === selected ? viewSelection.mode : selectedGitChange?.status === 'deleted' ? 'changes' : previewable ? 'preview' : 'code'
   // The view switch shows only when there is something to switch between.
   const viewCount = Number(previewable) + Number(fileKind === 'text') + Number(!!gitStatus?.available)
+  // The table and the live preview are for smaller files. A view being edited in
+  // keeps what it opened with, though: swapped mid-word, it would close under
+  // the person typing. Until a newly shown file has loaded, the text here is
+  // the last one's, so it says nothing about this one. A table has an input for
+  // each cell, so it is kept only for what was typed in it: long text that
+  // comes from anywhere else opens as text, and stays that way.
+  const editorView = editing && loaded ? `${selected} ${fileView}` : ''
+  const [openedView, setOpenedView] = useState({ view: '', windowed: false, typed: null })
+  const outgrown = csvLike && windowed && !openedView.windowed && openedView.typed !== content
+  const kept = openedView.view === editorView && !outgrown
+  if (!kept) setOpenedView({ view: editorView, windowed, typed: null })
+  const plainView = editorView && kept ? openedView.windowed : windowed
+  const csvRows = useMemo(
+    () => (fileKind === 'text' && csvLike && !plainView ? parseProjectCsv(content) : []),
+    [content, csvLike, fileKind, plainView],
+  )
   function selectView(mode) { setViewSelection({ sourceId: source.id, path: selected, mode }) }
   function openChange(filePath) {
     setViewSelection({ sourceId: source.id, path: filePath, mode: 'changes' })
@@ -848,7 +865,7 @@ export default function ProjectFinder({
           setContent(data.content); setBaseline(data.content); setFileKind('text')
           loadedFileRef.current = selected
           if (pendingEditRef.current === selected) {
-            if (!readOnly && !windowedCode(data.content, WINDOW_CHARS).windowed) setEditing(true)
+            if (!readOnly && data.content.length <= EDIT_CHARS) setEditing(true)
             pendingEditRef.current = null
           }
           setRevision(data.revision || null); setRemoteChange(null)
@@ -1427,7 +1444,9 @@ export default function ProjectFinder({
   }
 
   function setCsvRows(rows) {
-    setContent(serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') }))
+    const typed = serializeProjectCsv(rows, { bom: content.startsWith('\uFEFF') })
+    setOpenedView(current => ({ ...current, typed }))
+    setContent(typed)
   }
 
   function updateCsv(rowIndex, columnIndex, value) {
@@ -1769,7 +1788,7 @@ export default function ProjectFinder({
                     </div>
                   )}
                   {['image', 'pdf', 'binary'].includes(fileKind) && <ToolbarButton label="Download" Icon={Download} action onClick={() => downloadFile()} />}
-                  {!readOnly && loaded && fileKind === 'text' && !windowed && !editing && (
+                  {!readOnly && loaded && fileKind === 'text' && !tooLargeToEdit && !editing && (
                     <ToolbarButton action onClick={() => { setEditing(true); selectView('code') }}><Pencil size={13} aria-hidden="true" /> Edit</ToolbarButton>
                   )}
                   {fileKind === 'text' && editing && (
@@ -1851,11 +1870,14 @@ export default function ProjectFinder({
                   </div>
                 </div>
               )}
+              {tooLargeToEdit && !editing && fileView === 'preview' && (
+                <p className="project-finder__notice" role="status">This file is too large to edit here. Download it to change it.</p>
+              )}
               <div className="project-finder__surface">
                 {fileView === 'changes' ? <ProjectFileDiff query={gitDiffQuery} changed={checkSelectedGitChange && gitDiff?.status !== 'clean'} dirty={dirty} layout={diffLayout} /> : fileLoading && fileKind === 'none' ? (
                   <div className="project-document__empty" role="status"><p>Opening file…</p></div>
                 ) : fileKind === 'text' ? (
-                  csvLike && fileView === 'preview' && !windowed ? (
+                  csvLike && fileView === 'preview' && !plainView ? (
                     <div className="project-sheet" data-editing={editing || undefined}>
                       {editing && <div className="project-sheet__toolbar" role="toolbar" aria-label="Spreadsheet actions">
                         <Button size="sm" variant="outline" onClick={appendCsvRow}><Plus size={14} aria-hidden="true" /> Row</Button>
@@ -1869,7 +1891,7 @@ export default function ProjectFinder({
                         </table>
                       </div>
                     </div>
-                  ) : markdownLike && fileView === 'preview' && editing && !windowed ? (
+                  ) : markdownLike && fileView === 'preview' && editing && !plainView ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Markdown editor">
                         <span>Markdown</span>
@@ -1882,7 +1904,7 @@ export default function ProjectFinder({
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
                     <ProjectMarkdown key={selected} projectId={projectId} path={selected} text={content} readFile={source.readFile} onOpenFile={openFileAt} />
-                  ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
+                  ) : htmlLike && fileView === 'preview' && editing && !plainView ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
                         <span>Source</span>
@@ -1902,14 +1924,14 @@ export default function ProjectFinder({
                         ? <div className="project-document__empty" role="alert"><p>{htmlPreviewError}</p></div>
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
                     </div>
-                  ) : editing && !windowed ? (
+                  ) : editing ? (
                     <CodeEditor key={selected} ext={extensionOf(selected)} narrow={narrow} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                   ) : (
                     <div className="project-finder__code">
                       <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>
                       {windowed && (
                         <p className="project-finder__notice" role="status">
-                          Large file — showing lines 1–{codeWindow.shownLines.toLocaleString()} of {codeWindow.totalLines.toLocaleString()}. Download to see all of it.
+                          Large file — showing lines 1–{codeWindow.shownLines.toLocaleString()} of {codeWindow.totalLines.toLocaleString()}. {tooLargeToEdit ? 'It is too large to edit here. ' : ''}{readOnly || tooLargeToEdit ? 'Download' : 'Edit or download'} to see all of it.
                         </p>
                       )}
                       <div className={`project-finder__code-body${windowed || codeLike ? ' project-finder__code-body--numbered' : ''}`}>
