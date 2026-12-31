@@ -124,7 +124,7 @@ const STORE_POINTS = [
 // The listings the App Store window below shows, worded like the real Store. Workout is the one that
 // gets installed and opened.
 export const STORE_WINDOW_APPS = [
-  { id: 'habits', name: 'Habits', blurb: 'Build lasting routines with streaks and reminders.', owned: true },
+  { id: 'kanban', name: 'Kanban', blurb: 'Boards that open where you left off, and that your friends can join.', owned: true },
   { id: 'notes', name: 'Notes', blurb: 'Markdown notes with checklists, images, and search.', owned: true },
   { id: 'social', name: 'Social', blurb: 'Message other Möbius people and join the community board.', owned: true },
   { id: 'workout', name: 'Workout', blurb: 'Plan routines, log every set, explore exercises, and follow your progress.', owned: false },

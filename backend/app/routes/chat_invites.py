@@ -53,6 +53,7 @@ from app import (
 from app.database import SessionLocal, get_db
 from app.deps import Principal, acts_for_guest, get_current_owner, get_principal, reject_cross_site
 from app.net_utils import rate_limit_client
+from app.owner_input import continue_without_answer
 from app.request_body_limits import LARGEST_BODY_BYTES
 from app.timeutil import now_naive_utc
 
@@ -190,13 +191,14 @@ def check_invitation(request: Request, body: SecretBody, db: Session = Depends(g
 @router.post("/decline")
 @peer_limiter.limit("300/minute", key_func=_peer_everyone)
 @peer_limiter.limit("30/minute")
-def decline_invitation(request: Request, body: SecretBody, db: Session = Depends(get_db)):
+def decline_invitation(request: Request, body: SecretBody, background: BackgroundTasks, db: Session = Depends(get_db)):
   row = chat_shares.live_invitation(db, body.secret)
   if row is None:
     return {"status": "gone"}
   member = db.get(models.ChatShareMember, row.member_id)
   if member.joined_at is None:
-    chat_shares.remove(db, member)
+    closed = chat_shares.remove(db, member)
+    background.add_task(continue_without_answer, row.chat_id, closed)
   return {"status": "declined"}
 
 

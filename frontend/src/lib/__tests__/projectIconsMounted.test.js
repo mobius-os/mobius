@@ -1,6 +1,5 @@
 // Project icons in Chromium (projectIcons.fixture.jsx): the disc shows on a
-// selected search result, the sidebar's label centers its icon, and a color is
-// offered only where the icon would show it.
+// selected search result, and a color is offered only where the icon would show it.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mountedFixture } from './mountedFixture.mjs'
@@ -33,19 +32,6 @@ for (const theme of ['dark', 'light']) {
     }
   })
 }
-
-test('the sidebar’s project label centers its icon, and cuts off only the name', { skip }, async () => {
-  const page = await open({ surface: 'label' })
-  const offsets = await page.locator('.drawer__project-chip').evaluateAll(labels => labels.map(label => {
-    const middle = node => { const box = node.getBoundingClientRect(); return box.top + box.height / 2 }
-    const text = label.querySelector('.app-icon > span')
-    const range = document.createRange()
-    if (text) range.selectNodeContents(text)
-    return Math.abs(middle(text ? range : label.querySelector('svg')) - middle(label))
-  }))
-  for (const offset of offsets) assert.ok(offset <= 1, `off center by ${offset}px`)
-  assert.ok(await page.locator('.drawer__project-chip > span:last-child').last().evaluate(name => name.scrollWidth > name.clientWidth))
-})
 
 test('a project showing its app’s own icon is not offered a color it would not show', { skip }, async () => {
   const page = await open({ surface: 'list' }, { viewport: { width: 1000, height: 700 } })

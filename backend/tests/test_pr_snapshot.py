@@ -767,7 +767,7 @@ def test_an_app_created_chats_cards_are_judged_as_apply_judges_them(desk):
   card(desk, "card-1")
   assert desk.snap()["approvals"][0]["refusal"] is None
   card(desk, "card-2", action="close")
-  assert {item["refusal"] for item in desk.snap()["approvals"]} == {None, routes.APP_CHAT_ONLY_MERGES}
+  assert {item["refusal"] for item in desk.snap()["approvals"]} == {None, routes.APP_CHAT_REFUSED}
 
 
 def test_an_app_created_chats_open_merge_card_waits_for_the_owner(desk):
@@ -781,7 +781,7 @@ def test_an_app_created_chat_may_cite_a_message_only_for_a_merge(desk):
   _app_chat(desk)
   cited = desk.snap()["cited_message"]
   assert cited["merge"]["may_cite"] is True
-  assert cited["ready"] == {"may_cite": False, "why": routes.APP_CHAT_ONLY_MERGES}
+  assert cited["ready"] == {"may_cite": False, "why": routes.APP_CHAT_REFUSED}
 
 
 def test_a_merge_method_the_repository_no_longer_allows_is_listed_with_why(desk):

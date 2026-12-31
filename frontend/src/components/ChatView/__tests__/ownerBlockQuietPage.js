@@ -6,8 +6,13 @@ import assert from 'node:assert/strict'
 
 export const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
+// An opening chat is laid out but clipped away until it is shown, and sends
+// focus back out until then (useKeyboardBarrier in ChatView.jsx). Playwright
+// counts clipped rows as visible, so typing would land in the message box.
+const SHOWN = '.chat__scroll:not([aria-hidden="true"])'
+
 /** `withPage(viewport, mobile, query, run, preload)` for `shell`: a fresh
- * context at /shell/?chat=quiet<query>, once its owner block is drawn. */
+ * context at /shell/?chat=quiet<query>, once its owner block is shown. */
 export function quietPages(shell) {
   return async function withPage(viewport, mobile, query, run, preload = null) {
     const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
@@ -16,13 +21,13 @@ export function quietPages(shell) {
       page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
       if (preload) await page.addInitScript(preload)
       await page.goto(`${shell.origin}/shell/?chat=quiet${query}`)
-      await page.waitForSelector('.owner-requests-row [data-request-id]', { timeout: 60000 })
+      await page.waitForSelector(`${SHOWN} .owner-requests-row [data-request-id]`, { timeout: 60000 })
       return await run(page)
     } finally { await context.close() }
   }
 }
 
-export const live = page => page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]')
+export const live = page => page.locator(`${SHOWN} .owner-requests-row:not(.owner-requests-row--aside):visible [data-request-id]`)
 /** A mark of an ask outside its card ("Asked for approval"): none is ever drawn. */
 export const askedMark = page => page.locator('.owner-requests-row--aside:visible')
 export const precedingReply = page => page.evaluate(() => {

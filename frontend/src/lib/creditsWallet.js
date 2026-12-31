@@ -7,7 +7,7 @@
  */
 
 import { openerThemeToken } from '../utils/authWindow.js'
-import { creditsMoney, currencySymbol } from './creditsMoney.js'
+import { creditsFigure, creditsMoney, currencySymbol } from './creditsMoney.js'
 
 /** Statuses after which a purchase will not change again on its own. */
 const SETTLED = new Set(['paid', 'rejected', 'expired', 'needs_review'])
@@ -25,6 +25,11 @@ function pause(ms, signal) {
   })
 }
 
+
+/** Whether an open dispute stops bought credits. A debt alone does not count: buying pays it. */
+export function paymentDisputed(balance) {
+  return Boolean(balance?.held_micro > 0 || (balance?.restriction && !(balance.owed_micro > 0)))
+}
 
 /**
  * Wait for a purchase to settle after Stripe's window closes.
@@ -112,6 +117,19 @@ export function termsFor(terms, summary) {
 }
 
 /**
+ * Whether the Credits page has earnings to show. While this service has the
+ * creator market off (or has not said yet), only for someone with earnings,
+ * payout details or withdrawals already there, so nobody new is asked to set
+ * up payouts that cannot happen.
+ */
+export function showsEarnings(earnings, terms) {
+  if (!earnings) return false
+  if (terms && terms.creator_market_enabled !== false) return true
+  return Boolean(Number(earnings.earned) > 0 || earnings.recipient || earnings.withdrawals?.length
+    || earnings.quote || earnings.withdrawal_unresolved)
+}
+
+/**
  * Which Credits section Settings shows: the wallet once paired, the one-tap
  * connect card for an unpaired Möbius launched from mobius.you, or none (an
  * unpaired self-hosted Möbius pairs with a key from its credits operator).
@@ -140,21 +158,6 @@ export function canReconnect(summary) {
  */
 export function showsCreditsRow(summary) {
   return creditsSection(summary) !== null || summary?.mode === 'unknown'
-}
-
-/**
- * What the account page's Credits row shows at a glance: the spendable
- * balance, a debt, or that credits are not connected yet. Null when there is
- * nothing trustworthy to show (still loading or unreadable).
- */
-export function walletGlance(summary) {
-  if (creditsSection(summary) === 'connect') return { kind: 'unconnected' }
-  const balance = summary?.mode === 'customer' ? summary.balance : null
-  if (!balance) return null
-  if (balance.owed_micro > 0) return { kind: 'owed', figure: creditsMoney(balance.owed, balance.currency) }
-  return typeof balance.available === 'string'
-    ? { kind: 'balance', figure: creditsMoney(balance.available, balance.currency) }
-    : null
 }
 
 /** The time of day a line of activity happened, for rows under a day heading. */
@@ -206,6 +209,32 @@ export function showsActivity(entry) {
 }
 
 /**
+ * A day's entries with its model use as one line, where the latest of it was.
+ *
+ * Every answer from a Möbius model takes its own few credits, so a day of
+ * chats would otherwise bury the day's purchases.
+ */
+export function gatherModelUse(entries) {
+  const gathered = []
+  let use = null
+  for (const entry of entries) {
+    if (entry.kind !== 'model_funding' || entry.description !== MODEL_USE) {
+      gathered.push(entry)
+    } else if (use) {
+      use.amount_micro += entry.amount_micro
+    } else {
+      use = { ...entry }
+      gathered.push(use)
+    }
+  }
+  return gathered
+}
+
+// What the credits service calls credits a model call used
+// (services/credits/funding.py in the mobius.you repository).
+const MODEL_USE = 'Used Möbius models'
+
+/**
  * One line of wallet activity, in words.
  *
  * A charge is described by the service as "Used <seller>/<app>/<action>" and
@@ -234,21 +263,28 @@ export function activityLabel(entry) {
 }
 
 /**
- * The amount beside a line of activity: `{ text, way }`, `way` being what it
+ * The amount beside a line of activity: `{ text, way, credits }`, `way` being what it
  * did to the owner's money: 'in', 'out', or '' for a change that moved none
  * now (a debt, and held credits, which left the balance when they were held).
- * An amount under a cent is written in full rather than as £0.00.
+ * Earnings are money, written in full when under a cent rather than as $0.00.
+ * Everything else is a count of credits (`credits`), shown beside the coin.
  */
 export function activityAmount(entry, currency) {
   const raw = String(entry?.amount ?? '')
   const micro = Math.abs(Number(entry?.amount_micro) || 0)
-  const size = micro > 0 && micro < 10_000
-    ? String((micro / 1_000_000).toFixed(6)).replace(/0+$/, '')
-    : raw.replace(/^-/, '')
-  const text = creditsMoney(size, currency)
-  if (entry?.bucket === 'debt' || entry?.bucket === 'held') return { text, way: '' }
-  const out = raw.startsWith('-')
-  return { text: `${out ? '−' : '+'}${text}`, way: out ? 'out' : 'in' }
+  const credits = entry?.bucket !== 'earnings'
+  let text
+  if (!credits) {
+    const size = micro > 0 && micro < 10_000
+      ? String((micro / 1_000_000).toFixed(6)).replace(/0+$/, '')
+      : raw.replace(/^-/, '')
+    text = creditsMoney(size, currency)
+  } else {
+    text = creditsFigure(micro)
+  }
+  if (entry?.bucket === 'debt' || entry?.bucket === 'held') return { text, way: '', credits }
+  const out = Number(entry?.amount_micro) < 0
+  return { text: `${out ? '−' : '+'}${text}`, way: out ? 'out' : 'in', credits }
 }
 
 /**
@@ -297,12 +333,13 @@ export function typedMinor(text) {
 }
 
 /**
- * What keeping `amount` as credits asks. The service takes what is owed when
- * the owner answers, which may be more than `owed` (as last read, or ''), so
- * this never says the whole amount can be spent.
+ * What keeping `amount` of earnings as `credits` ("7,500 credits") asks. The
+ * service takes what is owed when the owner answers, which may be more than
+ * `owed` (as last read, or ''), so this never says the whole amount can be
+ * spent.
  */
-export function keepQuestion(amount, owed) {
-  return `Turn ${amount} of earnings into credits? Anything you owe${owed && ` (${owed} now)`} is paid first, and only what is left is added to what you can spend. This cannot be turned back into money.`
+export function keepQuestion(amount, credits, owed) {
+  return `Turn ${amount} of earnings into ${credits}? Anything you owe${owed && ` (${owed} now)`} is paid first, and only what is left is added to what you can spend. This cannot be turned back into money.`
 }
 
 /** What each withdrawal in the wallet's list is called. */

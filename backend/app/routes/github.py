@@ -988,7 +988,8 @@ def _known_publication_failure(
   PR's screenshots can be public while its receipt is still armed. Errors
   from later phases are raised with the push already witnessed and say so
   (for example, that the branch was pushed); they keep their own answer, and
-  their receipts are never released. The original code is kept as the cause,
+  their receipts are never released. An approval that ended keeps its own
+  words, because the owner's Stop did hold. The original code is kept as the cause,
   and its record patch (such as an uploaded image witness) for the retry.
   """
   if not any(
@@ -997,8 +998,11 @@ def _known_publication_failure(
   ):
     return exc, None
   cause = exc.code or "unrecorded"
+  message = _PUBLICATION_UNCONFIRMED
+  if cause == "set_card_ended":  # raised by the card itself, so its reason holds; these phases precede the code push
+    message = f"{exc.message} The code was not sent. Only its screenshots may already be public."
   return ContributionSubmitError(
-    _PUBLICATION_UNCONFIRMED, status_code=503, code="publication_unconfirmed",
+    message, status_code=503, code="publication_unconfirmed",
     detail=f"Cause: {cause}. {exc.detail}".strip(), record_patch=exc.record_patch,
   ), cause
 

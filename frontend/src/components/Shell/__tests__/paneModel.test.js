@@ -289,40 +289,104 @@ test('openTab dedups an already-open tab by focusing its pane, never duplicating
   assertInvariants(after)
 })
 
-test('opening a project in Standard keeps Standard and leaves no tab behind', () => {
-  const standard = paneModel.setSingleScreen(
-    paneModel.seedFromFlatTabs([makeTab('chat', 'a')]),
-    { kind: 'chat', id: 'a' },
-  )
-  assert.equal(standard.viewMode, 'single')
-  const after = paneModel.revealInBuilder(standard, tabModel.projectTab('p1'))
-  assert.equal(after, standard, 'Standard comes back unchanged')
-  assert.equal(after.viewMode, 'single', 'the owner is never switched into Builder')
-  assert.deepEqual(paneModel.flatten(after), [makeTab('chat', 'a')], 'no project tab is added')
+// ── The open project ────────────────────────────────────────────────────────
+
+const twoPanes = () => paneModel.normalize({
+  v: 1,
+  viewMode: 'panes',
+  layout: { id: 's0', dir: 'row', a: 'pA', b: 'pB', ratio: 0.5 },
+  panes: {
+    pA: { id: 'pA', tabs: [makeTab('chat', 'a')], activeTabKey: 'chat:a' },
+    pB: { id: 'pB', tabs: [makeTab('chat', 'b')], activeTabKey: 'chat:b' },
+  },
+  focusedPaneId: 'pB',
+  nextId: 2,
 })
 
-test('opening a project in Builder opens, activates and focuses its tab once', () => {
-  const builder = paneModel.normalize({
+test('a project opens over Standard and Builder alike, and leaving it brings back the same workspace', () => {
+  const standard = paneModel.setSingleScreen(
+    paneModel.seedFromFlatTabs([makeTab('chat', 'a')]), makeTab('chat', 'a'),
+  )
+  for (const ws of [standard, twoPanes()]) {
+    const inside = paneModel.openProject(ws, 'p1')
+    assert.equal(paneModel.activeContentRoute(inside).view, 'project')
+    assert.equal(paneModel.activeContentRoute(inside).projectId, 'p1')
+    assert.deepEqual(paneModel.flatten(inside), paneModel.flatten(ws), 'a project is never a tab')
+    const painted = paneModel.paintedWorkspace(inside)
+    assert.equal(painted.viewMode, 'single', 'it is the one screen, with no pane beside it')
+    assert.equal(paneModel.singleScreenKey(painted), 'project:p1')
+    assert.deepEqual(paneModel.openProject(inside, null), ws)
+    assertInvariants(inside)
+  }
+  assert.equal(paneModel.paintedWorkspace(standard), standard, 'nothing changes outside a project')
+})
+
+test('one project is open at a time: opening another leaves the first', () => {
+  const second = paneModel.openProject(paneModel.openProject(twoPanes(), 'p1'), 'p2')
+  assert.equal(second.project, 'p2')
+  assert.equal(paneModel.activeContentRoute(second).projectId, 'p2')
+})
+
+test('a project cannot be placed as a tab, while an app’s source still can', () => {
+  const ws = paneModel.openTab(twoPanes(), tabModel.projectTab('p1'))
+  assert.equal(paneModel.flatten(ws).some(tab => tab.kind === 'project'), false)
+  const source = paneModel.openTab(twoPanes(), tabModel.projectTab('app-source:7'))
+  assert.equal(source.panes.pB.activeTabKey, 'project:app-source:7')
+  assert.equal(paneModel.openProject(twoPanes(), 'app-source:7').project, undefined)
+})
+
+test('going into a project and out of it keeps a pending undo', () => {
+  let state = paneModel.initialWorkspaceState(twoPanes())
+  state = paneModel.workspaceReducer(state, { type: 'CLOSE_TAB', tabKey: 'chat:b' })
+  const { undo } = state
+  assert.ok(undo)
+  state = paneModel.workspaceReducer(state, { type: 'OPEN_PROJECT', projectId: 'p1' })
+  assert.equal(state.undo, undo)
+  const undone = paneModel.workspaceReducer(state, { type: 'UNDO_LAST' })
+  assert.ok(paneModel.paneOf(undone.ws, 'chat:b'))
+  assert.equal(undone.ws.project, 'p1', 'undo never moves the owner out of the project')
+  state = paneModel.workspaceReducer(state, { type: 'OPEN_PROJECT', projectId: null })
+  assert.equal(state.undo, undo)
+})
+
+test('a deleted project is left', () => {
+  const inside = paneModel.openProject(twoPanes(), 'gone')
+  assert.equal(paneModel.prune(inside, { liveProjectIds: ['kept'] }).project, undefined)
+  assert.equal(paneModel.prune(inside, { liveProjectIds: ['gone'] }), inside)
+})
+
+test('a reload returns to the open project with the workspace beneath it', () => {
+  const inside = paneModel.openProject(twoPanes(), 'p1')
+  assert.deepEqual(paneModel.parseWorkspace(paneModel.serializeWorkspace(inside)), inside)
+})
+
+test('a layout saved with projects as tabs opens the one on screen and keeps its panes', () => {
+  const project = id => ({ kind: 'project', id })
+  const saved = {
     v: 1,
     viewMode: 'panes',
     layout: { id: 's0', dir: 'row', a: 'pA', b: 'pB', ratio: 0.5 },
     panes: {
-      pA: { id: 'pA', tabs: [makeTab('chat', 'a')], activeTabKey: 'chat:a' },
-      pB: { id: 'pB', tabs: [tabModel.projectTab('p1'), makeTab('chat', 'b')], activeTabKey: 'chat:b' },
+      pA: { id: 'pA', tabs: [project('p1'), project('p2')], activeTabKey: 'project:p1', recentTabKeys: ['project:p1', 'project:p2'] },
+      pB: { id: 'pB', tabs: [makeTab('chat', 'b')], activeTabKey: 'chat:b', recentTabKeys: ['chat:b'] },
     },
     focusedPaneId: 'pA',
     nextId: 2,
-  })
-  const existing = paneModel.revealInBuilder(builder, tabModel.projectTab('p1'))
-  assert.equal(existing.viewMode, 'panes')
-  assert.equal(existing.focusedPaneId, 'pB', 'focus moves to the pane that holds it')
-  assert.equal(existing.panes.pB.activeTabKey, 'project:p1')
-  assert.equal(paneModel.flatten(existing).length, 3, 'never duplicated')
+  }
+  const restored = paneModel.parseWorkspace(JSON.stringify(saved))
+  assert.equal(restored.project, 'p1')
+  assert.equal(restored.viewMode, 'panes')
+  assert.deepEqual(restored.panes.pA.tabs, [tabModel.projectsTab()], 'the Projects list, once, where they were')
+  assert.equal(restored.panes.pA.activeTabKey, tabModel.PROJECTS_TAB_KEY)
+  assert.ok(paneModel.paneOf(restored, 'chat:b'))
+  assertInvariants(restored)
 
-  const fresh = paneModel.revealInBuilder(builder, tabModel.projectTab('p2'))
-  assert.equal(paneModel.flatten(fresh).filter(tab => tab.kind === 'project').length, 2)
-  assert.equal(fresh.panes[fresh.focusedPaneId].activeTabKey, 'project:p2')
-  assertInvariants(fresh)
+  const beside = paneModel.parseWorkspace(JSON.stringify({ ...saved, focusedPaneId: 'pB' }))
+  assert.equal(beside.project, undefined, 'one beside the chat in front does not cover it')
+
+  const standard = paneModel.parseWorkspace(JSON.stringify({ ...saved, viewMode: 'single', singleScreen: project('p2') }))
+  assert.equal(standard.project, 'p2')
+  assert.equal(paneModel.singleScreenKey(standard), tabModel.PROJECTS_TAB_KEY)
 })
 
 test('openTab preserves every explicitly opened tab beyond the former six-tab ceiling', () => {
@@ -646,10 +710,9 @@ test('prune drops dead-backed tabs; a null live set keeps everything', () => {
   assertInvariants(kept)
 })
 
-test('project deletion closes its project and artifact tabs in every workspace world', () => {
+test('project deletion leaves the project and closes its artifact tabs in every workspace world', () => {
   let ws = paneModel.seedFromFlatTabs([
     makeTab('chat', 'keep'),
-    tabModel.projectTab('project-a'),
     tabModel.artifactTab('project-a', 'site'),
     tabModel.artifactTab('project-b', 'report'),
   ])
@@ -659,6 +722,7 @@ test('project deletion closes its project and artifact tabs in every workspace w
   ws = paneModel.setSingleScreen(
     ws, tabModel.artifactTab('project-a', 'phone-preview'),
   )
+  ws = paneModel.openProject(ws, 'project-a')
 
   const state = paneModel.workspaceReducer(
     { ws, undo: { ws, label: 'older workspace' } },
@@ -669,6 +733,7 @@ test('project deletion closes its project and artifact tabs in every workspace w
     makeTab('chat', 'keep'),
     tabModel.artifactTab('project-b', 'report'),
   ])
+  assert.equal(state.ws.project, undefined)
   assert.equal(state.ws.singleScreen, null)
   assert.equal(state.undo, null, 'deleted project tabs cannot return through undo')
   assertInvariants(state.ws)
@@ -1746,38 +1811,6 @@ test('resolveInitialFocusedPaneView round-trips a real maximized 2-pane workspac
     paneModel.readFocusedPaneView(storage),
   )
   assert.equal(restored, bPane, 'a maximized pane survives a serialize→parse→resolve round-trip')
-})
-
-test('a project and one of its chats persist as two unique native workspace tabs', () => {
-  let ws = paneModel.seedFromFlatTabs([tabModel.projectTab('project-1')])
-  ws = paneModel.splitPaneWithTab(ws, tabModel.makeTab('chat', 'chat-1'), {
-    paneId: ws.focusedPaneId,
-    edge: 'right',
-    focus: false,
-  })
-  const restored = paneModel.parseWorkspace(paneModel.serializeWorkspace(ws))
-  assert.equal(paneModel.flatten(restored).filter(tab => tab.kind === 'project').length, 1)
-  assert.equal(paneModel.flatten(restored).filter(tab => tab.kind === 'chat').length, 1)
-  assert.ok(paneModel.paneOf(restored, 'project:project-1'))
-  assert.ok(paneModel.paneOf(restored, 'chat:chat-1'))
-  assert.notEqual(
-    paneModel.paneOf(restored, 'project:project-1').id,
-    paneModel.paneOf(restored, 'chat:chat-1').id,
-  )
-})
-
-test('project routes are derived from both builder focus and the single-screen slot', () => {
-  const builder = paneModel.seedFromFlatTabs([tabModel.projectTab('project-1')])
-  assert.deepEqual(paneModel.focusedContentRoute(builder), {
-    view: 'project', chatId: null, appId: null, projectId: 'project-1', paneId: 'p0',
-  })
-  const single = paneModel.setSingleScreen(
-    paneModel.setViewMode(builder, 'single'),
-    { kind: 'project', id: 'project-1' },
-  )
-  assert.deepEqual(paneModel.singleScreenRoute(single), {
-    view: 'project', chatId: null, appId: null, projectId: 'project-1', paneId: 'p0',
-  })
 })
 
 test('desktop density: tiers, minimum pane sizes and strip height follow the shell factor', () => {

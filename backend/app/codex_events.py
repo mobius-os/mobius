@@ -945,6 +945,15 @@ MOBIUS_INSUFFICIENT_CREDITS_MESSAGE = (
   "[Open Settings](/shell/?settings=mobius-models) to review your credit options."
 )
 
+# Credits held by a card dispute or a refund. Unlike the code above, buying
+# more may not help, so this must not send anyone to do that.
+_MOBIUS_CREDITS_RESTRICTED_RE = re.compile(r"credits_restricted")
+MOBIUS_CREDITS_RESTRICTED_MESSAGE = (
+  "M\u00f6bius declined this request: your credits are on hold because of a "
+  "disputed or refunded payment. [Open Settings](/shell/?settings=mobius-models) "
+  "to see what is happening before you buy more."
+)
+
 _CHATGPT_MODEL_UNAVAILABLE_RE = re.compile(
   r"[\"'](?P<model>[^\"']+)[\"'] model is not supported when using Codex "
   r"with a ChatGPT account",
@@ -989,6 +998,8 @@ def _codex_user_error(error_text: str | None) -> str | None:
     return MOBIUS_MAX_REQUEST_COST_MESSAGE
   if _MOBIUS_INSUFFICIENT_CREDITS_RE.search(error_text):
     return MOBIUS_INSUFFICIENT_CREDITS_MESSAGE
+  if _MOBIUS_CREDITS_RESTRICTED_RE.search(error_text):
+    return MOBIUS_CREDITS_RESTRICTED_MESSAGE
   match = _CHATGPT_MODEL_UNAVAILABLE_RE.search(error_text)
   if match is None:
     return error_text

@@ -1,6 +1,7 @@
 /* Keep the full-screen shell inside the actually visible mobile viewport. */
 
 import { useLayoutEffect } from 'react'
+import { guardPagePan } from './pagePanGuard.js'
 import {
   captureLayoutSpace,
   clientLengthToLayout,
@@ -48,34 +49,75 @@ export function fitShellToVisualViewport(root, viewport) {
   return true
 }
 
-export default function useShellVisualViewport(rootRef) {
+/**
+ * Keep the shell inside the visible viewport until the returned cleanup runs.
+ *
+ * To reveal a focused field, iOS pans the whole page by up to the keyboard's
+ * height. Following that pan with `top` keeps the shell in view, but the page's
+ * bottom edge still travels behind the translucent keyboard and leaves black
+ * where the page ends. Everything in `content` is already refitted above the
+ * keyboard, so there the pan reveals nothing: it is undone, and a drag may not
+ * start another. A field anywhere else (search, a window dialog) can still need
+ * the pan, so there it stays.
+ */
+export function keepShellInVisualViewport({ root, getContent, win = window }) {
+  const viewport = win.visualViewport
+  let frameRequest = 0
+  let touching = false
+  let releasePan = null
+
+  const typingInContent = () => {
+    const field = win.document.activeElement
+    // Touches inside an app's frame never reach this page, so a pan there can't
+    // be refused, and undoing it mid-drag would shake the screen.
+    return field?.tagName !== 'IFRAME' && !!getContent()?.contains(field)
+  }
+  const holdPage = held => {
+    if (held === !!releasePan) return
+    if (held) releasePan = guardPagePan({ win, shouldGuard: typingInContent })
+    else { releasePan(); releasePan = null }
+  }
+  const apply = () => {
+    frameRequest = 0
+    // A pinch-zoomed page pans on purpose.
+    const keyboardUp = fitShellToVisualViewport(root, viewport) && !(viewport.scale > 1.01)
+    holdPage(keyboardUp)
+    // Moving the page under a finger would fight the drag; touchend settles it.
+    if (keyboardUp && !touching && viewport.offsetTop > 0 && typingInContent()) win.scrollTo(0, 0)
+  }
+  const applySoon = () => {
+    if (!frameRequest) frameRequest = win.requestAnimationFrame(apply)
+  }
+  const trackTouch = event => {
+    touching = event.touches.length > 0
+    if (!touching && viewport.offsetTop > 0) applySoon()
+  }
+
+  const touchOptions = { capture: true, passive: true }
+  const listeners = [
+    [viewport, 'resize', applySoon],
+    [viewport, 'scroll', applySoon],
+    [win, 'resize', applySoon],
+    [win, 'pageshow', applySoon],
+    [win, 'touchstart', trackTouch, touchOptions],
+    [win, 'touchend', trackTouch, touchOptions],
+    [win, 'touchcancel', trackTouch, touchOptions],
+  ]
+
+  listeners.forEach(([target, ...args]) => target.addEventListener(...args))
+  apply()
+  return () => {
+    if (frameRequest) win.cancelAnimationFrame(frameRequest)
+    listeners.forEach(([target, ...args]) => target.removeEventListener(...args))
+    holdPage(false)
+    clearShellFrame(root)
+  }
+}
+
+export default function useShellVisualViewport(rootRef, contentRef) {
   useLayoutEffect(() => {
-    const viewport = window.visualViewport
     const root = rootRef.current
-    if (!viewport || !root) return undefined
-
-    let frameRequest = 0
-    const apply = () => {
-      frameRequest = 0
-      fitShellToVisualViewport(root, viewport)
-    }
-    const applySoon = () => {
-      if (!frameRequest) frameRequest = requestAnimationFrame(apply)
-    }
-
-    apply()
-    viewport.addEventListener('resize', applySoon)
-    viewport.addEventListener('scroll', applySoon)
-    window.addEventListener('resize', applySoon)
-    window.addEventListener('pageshow', applySoon)
-
-    return () => {
-      if (frameRequest) cancelAnimationFrame(frameRequest)
-      viewport.removeEventListener('resize', applySoon)
-      viewport.removeEventListener('scroll', applySoon)
-      window.removeEventListener('resize', applySoon)
-      window.removeEventListener('pageshow', applySoon)
-      clearShellFrame(root)
-    }
-  }, [rootRef])
+    if (!window.visualViewport || !root) return undefined
+    return keepShellInVisualViewport({ root, getContent: () => contentRef.current })
+  }, [rootRef, contentRef])
 }

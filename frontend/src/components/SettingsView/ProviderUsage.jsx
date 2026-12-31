@@ -31,6 +31,9 @@ export function UsageMeter({ usage, pending = false }) {
     )
   }
   if (!usage) return null
+  if (usage.kind === 'credits') {
+    return <span className="settings-provider-credits" title={usage.summary}>{usage.label}</span>
+  }
   const percent = clampUsagePercent(usage.percent)
   const tone = usageTone(percent)
   return (

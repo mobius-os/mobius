@@ -5,7 +5,7 @@ import { AppCreditsPaymentDialog } from '../../components/AppCanvas/AppCreditsDi
 
 const client = new QueryClient()
 client.setQueryData(['apps'], [])
-const POOR = { currency: 'gbp', available_micro: 0, available: '0.00' }
+const POOR = { currency: 'usd', available_micro: 0, available: '0.00' }
 window.presses = []
 window.reads = 0
 window.balance = POOR
@@ -24,7 +24,7 @@ const press = name => () => { window.presses.push(name) }
 createRoot(document.getElementById('root')).render(
   <QueryClientProvider client={client}>
     <AppCreditsPaymentDialog appId={1} appName="Market" busy={false} error=""
-      payment={{ id: 'p1', seller: 'ana', action: 'run', description: 'Run', price_micro: 400_000, price: '0.40', currency: 'gbp' }}
+      payment={{ id: 'p1', seller: 'ana', action: 'run', description: 'Run', price_micro: 400_000, price: '0.40', currency: 'usd' }}
       onCancel={press('cancel')} onPay={press('pay')} onClose={press('close')} onAddCredits={press('add')} />
   </QueryClientProvider>,
 )

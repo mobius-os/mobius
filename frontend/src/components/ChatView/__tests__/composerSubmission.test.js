@@ -106,8 +106,8 @@ test('a turn is under way while one runs or the queue is about to start one, nev
   assert.equal(underway(false, { cid: 'a', held: true }), false, 'held by a Stop')
   assert.equal(underway(false, { cid: 'a', recoveryAvailable: true }), false, 'rejected, kept for the owner')
   assert.equal(underway(false, { cid: 'a', recoveryAvailable: true }, { cid: 'b' }), true)
-  const paused = turnActive => turnRunsOrWaits({ turnActive, pendingMessages: [{ cid: 'a' }], limitPaused: true })
-  assert.equal(paused(false), false, 'queued until a provider limit resets')
+  const paused = turnActive => turnRunsOrWaits({ turnActive, pendingMessages: [{ cid: 'a' }], queuePaused: true })
+  assert.equal(paused(false), false, 'queued until the pause ends')
   assert.equal(paused(true), true, 'the turn that resumes it')
 })
 

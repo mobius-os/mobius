@@ -50,18 +50,22 @@
      a jump back down.
    - A size change (a composer line, a helper row) is applied in the same
      pre-paint pass that reports it, so hidden rows never peek for a frame.
-   - What a row opens (FootRise) makes the layer taller too, but the row was
-     tapped where it stands: partly sunk rows keep their offset in pixels as
-     it opens and closes. Keeping the share instead sank the row, and what it
-     had just opened, out of sight.
-   - Once mostly hidden they are inert: no taps, no focus.
+   - What a row or a queued message opens (FootRise) makes the travel longer
+     too, but the reader tapped with the rows where they stand: partly sunk
+     rows keep their offset in pixels as it opens and closes. Keeping the
+     share instead sank them, and what a row had just opened, out of sight.
+   - Once only a sliver of the top row still shows they are inert: no taps,
+     no focus. That is counted in pixels of their own height: a share of a
+     tall stack is more than a row, and the travel grows with what opens
+     below them.
    - With reduced motion they snap fully hidden or shown by direction. */
 import { useLayoutEffect } from 'react'
 import { FOOT_OPENED } from '../footHeight.js'
 
 // Within this of the end counts as the physical bottom (sub-pixel scrollTop).
 export const FOOT_REVEAL_BOTTOM_PX = 2
-export const FOOT_HIDDEN_AT = 0.75
+// Less than half a row left above the composer or the queue: too little to press.
+export const FOOT_COVERED_PX = 12
 export const READER_SCROLL_WINDOW_MS = 250
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 // Scroll-controller modes that hold the view at the conversation's live end.
@@ -118,13 +122,13 @@ export function readerScrollMotion(prev, next) {
 /** One frame of the hide offset.
  *  `frame`: { scrollTop, scrollHeight, clientHeight, height, opened, mode,
  *  readerScrolled, reducedMotion }; `opened` says that `height` includes
- *  something a row opened. Returns the next state; its `offset` is
+ *  something the reader opened. Returns the next state; its `offset` is
  *  in [0, frame.height]. */
 export function footRevealStep(state, frame) {
   const height = Math.max(0, Number(frame.height) || 0)
   const opened = !!frame.opened
   // The rows changed height (a helper came or left): keep how hidden they are.
-  // Something a row opened came or went: keep the row where it was tapped.
+  // Something the reader opened came or went: keep the rows where they were.
   // Rows out of sight take the new height itself: a share could round to just short of it, which reads as partly sunk.
   const gone = state.height > 0 && state.offset >= state.height
   const keepsPlace = opened || state.opened || !state.height
@@ -158,23 +162,26 @@ export function footRevealFraction({ offset, height }) {
 
 const round = value => Math.round(value * 1000) / 1000
 
-function applyReveal(foot, layer, state) {
+function applyReveal(foot, layer, state, rowsTravel = 0) {
   const fraction = footRevealFraction(state)
   foot.style.setProperty('--foot-hide', `${round(state.offset)}px`)
   foot.style.setProperty('--foot-hide-fraction', String(round(fraction)))
-  const hidden = fraction >= FOOT_HIDDEN_AT
+  const hidden = state.offset > 0 && rowsTravel - state.offset <= FOOT_COVERED_PX
   if (layer.inert !== hidden) layer.inert = hidden
   if (hidden) layer.setAttribute('data-hidden', '')
   else layer.removeAttribute('data-hidden')
 }
 
+// The rows' own height and the gap below them: sunk by this much, they are behind what is below.
+function rowsTravelOf(layer) {
+  return layer.offsetHeight + (Number.parseFloat(window.getComputedStyle?.(layer)?.marginBottom) || 0)
+}
+
 // Travel reaches the view bottom, including the composer and safe-area gap.
 // Floating navigation retains its shorter path above the composer.
 export function layerTravel(layer, foot) {
-  const height = layer.offsetHeight
-  if (!height) return 0
-  const gap = Number.parseFloat(window.getComputedStyle?.(layer)?.marginBottom) || 0
-  const rowsTravel = height + gap
+  if (!layer.offsetHeight) return 0
+  const rowsTravel = rowsTravelOf(layer)
   foot.style.setProperty('--foot-rows-travel', `${rowsTravel}px`)
   // offsetTop is layout-only: unlike a bounding rect it excludes our transform.
   const safeBottom = Number.parseFloat(window.getComputedStyle?.(foot)?.bottom) || 0
@@ -201,7 +208,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
     let pressing = false
     let readerScrolled = false
     // Read together, so no frame pairs one with the other's older value.
-    const measure = () => ({ height: layerTravel(layer, foot), opened: !!foot.querySelector?.(FOOT_OPENED) })
+    const measure = () => ({ height: layerTravel(layer, foot), rowsTravel: rowsTravelOf(layer), opened: !!foot.querySelector?.(FOOT_OPENED) })
     let size = measure()
     let state = FOOT_REVEAL_SHOWN
     let frame = 0
@@ -217,7 +224,7 @@ export default function useFootReveal(scrollRef, footRef, layerRef, active) {
         reducedMotion: !!motion?.matches,
       })
       readerScrolled = false
-      applyReveal(foot, layer, state)
+      applyReveal(foot, layer, state, size.rowsTravel)
     }
     const schedule = () => {
       if (!frame) frame = window.requestAnimationFrame(update)

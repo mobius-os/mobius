@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { listedProjectChats, liveProjectChat, projectChatActionsFor, projectChatIsListed, projectChatStatus, projectChatTabLabel } from '../projectChats.js'
+import { listedProjectChats, liveProjectChat, projectChatActionsFor, projectChatIsListed, projectChatStatus } from '../projectChats.js'
 
 test('a working project chat shows its live title and Working… instead of New chat · Empty', () => {
   const stale = { id: 'c1', title: null, has_messages: false, archived_at: null }
@@ -19,11 +19,6 @@ test('without a live row the project row stands as fetched', () => {
 test('an idle chat with messages needs no status word; archive still shows', () => {
   assert.equal(projectChatStatus({ has_messages: true }), null)
   assert.equal(projectChatStatus({ has_messages: true, archived_at: '2026-10-27' }), 'Archived')
-})
-
-test('project chat tabs are named for the chat so truncation keeps the title', () => {
-  assert.equal(projectChatTabLabel({ title: 'Fix the cover page', projectName: 'Thesis' }), 'Fix the cover page')
-  assert.equal(projectChatTabLabel({ title: null, projectName: 'Thesis' }), 'Thesis · New chat')
 })
 
 test('Remove from project is offered only once a project is known not to be shared', () => {

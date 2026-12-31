@@ -3689,6 +3689,8 @@
 .chat__input-actions {
   --mic-shift: 0px;
   --mic-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  /* A mic hidden behind a long draft waits for the leaving action too. */
+  --mic-fade-delay: 0.1s;
   --mic-slide-gap: 2px;
   position: relative;
   flex: none;
@@ -3702,6 +3704,7 @@
   --mic-travel: calc(var(--composer-slot) + var(--mic-slide-gap));
   --mic-shift: calc(-1 * var(--mic-travel));
   --mic-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --mic-fade-delay: 0s;
 }
 
 .chat__input-actions:dir(rtl):not(:has(> .chat__action--rest)) {
@@ -3756,7 +3759,7 @@
       transform 0.08s ease,
       translate 0.26s var(--mic-ease),
       visibility 0.26s,
-      opacity 0.16s ease;
+      opacity 0.16s ease var(--mic-fade-delay);
   }
 }
 

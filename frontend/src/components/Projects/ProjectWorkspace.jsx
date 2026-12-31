@@ -114,7 +114,7 @@ export default function ProjectWorkspace({
   // request already met (and perhaps closed since).
   onTabRequestHandled,
   visible = true,
-  // The project is the focused view, covering the content area (Shell.jsx).
+  // The project is what the owner is looking at.
   inFront = false,
   onBack,
   startRenaming = false,
@@ -230,8 +230,7 @@ export default function ProjectWorkspace({
     readFile: (nextPath, options) => api.projects.readFile(project.id, nextPath, options),
     search: (query, cursor, options) => api.projects.search(project.id, query, cursor, options),
   }, [fileSource, project.id])
-  // Ctrl+P (⌘P) opens the finder of the project in front: of two projects
-  // side by side, only the focused one's (each keeps its Search button).
+  // Ctrl+P (⌘P) opens the finder of the project in front.
   useEffect(() => {
     if (!inFront) return undefined
     const onKey = event => {
@@ -334,10 +333,8 @@ export default function ProjectWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sharedIdsKey])
   // A project in front opens on a chat, as a new Möbius chat does: its
-  // untouched blank, or a new one. Only the focused project does: one merely
-  // visible beside a focused pane (a restored split) waits until the owner
-  // focuses it, and the chat opens here without moving focus. That is decided
-  // once, when it first comes to the front: a project that opened on an item
+  // untouched blank, or a new one, without moving focus. That is decided once,
+  // when it first comes to the front: a project that opened on an item
   // does not start a chat when the last one closes, and one whose place a
   // reload brought back (even an empty drawer) decided before the reload.
   const openedOnChatRef = useRef(hasProjectPlace(restored))

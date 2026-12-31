@@ -463,7 +463,9 @@ def test_a_restart_reply_never_carries_a_pick(client, auth, chat, db, run_auth, 
   ('approval', {'selected': ['0']}, True, ['  Chose: Publish']),
   ('approval', {'text': 'What does this mean?'}, False,
    ['  Wrote (their own words, not a choice):', '  > What does this mean?',
-    '  Not approved: an approval is settled only by one of its options; it stays open.']),
+    "  If these words clearly choose an option, that is the owner's decision, even with a question beside it: settle it with owner_input op resolve, source owner_message, answer that option's "
+    "exact label, and act on it. Answer the rest. Never ask for it again. If they set a condition or ask for a "
+    "change first, do that before you count it as their choice. If they do not clearly choose, it stays open."]),
   ('question', {'selected': ['1']}, True, ['  Chose: Pro']),
   ('question', {'text': 'Enterprise'}, True,
    ['  Wrote (their own words, not a choice):', '  > Enterprise']),
@@ -491,3 +493,27 @@ def test_each_allowed_answer_shape_reads_apart_to_the_agent(
     answer = next(e for e in report if e['key'] == 'target')['answer']
     assert ('text' in answer) == ('text' in item)
     assert bool(answer.get('selected')) == bool(item.get('selected'))
+
+
+@pytest.mark.parametrize('typed_by_owner', [True, False])
+def test_only_the_owners_own_session_makes_typed_replies_citable(
+    client, auth, chat, db, run_auth, no_wake, monkeypatch, typed_by_owner):
+  # A guarded GitHub action may cite words typed on a card (owner_typed_messages).
+  from app import owner_typed_messages
+  from app.routes import chats_stream
+  assert f.add(client, chat.id, run_auth, 'target', **f.APPROVAL).status_code == 200
+  _show(chat, f.asking_run_id(chat))
+  if not typed_by_owner:
+    monkeypatch.setattr(chats_stream, 'is_owner_typed_principal', lambda _principal: False)
+  assert f.answer(client, auth, chat.id, f.item('target', text='Yes, publish it')).status_code == 202
+  [row] = [message for part in f.transcript(chat.id) for message in part if message.get('owner_answers')]
+  assert bool(owner_typed_messages.stamped_by(chat.id, row)) is typed_by_owner
+  # The agent is told to act on the words only where they can be.
+  assert ('clearly choose' in row['content']) is typed_by_owner
+
+
+def test_words_on_a_guarded_action_repeat_it_only_when_they_approve():
+  note = requests._left_open_note({'id': 'r-1', 'typed_words': 'cite'}, typed=True)
+
+  assert 'if they approve, repeat the action with owner_message request_id r-1' in note
+  assert 'if they decline, take no action and withdraw this request' in note

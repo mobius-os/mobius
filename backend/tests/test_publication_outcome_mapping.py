@@ -278,6 +278,27 @@ def test_known_screenshot_error_after_upload_is_unconfirmed_and_keeps_its_receip
   assert event["certainty"] == "unknown" and event["code"] == "publication_unconfirmed"
 
 
+def test_a_stop_before_a_send_with_screenshots_says_what_it_kept_back(client, owner_token, monkeypatch, events):
+  from app.contribution_errors import ContributionSubmitError
+  _write_token(login="octocat", user_id=42)
+  app_id, _ = _app_token(client, owner_token, github_access=True)
+  record = _screenshot_review(app_id, "stopped-screenshot")
+  _quiet_source(monkeypatch)
+  def stopped(*_a, **_k):
+    raise ContributionSubmitError("The owner pressed Stop on this set card.", 403, code="set_card_ended")
+  monkeypatch.setattr(routes, "_submit_prepared_pr", stopped)
+  response = post_confirmed(client,
+    f"/api/github/contributions/{app_id}/{record['id']}/submit",
+    headers={"Authorization": f"Bearer {owner_token}"},
+  )
+  detail = response.json()["detail"]
+  assert response.status_code == 503 and detail["code"] == "publication_unconfirmed"
+  assert detail["message"] == ("The owner pressed Stop on this set card. The code was not sent. "
+                               "Only its screenshots may already be public.")
+  path, _ = routes._record_paths(app_id, record["id"])
+  assert routes._read_personal_attempt(path, app_id=app_id, record_id=record["id"])["phase"] == "armed"
+
+
 def test_known_error_without_any_possible_effect_keeps_its_precise_answer(
   client, owner_token, monkeypatch, events,
 ):

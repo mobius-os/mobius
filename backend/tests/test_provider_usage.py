@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import ModuleType, SimpleNamespace
@@ -203,6 +204,100 @@ def test_normalize_mobius_usage_reads_api_credit_consumption():
     "expires_at": "2026-09-07T19:40:34.682998+00:00",
   }]
   assert snapshot["credit_balance"] is None
+
+
+@pytest.mark.parametrize("bought, model_only, owed, shown", [
+  (5_000_000, 2_400_000, 0, "7400 credits"),
+  (1_234_566_999, 0, 0, "1234566.999 credits"),
+  (0, 400, 0, "0.4 credits"),
+  (0, 0, 7_000, "0 credits"),
+])
+def test_normalize_mobius_usage_reports_one_credit_balance(bought, model_only, owed, shown):
+  from app.provider_usage import normalize_mobius_usage
+
+  payload = {
+    "balance": {"spendable_units": 9, "grants": [{"original_units": 9, "available_units": 9}]},
+    "credits": {
+      "usd_per_credit": "0.5", "bought_micro": bought,
+      "model_only_micro": model_only, "owed_micro": owed,
+    },
+  }
+  assert normalize_mobius_usage(payload) == {
+    "state": "ready", "plan_label": "Möbius", "windows": [], "credit_balance": shown,
+    "credit_spendable": True,
+  }
+  payload["balance"]["spendable_units"] = 0
+  assert normalize_mobius_usage(payload)["credit_spendable"] is False
+  # What was bought is unknown, so no total is claimed.
+  payload["credits"]["bought_micro"] = None
+  assert normalize_mobius_usage(payload)["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("model_units, spendable, shown", [
+  (2_000_000, 7_000_000, "7400 credits"),
+  (2_000_000, 2_000_000, "2400 credits"),
+  (0, 0, "0 credits"),
+])
+def test_bought_credits_that_cannot_be_spent_are_not_counted(model_units, spendable, shown):
+  from app.provider_usage import normalize_mobius_usage
+
+  snapshot = normalize_mobius_usage({
+    "balance": {
+      "available_units": model_units, "debt_units": 0, "spendable_units": spendable, "grants": []},
+    "credits": {
+      "usd_per_credit": "0.833333", "bought_micro": 5_000_000,
+      "model_only_micro": 2_400_000 if model_units else 0, "owed_micro": 0,
+    },
+  })
+  assert snapshot["credit_balance"] == shown
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_keeping_earnings_as_credits_replaces_the_held_mobius_reading(client, auth, monkeypatch, lost):
+  from app import credits_client
+  from app.routes import credits
+
+  calls = []
+  monkeypatch.setattr(credits, "mobius_account_changed", lambda: calls.append("account"))
+  monkeypatch.setattr(credits, "provider_allowance_changed", lambda provider, _dir: calls.append(provider))
+
+  def convert(_pairing, _amount):
+    assert calls == []
+    if lost:
+      raise credits_client.CreditsUnavailable("no answer")
+    return {"status": "done"}
+
+  monkeypatch.setattr(credits_client, "convert_earnings", convert)
+  answer = client.post("/api/identity/credits/v2/payouts/convert", headers=auth,
+                       json={"pairing": "p", "amount_micro": 5_000_000})
+
+  assert answer.status_code == (502 if lost else 200), answer.text
+  # A lost answer may still have moved the earnings.
+  assert calls == ["account", "mobius"]
+
+
+@pytest.mark.parametrize("status, reread", [("paid", True), ("pending", False)])
+def test_a_paid_topup_replaces_the_held_mobius_reading(client, auth, monkeypatch, status, reread):
+  from app import broadcast, credits_client, provider_usage
+  from app.config import get_settings
+  from app.routes import credits
+
+  data_dir = get_settings().data_dir
+  key = provider_usage._cache_key("mobius", data_dir)
+  now = time.monotonic()
+  monkeypatch.setitem(provider_usage._provider_usage_cache, key, provider_usage._CachedProviderUsage(
+    observed_at=now, next_check_at=now + 30, snapshot={"state": "ready", "credit_balance": "0 credits"}))
+  published, forgotten = [], []
+  monkeypatch.setattr(broadcast.get_system_broadcast(), "publish", published.append)
+  monkeypatch.setattr(credits, "mobius_account_changed", lambda: forgotten.append(True))
+  monkeypatch.setattr(credits_client, "read_topup", lambda _id: {"status": status})
+
+  answer = client.get("/api/identity/credits/topups/topup-1", headers=auth)
+
+  assert answer.status_code == 200 and answer.json() == {"status": status}
+  assert (key not in provider_usage._provider_usage_cache) is reread
+  assert forgotten == ([True] if reread else [])
+  assert published == ([{"type": "provider_usage_changed", "provider": "mobius"}] if reread else [])
 
 
 def test_normalize_mobius_usage_keeps_an_exhausted_grant_measurable():
@@ -3158,6 +3253,22 @@ async def test_a_disconnect_and_a_later_failing_probe_cannot_revive_the_old_read
   assert (await disconnecting)["state"] == "disconnected"
   assert (await failing)["state"] == "unavailable"
   assert not provider_usage._last_reading_path(data_dir, "codex").exists()
+
+
+@pytest.mark.parametrize("change, expected", [
+  ({}, True), ({"credit_spendable": False}, False), ({"stale": True}, False),
+])
+def test_a_spendable_credit_balance_is_an_allowance(change, expected):
+  from app import provider_usage
+
+  snapshot = provider_usage.normalize_mobius_usage({
+    "balance": {"available_units": 0, "spendable_units": 5_000_000},
+    "credits": {
+      "usd_per_credit": "0.869565", "bought_micro": 5_750_000,
+      "model_only_micro": 0, "owed_micro": 0,
+    },
+  })
+  assert provider_usage.usage_confirms_allowance({**snapshot, **change}, "evolve") is expected
 
 
 @pytest.mark.parametrize(("window_id", "model", "expected"), [

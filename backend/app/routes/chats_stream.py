@@ -2224,7 +2224,7 @@ async def answer_owner_requests(
           initiated_by_app_id=principal.app_id,
           browser_grant_id=principal.browser_grant_id,
           owner_input=owner, owner_session=is_owner_typed_principal(principal),
-          restore_archived=restore, author=guest_author,
+          owner_typed_by=_owner_typed_by(principal), restore_archived=restore, author=guest_author,
         )))
       except OwnerSessionRequired as exc:
         raise HTTPException(403, detail={"code": exc.code, "message": str(exc)}) from exc

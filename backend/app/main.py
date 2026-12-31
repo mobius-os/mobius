@@ -357,6 +357,15 @@ def _assert_provider_defaults(provider_names) -> None:
   )
 
 
+# About how long a thread keeps running Python once another waits for its turn.
+# SQLite lets go of the interpreter at every row, and a reader that loses it
+# there waits about this long for each busy thread. Over hundreds of rows that
+# adds up: beside two busy threads, opening a chat took 28 s at Python's default
+# of 5 ms and 6 s at 1 ms. Switching more often slows competing threads, by
+# about a tenth at 1 ms and a fifth at 0.5 ms.
+THREAD_TURN_SECONDS = 0.001
+
+
 @asynccontextmanager
 async def lifespan(app):
   stopwatch = BootStopwatch.started_in_this_process()
@@ -372,6 +381,7 @@ async def lifespan(app):
     ))
     yield
     return
+  sys.setswitchinterval(THREAD_TURN_SECONDS)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
   # Project changes committed from worker threads are delivered on this loop.

@@ -108,6 +108,16 @@ export function goalDependencyHref(dependency) {
   return `/shell/?${params}`
 }
 
+// A Goal that waits on answers, as the owner reads it: a shared chat's guests
+// are not sent its Goal. Every question left can be for someone by name
+// (`waiting_for`); it then waits for the owner only when they are one of them.
+function waitingForAnswerLabel({ muted, waiting_for: people = [] }) {
+  // Every question it waits on is muted: still waiting on the owner, quietly.
+  if (muted) return 'Waiting (muted)'
+  if (!people.length || people.some(person => person.role === 'owner')) return 'Waiting for you'
+  return `Waiting for ${new Intl.ListFormat('en').format(people.map(person => person.handle))}`
+}
+
 /** One status vocabulary for the Goal rail and its accessible announcement.
  * Only the exact Goal's handoff may describe who moves next; chat cards cannot.
  */
@@ -123,8 +133,7 @@ export function goalStatusLabel(goal) {
     }[goal.pause_reason]
     if (paused) return paused
   }
-  // Every question it waits on is muted: still waiting on the owner, quietly.
-  if (goal.handoff?.kind === 'owner_input') return goal.handoff.muted ? 'Waiting (muted)' : 'Waiting for you'
+  if (goal.handoff?.kind === 'owner_input') return waitingForAnswerLabel(goal.handoff)
   if (goal.handoff?.kind === 'automatic') return 'Waiting'
   return goal.status === 'paused' ? 'Interrupted' : null
 }

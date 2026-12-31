@@ -2,6 +2,8 @@ import { useCallback } from 'react'
 import { requestChatQuestionReveal } from '../../lib/chatQuestionReveal.js'
 import { isShellLinkId } from '../../lib/notificationTarget.js'
 import { requestedSettingsSection } from '../../lib/settingsSections.js'
+import { shellLinkTarget } from '../ChatView/internalLink.js'
+import { supportsDesktopPaneComposerFocus } from './paneChatFocus.js'
 
 export function findAppForOpenTarget(list, target) {
   if (target == null) return null
@@ -17,6 +19,9 @@ export default function useAppIntentNavigation({
   navToRef,
   requestComposer,
   openSettingsSection,
+  openProjectTarget,
+  openSharedChatsRef,
+  openFileTarget,
 }) {
   const openAppWithIntent = useCallback(async (
     target,
@@ -49,6 +54,29 @@ export default function useAppIntentNavigation({
     })
   }, [refreshApps, notifyShell])
 
+  const openShellTarget = useCallback((target) => {
+    openProjectTarget(target?.view === 'project' ? target.projectId : null)
+    if (target?.view === 'settings') {
+      openSettingsSection(target.section)
+    } else if (target?.view === 'canvas') {
+      void openAppWithIntent(target.app, target.intent)
+    } else if (target?.view === 'shared-chats' || target?.drawer === 'shared') {
+      openSharedChatsRef.current()
+    } else if (target?.view === 'chat') {
+      if (target.focusQuestion === true) requestChatQuestionReveal(target.chatId, target.questionId)
+      navToRef.current('chat', { chatId: target.chatId })
+      if (target.focusComposer === true && supportsDesktopPaneComposerFocus()) {
+        requestComposer(target.chatId, { focus: true })
+      }
+    } else if (target?.view === 'projects') {
+      navToRef.current('projects')
+    } else if (target?.view === 'artifact') {
+      navToRef.current('artifact', { projectId: target.projectId, artifactId: target.artifactId })
+    } else if (target?.view === 'file') {
+      openFileTarget(target)
+    }
+  }, [openAppWithIntent, openFileTarget, openProjectTarget, openSettingsSection, requestComposer])
+
   const handleChatInternalNav = useCallback((url, composer) => {
     const app = url.searchParams.get('app')
     const chat = url.searchParams.get('chat')
@@ -65,8 +93,11 @@ export default function useAppIntentNavigation({
       if (typeof composer?.draft === 'string') requestComposer(chat, { draft: composer.draft })
     } else if (url.searchParams.has('settings')) {
       openSettingsSection(requestedSettingsSection(url.searchParams.get('settings')))
+    } else {
+      const target = shellLinkTarget(url)
+      if (target) openShellTarget(target)
     }
-  }, [openAppWithIntent, openSettingsSection, requestComposer])
+  }, [openAppWithIntent, openSettingsSection, openShellTarget, requestComposer])
 
-  return { openAppWithIntent, handleChatInternalNav }
+  return { openAppWithIntent, openShellTarget, handleChatInternalNav }
 }

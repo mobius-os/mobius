@@ -39,7 +39,7 @@ async function open(page, { touch = false, holdEditor = null, query = '' } = {})
     if (assets.files.has(path)) return route.fulfill({ contentType: path.endsWith('.css') ? 'text/css' : 'text/javascript', body: assets.files.get(path) })
     if (path === '/fixture.css') return route.fulfill({ contentType: 'text/css', body: assets.css })
     if (path !== '/') return route.abort()
-    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><style>
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>
       :root { --text:#eee; --bg:#161616; --surface:#222; --muted:#aaa; --accent:#9274f5; --border:#444; --border-light:#444; --mono:monospace; --font:Arial; }
       body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:var(--font); }
       * { box-sizing:border-box; }
@@ -441,6 +441,171 @@ test('the empty editor draws a short caret without moving the placeholder, the f
   await page.keyboard.insertText('first\nsecond')
   expect(await text(page)).toBe('first\nsecond')
   expect(await page.locator('.cm-line').first().evaluate(line => getComputedStyle(line).lineHeight)).toBe('23.2px')
+})
+
+// A tap or long press beside the placeholder can leave the browser's caret
+// after the placeholder widget, the same document position, which
+// CodeMirror keeps (on Android for at least a second). The placeholder takes
+// no room in the line, so wherever that caret sits it is drawn at the line's
+// start, never at the end of the placeholder's text.
+const ANDROID_CHROME = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36'
+// Points along the empty line: on the placeholder's text, at its end, past
+// it, and near the field's far edge (clear of the action's touch area).
+const emptyLineTargets = page => page.evaluate(() => {
+  const range = document.createRange()
+  range.selectNodeContents(document.querySelector('.cm-placeholder'))
+  const text = range.getBoundingClientRect()
+  const line = document.querySelector('.cm-line').getBoundingClientRect()
+  return { start: text.left, y: text.top + text.height / 2, xs: [text.left + text.width / 2, text.right - 2, text.right + 30, line.right - 24] }
+})
+// Where the browser draws the caret: the columns that differ between a
+// capture of the line with the caret and one without. A DOM position says
+// too little, since beside an inline box the caret is drawn at the box's
+// edge. The caret blinks, so capture until it shows.
+async function drawnCaretLeft(page, start) {
+  // From just before the placeholder's text to the line's end, clear of the
+  // field's rounded edge.
+  const line = await page.locator('.cm-line').boundingBox()
+  const left = Math.floor(start) - 6
+  const clip = { x: left, y: Math.floor(line.y), width: Math.ceil(line.x + line.width) - left, height: Math.ceil(line.height) }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const shown = await page.screenshot({ clip, caret: 'initial' })
+    const hidden = await page.screenshot({ clip, caret: 'hide' })
+    const { columns, width } = await page.evaluate(async captures => {
+      const [a, b] = await Promise.all(captures.map(async data => {
+        const image = new Image()
+        image.src = 'data:image/png;base64,' + data
+        await image.decode()
+        const context = new OffscreenCanvas(image.width, image.height).getContext('2d')
+        context.drawImage(image, 0, 0)
+        return context.getImageData(0, 0, image.width, image.height)
+      }))
+      const columns = new Set()
+      for (let i = 0; i < a.data.length; i += 4) {
+        if (a.data[i] !== b.data[i] || a.data[i + 1] !== b.data[i + 1] || a.data[i + 2] !== b.data[i + 2]) columns.add((i / 4) % a.width)
+      }
+      return { columns: [...columns], width: a.width }
+    }, [shown.toString('base64'), hidden.toString('base64')])
+    if (columns.length) {
+      const scale = clip.width / width
+      // One thin caret, nothing else that changed between the two captures.
+      expect((Math.max(...columns) - Math.min(...columns) + 1) * scale).toBeLessThan(4)
+      return clip.x + Math.min(...columns) * scale
+    }
+    await page.waitForTimeout(150)
+  }
+  return null
+}
+async function expectCaretAtLineStart(page, start) {
+  const left = await drawnCaretLeft(page, start)
+  expect(left).not.toBeNull()
+  expect(Math.abs(left - start)).toBeLessThan(2)
+  expect(await page.evaluate(() => window.composerFixture.selection())).toEqual({ start: 0, end: 0 })
+  await expect(page.locator('.cm-content')).toBeFocused()
+}
+async function tap(page, x, y) {
+  // Apart from the previous tap, so the two are not read as a double tap.
+  await page.waitForTimeout(400)
+  const clicked = page.evaluate(() => new Promise(resolve => document.addEventListener('click', resolve, { once: true, capture: true })))
+  await page.touchscreen.tap(x, y)
+  await clicked
+}
+
+test.describe('on an Android phone', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 }, userAgent: ANDROID_CHROME })
+  async function openPhone(page) {
+    await open(page, { touch: true })
+    // The shell's footer form fills its row.
+    await page.addStyleTag({ content: '.chat__form { width: 100%; }' })
+    expect(await page.locator('.cm-content').evaluate(content => Boolean(content.editContext))).toBe(true)
+    return emptyLineTargets(page)
+  }
+
+  test('a tap anywhere on the empty field draws the caret at the line start', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    for (const x of xs) {
+      await tap(page, x, y)
+      await expectCaretAtLineStart(page, start)
+    }
+    expect(await text(page)).toBe('')
+    await page.keyboard.insertText('first\nsecond')
+    await expect.poll(() => text(page)).toBe('first\nsecond')
+  })
+
+  // Headless Chromium has no long-press gesture, so this replays what Android
+  // does for one: the press puts the caret where it landed, here after the
+  // placeholder, the touch is held, the context menu opens and the touch is
+  // cancelled. That caret, untouched by any script, is drawn at the line's
+  // start, and so is the caret once the press ends. (CodeMirror's own
+  // Android timer may rewrite it a second later; the capture comes first.)
+  test('a long press on the empty field draws the caret at the line start', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    const touch = await page.context().newCDPSession(page)
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: xs[2], y }] })
+    await page.evaluate(() => {
+      const placeholder = document.querySelector('.cm-placeholder')
+      getSelection().collapse(placeholder.parentNode, [...placeholder.parentNode.childNodes].indexOf(placeholder) + 1)
+      window.caretMoves = 0
+      for (const name of ['collapse', 'setBaseAndExtent', 'addRange', 'extend']) {
+        const original = Selection.prototype[name]
+        Selection.prototype[name] = function (...args) { window.caretMoves++; return original.apply(this, args) }
+      }
+    })
+    await expectCaretAtLineStart(page, start)
+    expect(await page.evaluate(() => window.caretMoves)).toBe(0)
+    await page.waitForTimeout(300)
+    await page.locator('.cm-line').dispatchEvent('contextmenu', { clientX: xs[2], clientY: y })
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+    await expectCaretAtLineStart(page, start)
+    expect(await text(page)).toBe('')
+  })
+
+  test('the first word, typed or composed right after a tap, lands intact', async ({ page }) => {
+    const { start, y, xs } = await openPhone(page)
+    const ime = await page.context().newCDPSession(page)
+    await tap(page, xs[2], y)
+    for (const word of ['h', 'he', 'hel', 'hello']) await ime.send('Input.imeSetComposition', { text: word, selectionStart: word.length, selectionEnd: word.length })
+    await ime.send('Input.insertText', { text: 'hello' })
+    await expect.poll(() => text(page)).toBe('hello')
+    expect(await page.evaluate(() => document.querySelector('.cm-content').editContext.text)).toBe('hello')
+    await page.evaluate(() => window.composerFixture.replace(''))
+    await expect.poll(() => text(page)).toBe('')
+    await tap(page, xs[3], y)
+    await expectCaretAtLineStart(page, start)
+    await page.keyboard.insertText('typed')
+    await expect.poll(() => text(page)).toBe('typed')
+    expect(await page.evaluate(() => document.querySelector('.cm-content').editContext.text)).toBe('typed')
+  })
+})
+
+test('a click anywhere on the empty field draws the caret at the line start', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 844 })
+  await open(page, { query: '?shell' })
+  const { start, y, xs } = await emptyLineTargets(page)
+  for (const x of xs) {
+    await page.mouse.click(x, y)
+    await expectCaretAtLineStart(page, start)
+  }
+})
+
+// The placeholder takes no room in the line, yet a field that sizes itself
+// still takes the placeholder's width, and a narrow one grows to the
+// wrapped placeholder's lines.
+test('the placeholder still sizes a self-sizing field and wraps in a narrow one', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await open(page)
+  const measure = () => page.evaluate(() => {
+    const range = document.createRange()
+    range.selectNodeContents(document.querySelector('.cm-placeholder'))
+    return { line: document.querySelector('.cm-line').getBoundingClientRect(), text: range.getBoundingClientRect(), rows: new Set([...range.getClientRects()].map(rect => rect.top)).size }
+  })
+  const wide = await measure()
+  expect(wide.line.width).toBeCloseTo(wide.text.width + 13, 0)
+  expect(wide.rows).toBe(1)
+  await page.addStyleTag({ content: '.chat__form { width: 200px; }' })
+  const narrow = await measure()
+  expect(narrow.rows).toBe(2)
+  expect(narrow.line.height).toBeCloseTo(46.4, 1)
 })
 
 // Each at its card's floor: a phone's is 40px, any wider view's 24px.

@@ -1981,7 +1981,7 @@ CHAT_STATUS_MODELS = {
 }
 # Words that go out in the owner's name that only the card quotes: no cited
 # message or other card approves them.
-CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "publish", "post-findings", "held-verdict"})
+CARD_ONLY_ACTIONS = frozenset({"verdict", "respond-post", "follow", "post-findings", "held-verdict"})
 
 
 class ChatStatusIntent(BaseModel):
@@ -1991,19 +1991,40 @@ class ChatStatusIntent(BaseModel):
                   "post-findings", "held-verdict"]
   payload: dict
   # The owner's approval given in chat: a message they typed in their own
-  # session, cited instead of asking with a card. The server checks only its
-  # provenance (owner_typed_messages); the agent judges what it approves.
+  # session, or their typed reply on a request card, cited instead of asking
+  # with a card. The server checks only its provenance (owner_typed_messages);
+  # the agent judges what it approves.
   owner_message: OwnerMessageCitation | None = None
   # The owner's live set card in this conversation that covers this step
   # (pull_set_approval): the step is then saved already answered by it.
   set_card: str | None = Field(default=None, min_length=1, max_length=64)
 
+  @property
+  def allows(self) -> str:
+    """The action whose approval rules apply. Opening a pull request with follow-ups on also starts following, and
+    publishing a draft as ready is ``ready``."""
+    if self.action == "publish":
+      publication = ChatPublish.model_validate(self.payload)
+      if publication.operation == "submit" and publication.autopilot:
+        return "follow"
+      if publication.operation == "ready":
+        return "ready"
+    return self.action
+
+  @property
+  def tick_only(self) -> bool:
+    """Whether only the tick on its own card approves it, as for a publication that is also another action."""
+    return self.allows in CARD_ONLY_ACTIONS or (self.action == "publish" and self.allows != "publish")
+
   @model_validator(mode="after")
   def card_only(self):
     # A review or a response goes out in the owner's name in words only its card quotes, so only their tick on it
     # sends one.
-    if self.action in CARD_ONLY_ACTIONS and self.owner_message is not None:
-      raise ValueError(f"a {'verdict is submitted' if self.action == 'verdict' else self.action + ' is approved'} "
+    if self.tick_only and self.owner_message is not None:
+      what = {"verdict": "verdict is submitted",
+              "publish": "publish with follow-ups on, or of a draft as ready, is approved"}.get(
+        self.action, f"{self.action} is approved")
+      raise ValueError(f"a {what} "
                        "only on its own card: ask without owner_message")
     if self.set_card is not None and self.owner_message is not None:
       raise ValueError("name either set_card or owner_message, not both")
@@ -2013,11 +2034,14 @@ class ChatStatusIntent(BaseModel):
     return self
 
 
-APP_CHAT_ONLY_MERGES = ("An app created this conversation, so it can merge a pull request but do nothing else here. "
-                        "Use an ordinary chat or Contribute. Nothing was sent.")
+# What a conversation an app created may ask for: a pull request opened, updated, sent for review or merged.
+APP_CHAT_ACTIONS = frozenset({"merge", "publish", "request-review", "request-reviewers"})
+APP_CHAT_REFUSED = ("An app created this conversation, so it can open a pull request with follow-ups off, update one, "
+                    "ask for its review or merge it, but do nothing else here. Use an ordinary chat or Contribute. "
+                    "Nothing was sent.")
 
 
-def _chat_status_actor(db, principal, action):
+def _chat_status_actor(db, principal, action: str):
   require_account_owner(principal)
   if (principal.scope != "owner" or principal.app_id is not None or principal.via_agent_chat is not None
       or principal.delegation_id is not None or not principal.chat_id or not principal.run_id):
@@ -2027,10 +2051,10 @@ def _chat_status_actor(db, principal, action):
     models.ChatRun.status == "running", models.Chat.deleted_at.is_(None)).first()
   if not live:
     raise HTTPException(409, "The originating conversation is no longer live.")
-  # An app may show this chat in its own frame, so its yes to a merge is taken only from the owner's own shell:
+  # An app may show this chat in its own frame, so its yes is taken only from the owner's own shell:
   # a tick there (``owner_input_requests.stage_owner_answers``) or a message typed there (``owner_typed_messages``).
-  if live.created_by_app_id is not None and action != "merge":
-    raise HTTPException(403, APP_CHAT_ONLY_MERGES)
+  if live.created_by_app_id is not None and action not in APP_CHAT_ACTIONS:
+    raise HTTPException(403, APP_CHAT_REFUSED)
 
 
 def _chat_status_payload(intent):
@@ -2357,6 +2381,67 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
                                               expected_identity=identity, pr_job=pr_job)
 
 
+PUBLISH_CARD_NOT_READ = (
+  "The owner's words publish only what its card already showed them, unchanged, before they wrote. Ask without "
+  "owner_message; once the card is shown, their tick or a message they type then approves it. If the open card no "
+  "longer matches the prepared version, withdraw it first. Nothing was sent.")
+
+
+TICK_NEEDED = ("The owner's words no longer approve this action, only the tick on its card. Ask again without "
+               "owner_message. Nothing was sent.")
+
+
+def _answers_shown_card(card: models.OwnerInputRequest | None, cited: dict, identity: dict) -> bool:
+  """Whether the cited words can approve the publication ``card`` shows: a message, or words typed on that card
+  itself, from after it was shown and any "Not now" on it, while it is open and pins exactly what would be sent."""
+  if card is None or card.shown_revision != card.revision or card.spec_json.get("github_identity") != identity:
+    return False
+  if cited.get("request_id") not in (None, card.id):
+    return False
+  # A card that needs its tick: also every one saved before showing and "Not now" were timed.
+  if owner_input_requests.typed_words_route(card.spec_json) != "cite":
+    return False
+  # A reply typed on the card touches it just before the reply is stamped.
+  return card.updated_at < datetime.fromisoformat(cited["typed_at"].removesuffix("Z"))
+
+
+def _asks_exactly(spec: dict, action: str, body) -> bool:
+  """Whether an agent's card names exactly this guarded action in its work_key, and nothing beyond its four facts."""
+  wanted = {"action": action, "repo": str(getattr(body, "repo", "")).lower(),
+            "number": getattr(body, "number", None), "head_sha": getattr(body, "head_sha", None)}
+  return (owner_input_requests.pr_action_of(spec.get("work_key")) == wanted
+          and set(body.model_dump(exclude_none=True)) == set(PullIdentity.model_fields))
+
+
+WRITTEN_CARD_ANSWER = ("The owner wrote that on your own card for this action, which it settles too: add answer to "
+                       "owner_message, the exact label of the option their words chose. If they declined, take no "
+                       "action and withdraw the card. Nothing was sent.")
+
+
+def _written_card(db, intent: ChatStatusIntent, body, cited: dict | None):
+  """(card, chosen option's id) when the cited words were written on an agent's own open card for exactly this
+  action: that card is answered too, by the option the agent names (an agent orders its own options)."""
+  card = db.get(models.OwnerInputRequest, cited["request_id"]) if cited and cited.get("request_id") else None
+  if card is None or card.status != "open" or not _asks_exactly(card.spec_json or {}, intent.action, body):
+    return None
+  chosen = owner_input_requests.option_id(card.spec_json, intent.owner_message.answer)
+  if chosen is None:
+    raise HTTPException(422, WRITTEN_CARD_ANSWER)
+  return card, chosen
+
+
+def _settle_written_card(db, written, cited: dict, read_at) -> None:
+  """Answer that card in the caller's transaction, unless the owner wrote on it again since ``read_at``."""
+  if written is None:
+    return
+  card, chosen = written
+  if not owner_input_requests.stage_answered(
+      db, card, {**_owner_message_answer(cited), "selected": [chosen]}, revision=cited["revision"],
+      by=owner_input_requests.OWNER_MESSAGE_ANSWER, unchanged_since=read_at):
+    db.rollback()
+    raise HTTPException(409, owner_typed_messages.NEWER_CARD_REPLY)
+
+
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
@@ -2368,9 +2453,12 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   (``_cited_conditions``: own PR, green checks for a merge, an independent
   all-clear in this conversation's review run). The approval is then saved
   answered by it, with a visible record in the chat and no card; the same
-  one-use apply spends it (github-workflows, "Chat-approved actions").
+  one-use apply spends it (github-workflows, "Chat-approved actions"). A
+  publication counts it only once its own card was shown (``_answers_shown_card``).
   """
-  _chat_status_actor(db, principal, intent.action)
+  # A set card has no proof of the owner's own session, so a conversation an app created cannot use one.
+  asks = "set-card" if intent.set_card is not None else intent.allows
+  _chat_status_actor(db, principal, asks)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
   sheet = await _chat_action_sheet(db, principal, intent.action, body)
@@ -2386,9 +2474,14 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   # supplies this text from the guarded sheet, including a 1000-char note.
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
-    _chat_status_actor(db, principal, intent.action)
+    _chat_status_actor(db, principal, asks)
+    # Read before the words are checked: a reply the owner types on that card meanwhile changes it.
+    replied = (db.get(models.OwnerInputRequest, intent.owner_message.request_id)
+               if intent.owner_message is not None and intent.owner_message.request_id else None)
+    read_at = replied.updated_at if replied is not None else None
     cited = (owner_typed_messages.verify(db, principal, intent.owner_message)
              if intent.owner_message is not None else None)
+    written = _written_card(db, intent, body, cited)
     if cited is not None:
       # Refused here, before anything is saved, when the message cannot cover it.
       await _cited_conditions(db, principal, intent.action, body)
@@ -2404,16 +2497,20 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     settled = ((owner_input_requests.OWNER_MESSAGE_ANSWER, _owner_message_answer(cited)) if cited is not None
                else (pull_set_approval.STEP_ANSWER, pull_set_approval.step_answer(covered)) if covered else None)
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
+    if cited is not None and intent.action == "publish" and not _answers_shown_card(existing, cited, sheet["identity"]):
+      raise HTTPException(403, PUBLISH_CARD_NOT_READ)
     if existing is not None:
       if settled is None:
         return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
       # The owner already said yes in chat or on their set card: that settles the open card.
       if not owner_input_requests.stage_answered(
-          db, existing, settled[1], revision=existing.revision, by=settled[0]):
+          db, existing, settled[1], revision=existing.revision, by=settled[0],
+          unchanged_since=read_at if existing is replied else None):
         db.rollback()
         raise HTTPException(409, "The open approval changed. Ask again.")
       if cited is not None:
         owner_input_requests.stage_owner_message_record(db, existing, cited)
+        _settle_written_card(db, written, cited, read_at)
       db.commit()
       return _approved_by_message(existing.id, spec, cited) if cited is not None else _approved_by_set_card(
         existing.id, spec, covered)
@@ -2426,6 +2523,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
         normalized["links"] = sheet["links"]
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
+      normalized["tick_only"] = intent.tick_only
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)
       claim = claim_work(db, owner_id=principal.owner.id, chat_id=principal.chat_id,
                          run_id=principal.run_id, work_key=spec["work_key"], summary=spec["prompt"])
@@ -2446,6 +2544,7 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     if cited is not None:
       db.flush()
       owner_input_requests.stage_owner_message_record(db, row, cited)
+      _settle_written_card(db, written, cited, read_at)
     db.commit()
     if cited is not None:
       return _approved_by_message(row.id, spec, cited)
@@ -2470,8 +2569,8 @@ def _approved_by_set_card(approval_id: str, spec: dict, covered: dict) -> dict:
 
 def _recheck_owner_message(db, principal, cited) -> None:
   """The cited message still verifies and still has the words it was approved with."""
-  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(
-    chat_id=cited["chat_id"], cid=cited["cid"]))
+  ref = {"request_id": cited["request_id"]} if cited.get("request_id") else {"cid": cited["cid"]}
+  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(chat_id=cited["chat_id"], **ref))
   if again["content_sha256"] != cited["content_sha256"]:
     raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 
@@ -2508,7 +2607,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   the same action twice. A request GitHub received stays spent, even one it
   refused.
   """
-  _chat_status_actor(db, principal, intent.action)
+  _chat_status_actor(db, principal, intent.allows)
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
@@ -2519,6 +2618,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
     cited = (row.answer_json or {}).get("owner_message")
     if not isinstance(cited, dict):
       raise HTTPException(403, "The owner has not approved this exact status change.")
+    if intent.tick_only:  # saved before this action needed its tick
+      raise HTTPException(403, TICK_NEEDED)
   set_card = pull_set_approval.step_card(row)
   pinned_actor = (row.spec_json.get("github_identity") or {}).get("actor_id")
   if set_card is not None:
@@ -2532,7 +2633,7 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
 
   # A released or transferred claim cannot carry consent into another acquisition.
   def authorize():
-    _chat_status_actor(db, principal, intent.action)
+    _chat_status_actor(db, principal, intent.allows)
     if cited is not None:
       # A deleted or rewritten message withdraws the approval it gave.
       _recheck_owner_message(db, principal, cited)

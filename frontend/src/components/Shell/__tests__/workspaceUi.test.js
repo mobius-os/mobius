@@ -108,7 +108,7 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   )
   assert.match(
     workspaceSession,
-    /storage\.setItem\(\s*paneModel\.STORAGE_KEY,\s*paneModel\.serializeWorkspace\(workspace\)/,
+    /storage\.setItem\(\s*paneModel\.STORAGE_KEY,\s*paneModel\.serializeWorkspace\(workspaceState\.ws\)/,
   )
 })
 
@@ -1037,20 +1037,6 @@ test('artifact previews keep recovery actions visible without a build-log drawer
   assert.doesNotMatch(projectsCss, /artifact-log/)
 })
 
-test('a selected project-owned chat Recent includes its project chip in one row surface, while an artifact row stands alone', () => {
-  assert.doesNotMatch(drawer, /drawer__row--artifact drawer__row--project-owned/,
-    'a built artifact is its own destination and carries no project belonging')
-  assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
-  assert.match(
-    drawerCss,
-    /\n\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\) \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
-  )
-  assert.match(
-    drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active \.drawer__item,\n\.drawer__row--project-owned \.drawer__item\[data-menu-open\] \{[^}]*background:\s*transparent/,
-  )
-})
-
 test('a selected Recent, or one whose menu is open, is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
   const active = drawerCss.match(/\n\.drawer__item:is\(\.drawer__item--active, \[data-menu-open\]\) \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
@@ -1066,7 +1052,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.equal(fill, indexCss.match(/--composer-fill: ([^;]+);/)?.[1])
   // The rim traces the padding box's 10px-by-8px corner, so pigment and rim
   // are one rounded shape.
-  const paint = drawerCss.match(/\.drawer__row--project-owned:is\(\.drawer__row--active, :has\(> \[data-menu-open\]\)\)::before \{([^}]+)\}/)?.[1] || ''
+  const paint = drawerCss.match(/\n\.drawer__item:is\(\.drawer__item--active, \[data-menu-open\]\)::before \{([^}]+)\}/)?.[1] || ''
   assert.match(paint, /inset: 0;/)
   assert.match(paint, /border-radius: 10px \/ 8px;/)
   assert.doesNotMatch(paint, /background/, 'the rim never paints a second fill')
@@ -1083,8 +1069,6 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
     'headings derive from the theme\'s own text and page, so they keep its contrast')
   assert.equal(drawerCss.match(/--drawer-heading:/g)?.length, 1,
     'one heading level at every width: no fixed-white desktop override')
-  assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
-    'a hovered project-owned row brightens its title like any hovered row')
   assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
   // The gutters come out of the padding, not on top of it: a pinned row's
   // 28px icon plus the vertical inset still fits the fixed 40px row slot, and
@@ -1100,7 +1084,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.match(drawerCss, /@media \(min-width: 1024px\) \{[\s\S]*?\.drawer__item,\s*\.drawer__item--new \{\s*min-height: 40px;\s*padding: 0 11px;/)
   // Hover fills set only the colour: the background shorthand would reset the
   // clip and paint over the gutters.
-  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active, :has(> [data-menu-open])):hover']) {
+  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover']) {
     const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()[\]]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
     assert.match(hover, /background-color: var\(--surface\);/, selector)
     assert.doesNotMatch(hover, /background:/, selector)
@@ -1111,7 +1095,7 @@ test('a selected Recent, or one whose menu is open, is a full-contrast title on 
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
   // Forced colours paint transparent borders: the gutters are hidden on the
   // canvas and the forced ::before rim alone marks the selection.
-  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item,\s*\.drawer__row--project-owned \{ border-block-color: Canvas; \}/)
+  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item \{ border-block-color: Canvas; \}/)
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*outline: 1px solid CanvasText/)
 })
 

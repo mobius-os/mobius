@@ -18,7 +18,7 @@ after(() => vite.close())
 const PAYMENT = {
   id: 'p1', app_name: 'Market', seller: 'ana', app: 'prompts', action: 'run',
   description: 'Run: Meeting notes',
-  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
+  price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'usd',
 }
 
 function render(element, balance) {
@@ -45,14 +45,13 @@ test('Pay is off when the payment sheet first appears', () => {
     onCancel: noop, onPay: noop, onClose: noop,
   }))
   // Off without `disabled`, so presses on it still restart the arming wait.
-  assert.match(button(html, 'Pay £0.40 in credits'), /aria-disabled="true"/)
-  assert.doesNotMatch(button(html, 'Pay £0.40 in credits'), / disabled=""/)
+  assert.match(button(html, 'Pay 400 credits'), /aria-disabled="true"/)
+  assert.doesNotMatch(button(html, 'Pay 400 credits'), / disabled=""/)
   assert.doesNotMatch(button(html, 'Cancel'), /disabled/)
   assert.match(html, /By @ana · in Market/)
-  assert.doesNotMatch(html, /£0\.50/)
-  // The headline reads like the wallet: the figure, then "in credits".
-  assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">in credits</)
-  assert.doesNotMatch(html, />credits</)
+  assert.doesNotMatch(html, />500|\$0\.50/)
+  // The price in credits, named by the question, with its money under it.
+  assert.match(html, /<h2[^>]*><span class="canvas-credits__sr">Confirm your purchase: <\/span>400 credits<\/h2><span class="canvas-credits__unit">\$0\.40</)
 })
 
 test('a payment the balance cannot cover offers credits instead of Pay', () => {
@@ -61,24 +60,24 @@ test('a payment the balance cannot cover offers credits instead of Pay', () => {
     onCancel: noop, onPay: noop, onClose: noop, onAddCredits: noop, ...props,
   }), { currency: 'gbp', available_micro: 100_000, available: '0.10', ...balance })
   const short = sheet({})
-  assert.match(short, /You have £0\.10\. You need £0\.30 more\./)
+  assert.match(short, /You have 100 credits to spend in apps\. You need 300 more\./)
   assert.match(short, /You can’t pay for this yet/)
   button(short, 'Add credits')
-  assert.doesNotMatch(short, />Pay £0\.40/)
+  assert.doesNotMatch(short, />Pay 400/)
 
   // Where Settings can't be opened it says where to go, and Pay stays off.
   const elsewhere = sheet({}, { onAddCredits: undefined })
-  assert.match(elsewhere, /in Settings under Credits, then come back/)
-  assert.match(button(elsewhere, 'Pay £0.40 in credits'), / disabled=""/)
+  assert.match(elsewhere, /in Settings under Möbius, then come back/)
+  assert.match(button(elsewhere, 'Pay 400 credits'), / disabled=""/)
 
   const disputed = sheet({ available_micro: 9_000_000, available: '9.00', restriction: 'disputed' })
   assert.match(disputed, /being disputed/)
-  assert.match(button(disputed, 'Pay £0.40 in credits'), / disabled=""/)
+  assert.match(button(disputed, 'Pay 400 credits'), / disabled=""/)
   assert.doesNotMatch(disputed, />Add credits</)
 
   const enough = sheet({ available_micro: 9_000_000, available: '9.00' })
-  assert.match(enough, /You have £9\.00 to spend\./)
-  assert.doesNotMatch(button(enough, 'Pay £0.40 in credits'), / disabled=""/)
+  assert.match(enough, /You have 9,000 credits to spend in apps\./)
+  assert.doesNotMatch(button(enough, 'Pay 400 credits'), / disabled=""/)
 })
 
 test('in the iPhone app a payment the balance cannot cover never points to buying credits', () => {
@@ -87,9 +86,9 @@ test('in the iPhone app a payment the balance cannot cover never points to buyin
       appId: 1, appName: 'Market', payment: PAYMENT, busy: false, error: '',
       onCancel: noop, onPay: noop, onClose: noop, onAddCredits, forSale: false,
     }), { currency: 'gbp', available_micro: 100_000, available: '0.10' })
-    assert.match(html, /You have £0\.10\. You need £0\.30 more\./)
+    assert.match(html, /You have 100 credits to spend in apps\. You need 300 more\./)
     assert.match(html, />Nothing has been paid\.</)
-    assert.match(button(html, 'Pay £0.40 in credits'), / disabled=""/)
+    assert.match(button(html, 'Pay 400 credits'), / disabled=""/)
     assert.doesNotMatch(html, /Add credits/)
   }
 })
@@ -131,21 +130,24 @@ test('a permission review that can be checked offers Allow access', () => {
 test('the account page Credits row reads its figure like the wallet', () => {
   const summary = balance => ({ mode: 'customer', service_host: 'www.mobius.you', balance })
   const row = balance => render(createElement(CreditsLink, { summary: summary(balance), onOpen: noop }))
-  const held = row({ balance: '2.25', available: '2.25', currency: 'gbp' })
-  assert.match(held, /aria-label="Credits wallet, £2\.25 in credits available"/)
-  assert.match(held, /balance-figure">£2\.25<\/span><span class="mobius-account__balance-unit">in credits</)
-  const owed = row({ balance: '0.00', available: '0.00', owed_micro: 1_250_000, owed: '1.25', currency: 'gbp' })
-  assert.match(owed, /aria-label="Credits wallet, you owe £1\.25 in credits"/)
-  assert.match(owed, /balance-figure">£1\.25<\/span><span class="mobius-account__balance-unit">owed in credits</)
-  // Never a bare unit after a currency figure, as in "£2.25 credits".
-  for (const html of [held, owed]) assert.doesNotMatch(html, /\d credits|>credits( owed)?</)
+  const held = row({ available_micro: 2_250_000, currency: 'gbp' })
+  assert.match(held, /aria-label="Credits, 2,250 credits available"/)
+  assert.match(held, /balance-figure">2,250<\/span><span class="mobius-account__balance-unit">credits</)
+  const owed = row({ available_micro: 0, owed_micro: 1_250_000, currency: 'gbp' })
+  assert.match(owed, /aria-label="Credits, you owe 1,250 credits"/)
+  assert.match(owed, /balance-figure">1,250<\/span><span class="mobius-account__balance-unit">credits owed</)
+  for (const html of [held, owed]) assert.doesNotMatch(html, /£/)
 })
 
-test('the account page Credits row mentions buying only where credits are sold', () => {
-  const summary = { mode: 'customer', balance: { available: '2.25', currency: 'gbp' } }
-  const row = forSale => render(createElement(CreditsLink, { summary, onOpen: noop, forSale }))
+test('the account page Credits row names only what the Credits page offers', () => {
+  const summary = { mode: 'customer', balance: { available_micro: 2_250_000, currency: 'usd' }, earnings: { earned: '0.00' } }
+  const row = (forSale, terms = { creator_market_enabled: true }) =>
+    render(createElement(CreditsLink, { summary, terms, onOpen: noop, forSale }))
   assert.match(row(true), />Buy credits, see activity and withdraw earnings</)
   assert.match(row(false), />See activity and withdraw earnings</)
+  // Credits that only pay for Möbius models: nobody earns any.
+  assert.match(row(true, { creator_market_enabled: false }), />Buy credits and see activity</)
+  assert.match(row(false, { creator_market_enabled: false }), />See activity</)
 })
 
 test('a superseded question says nothing about settlement, even with an older server', () => {
@@ -160,7 +162,7 @@ test('a superseded question says nothing about settlement, even with an older se
   assert.match(html, /role="alert">Check your wallet for the payment status\.</)
   assert.doesNotMatch(html, /didn’t go through|Try it again|failed|Taken from|>Pay |>Cancel</)
   button(html, 'Close')
-  assert.match(html, /0\.40/)
+  assert.match(html, /400 credits/)
 })
 
 test('a payment answered already says so, and never that it failed', () => {

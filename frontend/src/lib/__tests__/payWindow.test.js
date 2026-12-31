@@ -16,7 +16,7 @@ async function open(t) {
   await page.getByRole('button', { name: 'Add credits' }).waitFor()
   return page
 }
-const pay = page => page.getByRole('button', { name: 'Pay £0.40 in credits' })
+const pay = page => page.getByRole('button', { name: 'Pay 400 credits' })
 const armed = async page => {
   await page.waitForTimeout(PRESS_ARM_MS)
   await page.waitForFunction(() => !document.querySelector('.app-consent__actions [aria-disabled="true"]'))
@@ -66,7 +66,7 @@ test('a dispute settled elsewhere is found by checking again, and paying takes a
   await page.evaluate(balance => { window.balance = balance }, RICH)
   await again.focus()
   await page.keyboard.down('Enter')
-  await page.getByText('You have £9.00 to spend.').waitFor()
+  await page.getByText('You have 9,000 credits to spend in apps.').waitFor()
   assert.equal(await again.count(), 0)
   await armed(page)
   await page.keyboard.down('Enter')

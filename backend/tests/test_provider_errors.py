@@ -76,6 +76,8 @@ def test_unmapped_structured_fields_fall_back_to_text():
   ("context_length_exceeded", Kind.TOO_LARGE),
   ("Your workspace is out of credits.", Kind.CREDITS),
   ("insufficient_credits", Kind.CREDITS),
+  ("credits_restricted", Kind.CREDITS_ON_HOLD),
+  (codex_events.MOBIUS_CREDITS_RESTRICTED_MESSAGE, Kind.CREDITS_ON_HOLD),
   ("insufficient_quota: You exceeded your current quota", Kind.CREDITS),
   ("Credit balance is too low", Kind.CREDITS),
   ("billing_error", Kind.CREDITS),

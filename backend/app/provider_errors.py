@@ -20,6 +20,7 @@ from enum import Enum
 class ProviderErrorKind(str, Enum):
   TOO_LARGE = "too_large"
   CREDITS = "credits"
+  CREDITS_ON_HOLD = "credits_on_hold"
   USAGE_LIMIT = "usage_limit"
   AUTH = "auth"
   OTHER = "other"
@@ -89,6 +90,10 @@ _TEXT_RULES = (
     r"request entity too large|payload too large|unexpected status 413\b|"
     r"context_length_exceeded",
     re.IGNORECASE,
+  ).search),
+  # Möbius's own: a disputed or refunded payment, which buying more may not help.
+  (ProviderErrorKind.CREDITS_ON_HOLD, re.compile(
+    r"credits_restricted|credits are on hold", re.IGNORECASE,
   ).search),
   # ``insufficient_quota`` is OpenAI's out-of-credits code; "not enough
   # credits" covers the Möbius subscription's maximum-request-cost refusal.

@@ -1,7 +1,9 @@
 /** Paged history for one pairing, refreshed after the wallet settles. */
 import { apiFetch, jsonOrThrow } from '../api/client.js'
 
-const PAGE = 50
+// The most the service sends at once: each model call is an entry of its own,
+// shown as one line a day, so a short page could hold a single line.
+const PAGE = 200
 export const ACTIVITY_KEY = 'credits-activity'
 
 async function readPage({ pageParam, signal, queryKey: [, pairing] }) {

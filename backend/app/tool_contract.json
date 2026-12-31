@@ -1,6 +1,6 @@
 {
- "revision": 10,
- "digest": "be9dc04c54592a7fe69e45178a0b6038381f03240acc7e251129e237db3e5566",
+ "revision": 12,
+ "digest": "44eda40de1dd0310f6bbbfd0f01e1877df3da7faa7255a8438b53e4781e59f35",
  "tools": [
   {
    "name": "spawn_agent",
@@ -211,6 +211,11 @@
       "type": "boolean",
       "description": "Several options may be picked together, plus typed text. Otherwise, and on an approval, the owner sends one option or typed text, never both."
      },
+     "for": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "question in a shared chat: the one person it is for, as \"@handle\" or \"owner\", when only they can know or decide the answer. Everyone reads it; only they can answer it. Omit it when anyone in the chat may answer (\"anyone\" reopens it to all)."
+     },
      "links": {
       "type": "array",
       "maxItems": 4,
@@ -359,7 +364,7 @@
        "owner_message",
        "found"
       ],
-      "description": "With resolve: owner_message when the owner answered in an ordinary message; found when you established it yourself (code, a document, a result). Only question requests can be resolved."
+      "description": "With resolve: owner_message when the owner answered in an ordinary message; found when you established it yourself (code, a document, a result). An approval is resolved only by words the owner typed on it: owner_message, with that option's exact label as answer."
      }
     },
     "required": [

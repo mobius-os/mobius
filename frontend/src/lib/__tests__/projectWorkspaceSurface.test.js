@@ -615,7 +615,7 @@ test('a viewer of a remote project reads it but neither writes nor starts chats'
 })
 
 test('a remote project’s chat opens bare in its tab; Share and Delete live in its sidebar row’s menu', async () => {
-  const { RemoteProjectChat } = await vite.ssrLoadModule('/src/components/Projects/RemoteProject.jsx')
+  const { MemberProjectChat } = await vite.ssrLoadModule('/src/components/Projects/MemberProject.jsx')
   const { projectCollaborationKey } = await vite.ssrLoadModule('/src/lib/projectMembership.js')
   const projectId = 'remote-invite-1'
   const render = chatId => {
@@ -626,15 +626,12 @@ test('a remote project’s chat opens bare in its tab; Share and Delete live in 
     ])
     client.setQueryData(projectCollaborationKey(projectId), { role: 'editor', members: [] })
     return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
-      React.createElement(RemoteProjectChat, { projectId, chatId, onOpenProject() {}, onClose() {} })))
+      React.createElement(MemberProjectChat, { projectId, chatId })))
   }
   const mine = render('c1')
-  // A shell tab of its own keeps Back and the title, never the actions.
-  assert.match(mine, /<h2>Beds<\/h2>/)
-  assert.doesNotMatch(mine, /Share with the project|>Delete</)
+  assert.doesNotMatch(mine, /<h2>|Share with the project|>Delete</)
   assert.match(mine, /class="project-share__chat-frame"/)
-  const theirs = render('c2')
-  assert.match(theirs, /<h2>Paths<\/h2>/)
+  assert.match(render('c2'), /class="project-share__chat-frame"/)
   assert.match(render('gone'), /This chat is no longer shared with you\./)
 })
 

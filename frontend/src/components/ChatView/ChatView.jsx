@@ -146,7 +146,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { useChatListRowFacts } from '../../hooks/chatListQuery.js'
-import { authorMark, chatPeople, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
+import { authorMark, chatPeople, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
 import { embeddedSystemStreamWanted, runtimeReadMergesQueue } from './embeddedSystemStream.js'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
@@ -6837,18 +6837,20 @@ export default function ChatView({
   const questionNudgeShown = hasPendingQuestion && pendingCardOffscreen
   const [ownerRequestEl, ownerRequestRef] = useNudgeTargetRef()
   // A turn runs, the Submit on its way is about to start one, or a sent message
-  // waits for the next (not for a provider limit to reset): until all of that
+  // waits for the next (not for a pause to end): until all of that
   // ends the open questions step aside, unless the owner is answering, and no
   // way down to them is offered.
   const ownerHeld = useOwnerRequestsHeld(chatId)
+  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause)
   const turnUnderway = ownerSending != null
-    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, limitPaused: pendingLimitPark })
+    || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, queuePaused })
   const ownerBlockAside = useOwnerBlockAside({
     chatId, underway: turnUnderway, requests: shownOwnerRequests, held: ownerHeld, rowEl: ownerRequestEl,
     onStepAside: () => holdPlaceForQuestions({ bySubmit: ownerSending != null }),
   })
-  // Muted questions are still open but no longer ask for the owner's attention.
-  const ownerRequestsNeedOwner = shownOwnerRequests.some(request => !request?.muted) && !ownerRequestsHidden
+  // Muted questions, and those for someone else, are still open but do not
+  // ask for the viewer's attention.
+  const ownerRequestsNeedOwner = shownOwnerRequests.some(request => !request?.muted && mayAnswer(request?.for, viewer)) && !ownerRequestsHidden
   const ownerRequestOffscreen = useOffscreenNudge(
     scrollRef, !hidden && ownerRequestsNeedOwner, ownerRequestEl, footRef, QUESTION_PEEK_PX,
   )
@@ -7395,7 +7397,6 @@ export default function ChatView({
       offscreen={hidden}
       detached={hasUnloadedNewer}
       aside={ownerBlockAside}
-      guest={guestViewer}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={guestViewer ? undefined : pressOwnerRestart}
       onMute={guestViewer ? undefined : muteOwnerRequests}
@@ -7406,6 +7407,7 @@ export default function ChatView({
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       rowNodeRef={ownerRequestRef}
       recorded={ownerRecordedSettlements}
+      viewer={viewer}
     />
   )
   // The nudge points at the block only where it draws open entries.
@@ -7473,7 +7475,7 @@ export default function ChatView({
   const answerRecordRow = (msg, i) => (
     <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
       <AnsweredBlock answers={msg.owner_answers}
-        sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} />
+        sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} viewer={viewer} />
     </li>
   )
   const waitingRowsAt = place => waitingRecords.map((msg, i) => (
