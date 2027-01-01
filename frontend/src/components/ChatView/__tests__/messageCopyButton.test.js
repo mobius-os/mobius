@@ -184,7 +184,7 @@ test('replies in one agent stretch sit as close as rows within a reply', () => {
   // the replies are adjacent; the conversation gap belongs between speakers.
   const css = readFileSync(new URL('../ChatView.css', import.meta.url), 'utf8')
   assert.equal(declared('.chat__list').gap, 'var(--chat-list-gap)')
-  assert.equal(declared('.chat__list > :is(.chat__reply, .chat__msg--peer) + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply)')['margin-block-start'],
+  assert.equal(declared('.chat__list > .chat__reply + :is(.chat__reply, .chat__msg--pending-reply)')['margin-block-start'],
     'calc(8px - var(--chat-list-gap))', 'adjacent replies cancel the list gap down to 8px')
   // The Thinking row a new turn shows first sits where its reply will, so
   // the swap does not move the transcript.

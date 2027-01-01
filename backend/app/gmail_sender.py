@@ -10,6 +10,11 @@ goes out from that address by sending the draft (``send_message`` with its
 for it names the draft's sender and files, which the call itself does not, and
 a draft that changed while the card was open is not sent.
 
+Agents an app started (a chat bridge answering other people, say) may send only
+such a draft, and Möbius itself asks the owner first, with the whole email on
+the card: what the owner approves is read from Gmail, not told by the agent, and
+does not depend on whether Google would hold it.
+
 Only an address the owner has set up and verified in Gmail ("Send mail as") is
 accepted, so a mistake is refused before anything is saved.
 """
@@ -23,18 +28,18 @@ import json
 import logging
 import re
 import secrets
-from email.errors import HeaderParseError
-from email.header import decode_header, make_header
 from email.utils import formataddr, parseaddr
 from urllib.parse import quote
 
 import httpx
 
-from app.connection_files import SentFile, owner_summary as files_summary, plain
+from app import gmail_card
+from app.connection_files import plain
 from app.connection_managers import CallRefused, PreparedCall
 
 log = logging.getLogger(__name__)
 
+ASKS_BEFORE_APP_SENDS = True
 FROM = "from"
 DRAFT_TOOLS = ("create_draft", "update_draft")
 _API = "https://gmail.googleapis.com"
@@ -64,9 +69,23 @@ _SEND_NOTES = {
 }
 
 
-def describe(name: str, tool: dict) -> dict:
+_APP_CHAT_RULE = (
+  "In an app's chat an email goes out only from a saved draft, once the owner has approved it as it is. "
+  "Save it with `create_draft` (for a reply, with `replyToMessageId`), then call `send_message` with only its "
+  "`draftId`: Möbius shows the owner the email and sends it when they allow it. Prefer plain `body`, or "
+  "`htmlBody` with only paragraphs, headings, lists, links and bold or italic words: the owner is warned about "
+  "any other formatting, such as tables, colours and spacing."
+)
+
+_DRAFT_FILES = (
+  "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
+  "`update_draft`, passing the files it already has again, then send it."
+)
+
+
+def describe(name: str, tool: dict, *, app_chat: bool = False) -> dict:
   """``tool`` offering the sender, or saying how to choose it."""
-  if (note := _SEND_NOTES.get(name)) is not None:
+  if (note := _APP_CHAT_RULE if app_chat and name in _SEND_NOTES else _SEND_NOTES.get(name)) is not None:
     return {**tool, "description": f"{str(tool.get('description') or '').strip()}\n\n{note}".strip()}
   schema = tool.get("inputSchema")
   if name not in DRAFT_TOOLS or not isinstance(schema, dict) or not isinstance(schema.get("properties"), dict):
@@ -78,7 +97,23 @@ def describe(name: str, tool: dict) -> dict:
   return tool
 
 
-async def prepare(name: str, arguments: object, headers: dict[str, str]) -> PreparedCall:
+def refuse(name: str, arguments: object, *, app_chat: bool = False) -> None:
+  if not app_chat or name not in _SEND_NOTES:
+    return
+  draft_id = arguments.get("draftId") if isinstance(arguments, dict) else None
+  if name != "send_message" or not isinstance(draft_id, str) or not draft_id.strip():
+    raise CallRefused(_APP_CHAT_RULE)
+  if arguments.get("attachments"):
+    raise CallRefused(_DRAFT_FILES)
+
+
+async def prepare(
+  name: str, arguments: object, headers: dict[str, str], *, app_chat: bool = False,
+) -> PreparedCall:
+  if app_chat and name in _SEND_NOTES:
+    refuse(name, arguments, app_chat=True)
+    # Nothing else reaches Google, which would ignore it.
+    return await _sending_draft({"draftId": arguments["draftId"]}, headers, app_chat=True)
   if not isinstance(arguments, dict):
     return PreparedCall(arguments)
   if name not in DRAFT_TOOLS and name not in _SEND_NOTES:
@@ -90,10 +125,7 @@ async def prepare(name: str, arguments: object, headers: dict[str, str]) -> Prep
     if wanted:
       raise CallRefused(f"{name} takes no `{FROM}`. {_SEND_NOTES[name]}")
     if name == "send_message" and arguments.get("draftId") and arguments.get("attachments"):
-      raise CallRefused(
-        "A draft is sent as it is, without `attachments` given here. Add them to the draft first with "
-        "`update_draft`, passing the files it already has again, then send it.",
-      )
+      raise CallRefused(_DRAFT_FILES)
     if name == "send_message" and arguments.get("draftId"):
       return await _sending_draft(arguments, headers)
     return PreparedCall(arguments)
@@ -104,16 +136,19 @@ async def prepare(name: str, arguments: object, headers: dict[str, str]) -> Prep
   else:
     sender = None
   if sender is None:
-    return PreparedCall(arguments)
+    return PreparedCall(arguments, alone=name == "update_draft")
 
   async def finish(result: dict, headers: dict[str, str]) -> dict:
     return await _set_sender(result, sender, headers)
 
-  return PreparedCall(arguments, finish=finish)
+  return PreparedCall(arguments, finish=finish, alone=True)  # it saves the draft again
 
 
-async def _sending_draft(arguments: dict, headers: dict[str, str]) -> PreparedCall:
+async def _sending_draft(
+  arguments: dict, headers: dict[str, str], *, app_chat: bool = False,
+) -> PreparedCall:
   """Sending a draft by its id, with its sender and files for the owner's card.
+  In an app's chat the card shows the whole email, and Möbius asks for it.
 
   It is read before Google is asked, so a change after that is noticed: every
   save, also in Gmail itself, puts a new message in the draft.
@@ -126,13 +161,20 @@ async def _sending_draft(arguments: dict, headers: dict[str, str]) -> PreparedCa
     approved = message["id"]
   except (httpx.HTTPError, ValueError, KeyError):
     log.warning("a draft could not be read for its approval card", exc_info=True)
+    if app_chat:
+      raise CallRefused(
+        "Gmail did not show this draft, so the owner cannot approve it. Check its `draftId` and try again.",
+      ) from None
     return PreparedCall(arguments, card=(
       "Möbius could not read this draft’s sender and files, and cannot tell if it changes. "
       "Check it in Gmail before you allow it.  "
     ))
   sender = parseaddr(_from_line(draft) or "")[1]
   lines = [f"**From:** {plain(sender)}  "] if sender else []
-  if files := files_summary(_files(message.get("payload") or {})):
+  payload = message.get("payload") or {}
+  if app_chat:
+    lines += gmail_card.email_lines(payload)
+  elif files := gmail_card.files_lines(payload):
     lines.append(files)
 
   async def recheck(headers: dict[str, str]) -> None:
@@ -151,28 +193,9 @@ async def _sending_draft(arguments: dict, headers: dict[str, str]) -> PreparedCa
         "not sent. If the change is wanted, call send_message again; it asks them about the draft as it is now.",
       )
 
-  return PreparedCall(arguments, card="\n".join(lines), recheck=recheck)
-
-
-def _files(part: dict) -> list[SentFile]:
-  """The files in one part of an email and the parts inside it."""
-  files = [file for inner in part.get("parts") or [] for file in _files(inner)]
-  if (name := part.get("filename")) or _is_unnamed_file(part):
-    name = name or "unnamed file"
-    files.insert(0, SentFile(name, name, (part.get("body") or {}).get("size") or 0))
-  return files
-
-
-def _is_unnamed_file(part: dict) -> bool:
-  """Whether a part without a file name is a file all the same: marked as an
-  attachment, or not text that Gmail shows as the email itself."""
-  disposition = next((
-    str(header.get("value")) for header in part.get("headers") or []
-    if str(header.get("name")).casefold() == "content-disposition"
-  ), "")
-  if disposition.partition(";")[0].strip().casefold() == "attachment":
-    return True
-  return not part.get("parts") and not str(part.get("mimeType") or "text/").startswith(("text/", "multipart/"))
+  return PreparedCall(
+    arguments, card="\n".join(lines), recheck=recheck, ask="Send this email?" if app_chat else "", alone=app_chat,
+  )
 
 
 async def _own_address(wanted: object, headers: dict[str, str]) -> str:
@@ -284,10 +307,8 @@ def _from_line(draft: dict) -> str | None:
   for header in (draft.get("message") or {}).get("payload", {}).get("headers") or []:
     if str(header.get("name")).casefold() == "from":
       name, address = parseaddr(str(header.get("value")))
-      try:
-        name = str(make_header(decode_header(name)))
-      except (HeaderParseError, LookupError, UnicodeError):
-        name = ""  # an encoding Python does not know: the address alone still names the sender
+      # Without a readable name, the address alone still names the sender.
+      name = gmail_card.decoded(name, unreadable="")
       return _address_line(name, address) if address else None
   return None
 

@@ -750,7 +750,7 @@
   margin-block-start: calc(0px - var(--chat-list-gap));
 }
 .chat__list > :is(.owner-requests-row, .owner-requests-record)
-  + :is(.chat__reply, .chat__msg--peer, .chat__msg--pending-reply):not(.chat__reply--foot) {
+  + :is(.chat__reply, .chat__msg--pending-reply):not(.chat__reply--foot) {
   margin-block-start: calc(8px - var(--chat-list-gap));
 }
 /* One slot below the block, shared by what can be drawn there between the

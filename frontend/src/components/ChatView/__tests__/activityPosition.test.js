@@ -41,10 +41,14 @@ test('an anchor ahead of a delayed stream snapshot remains visible exactly once'
   assert.deepEqual(output.map(e => e.item.tool_use_id), ['peer-a'])
 })
 
-test('mid-paragraph activity never cuts markdown syntax in half', () => {
-  const blocks = [{ type: 'text', content: 'A **bold phrase** still growing' }]
-  const output = insertPositionedActivity(entries(blocks), [note('a', 0, 8)], blocks, 'chat')
-  assert.deepEqual(output.map(e => e.item.content || e.item.tool_use_id), ['peer-a', blocks[0].content])
+test('mid-paragraph activity shows after the paragraph, never above words already read', () => {
+  const show = (content, offset, growing) => insertPositionedActivity(entries([{ type: 'text', content }]),
+    [note('a', 0, offset)], [{ type: 'text', content }], 'chat', { growing }).map(e => e.item.content || e.item.tool_use_id)
+  const content = 'A **bold phrase** still growing'
+  assert.deepEqual(show(content, 8, true), [content], 'while the paragraph is still being written it waits')
+  assert.deepEqual(show(content, 8, false), [content, 'peer-a'])
+  assert.deepEqual(show(`${content}\n\nNext`, 8, true), [content, 'peer-a', '\n\nNext'])
+  assert.deepEqual(show(`${content}\n\nNext`, content.length + 2, true), [`${content}\n\n`, 'peer-a', 'Next'])
 })
 
 test('stable question reference survives live absorption of its saved tool twin', () => {

@@ -319,14 +319,12 @@ test('question submission paints a resumed turn only after the POST commits', ()
   const end = chatView.indexOf('function handleSubmit(e', start)
   const silentSubmit = chatView.slice(start, end)
   const send = silentSubmit.indexOf('const response = await streamSend')
-  const paintRunning = silentSubmit.indexOf('setServerRunningState(true)')
+  const paintRunning = silentSubmit.indexOf('setTurnRunning(true)')
 
   assert.ok(send >= 0 && paintRunning > send,
     'a pending answer must not remount the durable question card')
-  assert.match(silentSubmit, /sendingRef\.current = wasSending/,
-    'a failed answer must restore the synchronous composer guard')
-  assert.match(silentSubmit, /setServerRunningState\(wasServerRunning\)/,
-    'a failed answer must restore the prior durable running verdict')
+  assert.match(silentSubmit, /setTurnPhase\(phaseBefore\)/,
+    'a failed answer must restore the turn as it was')
 })
 
 test('question submission freezes the visible anchor before the async handoff', () => {

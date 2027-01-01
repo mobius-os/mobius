@@ -2,6 +2,7 @@
 
 import os
 import socketserver
+import sys
 import tempfile
 from pathlib import Path
 
@@ -197,6 +198,14 @@ def _test_secret_key_in_environment():
   need the fixed test key there."""
   yield
   os.environ["SECRET_KEY"] = _TEST_SECRET_KEY
+
+
+@pytest.fixture(autouse=True)
+def _thread_turns_as_python_sets_them():
+  """The app lifespan shortens thread turns for its whole process."""
+  before = sys.getswitchinterval()
+  yield
+  sys.setswitchinterval(before)
 
 
 @pytest.fixture(autouse=True)

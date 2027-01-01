@@ -647,7 +647,7 @@ def test_control_protocol_advertises_every_run_bound_tool(monkeypatch):
   assert "platform derives the exact restart" in properties["kind"]["description"]
   assert "never restart yourself" in properties["kind"]["description"]
   assert "never to you" in properties["kind"]["description"]
-  assert "Only question requests can be resolved" in properties["source"]["description"]
+  assert "An approval is resolved only by words the owner typed on it" in properties["source"]["description"]
   wait_schema = tools[platform_tools.WAIT_TOOL_NAME]["inputSchema"]
   # Each form names its own requirements (the handler refuses a wrong
   # combination by name), so the schema itself requires nothing.
@@ -2292,7 +2292,7 @@ def test_engines_without_tool_search_reach_connections_for_tools_on_demand():
     "mobius_connector_4_gmail": {
       "url": "http://127.0.0.1:8000/api/connectors/4/broker",
       "bearer_token_env_var": "MOBIUS_CONNECTOR_CAPABILITY_4_GMAIL",
-      "startup_timeout_sec": 30, "tool_timeout_sec": 1260,
+      "startup_timeout_sec": 30, "tool_timeout_sec": 1500,
     },
   }})
   searching = platform_tools.codex_turn_mcp_config(plan, control_enabled=False)

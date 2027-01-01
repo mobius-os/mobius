@@ -1177,6 +1177,9 @@ async def _send_message_impl(
     )
 
   agent_exact_retry = False
+  if is_card_answer:
+    named_card = questions.saved_question(chat, body.question_id)
+    connector_confirmations.refuse_answer(chat, principal, (named_card or {}).get("questions"))
   if is_card_answer and not is_owner_input_principal(principal):
     if not body.question_id:
       raise HTTPException(
@@ -1189,10 +1192,6 @@ async def _send_message_impl(
         status_code=410,
         detail="The question is no longer accepting answers.",
       )
-    if connector_confirmations.owner_only_card(exact_card):
-      # A connected service's held action or permission: only the owner may
-      # answer, so an agent can never approve its own call.
-      raise HTTPException(status_code=403, detail="Only the owner can answer this.")
     exact_retry = "answers" in exact_card or "selected_options" in exact_card
     if not exact_retry and not questions.accepts_saved_answer(
       chat, body.question_id,
@@ -1395,6 +1394,8 @@ async def _send_message_impl(
             status_code=410,
             detail="The question is no longer accepting answers.",
           )
+        # An answer may name no card, so the card it would release is checked here.
+        connector_confirmations.refuse_answer(chat, principal, pending.questions)
         # Persist the answer through the actor FIRST (commit-before-
         # resolve). Keyed on the turn's run_token so the actor fences the
         # right (chat_id, run_token) snapshot; a tokenless pending (no
@@ -2224,7 +2225,7 @@ async def answer_owner_requests(
           initiated_by_app_id=principal.app_id,
           browser_grant_id=principal.browser_grant_id,
           owner_input=owner, owner_session=is_owner_typed_principal(principal),
-          restore_archived=restore, author=guest_author,
+          owner_typed_by=_owner_typed_by(principal), restore_archived=restore, author=guest_author,
         )))
       except OwnerSessionRequired as exc:
         raise HTTPException(403, detail={"code": exc.code, "message": str(exc)}) from exc

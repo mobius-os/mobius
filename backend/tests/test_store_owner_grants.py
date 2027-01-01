@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app import auth as auth_mod, community_publish, models, store_owner_grants
+from app import auth as auth_mod, community_publish, models, private_shares, store_owner_grants
 from app.database import SessionLocal
 from app.deps import Principal
 from app.routes import community
@@ -273,6 +273,23 @@ def test_an_unfinished_publish_names_where_its_source_already_is(store, pocket_l
     assert sheet.json()["facts"][0]["value"] == f"Its source code, on GitHub in {shown}"
   else:
     assert sheet.status_code == 409 and "Connect @earlier to finish publishing it" in sheet.text
+
+
+def test_a_damaged_saved_record_is_said_in_words(client, auth, store, pocket_list, snapshot):
+  journal = community_publish.new_publication_journal(
+    local_app_id=community_publish.local_app_id(pocket_list), accepted_commit=snapshot["accepted"],
+    repository_name="pocket-list", repository="sharer/pocket-list", source_commit_sha="c" * 40)
+  community_publish.write_publication_journal(journal)
+  community_publish._journal_path(journal.local_app_id).write_text("{")
+  publish = {"app_id": pocket_list.id, "repository_name": "pocket-list"}
+  sheet = store.preview({"operation": "publish", **publish})
+  assert sheet.status_code < 500 and sheet.json()["detail"]["message"]
+
+  received = private_shares._directory("received")
+  received.mkdir(parents=True, exist_ok=True)
+  (received / "damaged.json").write_text("{")
+  leave = store.preview({"operation": "leave", "repository": "friend/mobius-trip"})
+  assert leave.status_code == 409 and leave.json()["detail"]
 
 
 def test_a_version_that_moves_after_the_tap_is_not_sent(client, github, store, pocket_list, monkeypatch):

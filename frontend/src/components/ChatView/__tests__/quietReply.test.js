@@ -54,8 +54,8 @@ const twoRows = (last = [tool('t5', 'Bash', 'npm run build'), picture, text(FINA
   ] },
 ]
 
-function render(messages, { isStreaming = false, open = false, at = 0, positions = new Map(), slots } = {}) {
-  const group = assistantReplyGroups(messages, { slots }).get(at)
+function render(messages, { isStreaming = false, open = false, at = 0, positions = new Map() } = {}) {
+  const group = assistantReplyGroups(messages).get(at)
   const active = isStreaming ? group.rows.length - 1 : -1
   const key = `${group.rows[0].key}:reply-fold`
   globalThis.sessionStorage = { getItem: () => JSON.stringify(open ? [key] : []), setItem: () => {} }
@@ -336,13 +336,10 @@ test('messages between agents and helper results fold with the work they arrived
   const messages = twoRows()
   const helper = { type: 'helper_result', id: 'h1', activityId: 'h1', helperName: 'Reviewer', name: 'Reviewer', title: 'Reviewing the switch', status: 'completed', ts: 50000 }
   const positions = new Map([['run:assistant:1', [{ ...helper, display_position: { assistant_message_id: 'run:assistant:1', block_index: 2 } }]]])
-  const slots = new Map([[1, [{ ...helper, id: 'h2', activityId: 'h2', title: 'Checking the colours' }]]])
-  const count = (html, words) => html.split(words).length > 1
   for (const [options, expected] of [[{}, false], [{ open: true }, true], [{ isStreaming: true }, true]]) {
-    const html = render(messages, { ...options, positions, slots })
-    // One arrived inside a stretch of steps, one between the reply's two rows.
+    const html = render(messages, { ...options, positions })
     if (options.open) assert.equal(html.match(/data-key=/g).length, 2, 'folded, they are not rows of the conversation')
-    for (const words of ['exchanged messages', 'Checking the colours']) assert.equal(count(html, words), expected, `${words} ${JSON.stringify(options)}`)
+    assert.equal(html.includes('exchanged messages'), expected, JSON.stringify(options))
   }
 })
 

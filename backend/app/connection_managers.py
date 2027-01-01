@@ -23,8 +23,8 @@ so a future bundle (or a general app replacing one) plugs in the same way:
   give one by path and the relay inserts its contents (``connection_files``).
 - **Adapters.** A service whose tools lack something names an adapter, which
   adds an input of Möbius's own and acts on it around the service's call
-  (``gmail_sender``: the address a draft goes out from, and that a draft is
-  sent as the owner approved it).
+  (``gmail_sender``: the address a draft goes out from, that a draft is sent
+  as the owner approved it, and that an app's agents send nothing else).
 - **Names apps declare.** Each service has a stable name,
   ``<manager key>/<service key>`` (``google/calendar``), which an app lists in
   its manifest's ``agent.connections`` so its agents may use that one
@@ -57,14 +57,28 @@ class PreparedCall:
   # What the call sends that its arguments only point at, as Markdown lines
   # for the card if the service holds it for the owner.
   card: str = ""
+  # What Möbius itself asks the owner before the call is made, whether or not
+  # the service holds it too; empty when it asks nothing.
+  ask: str = ""
   # Raises ``CallRefused`` when that is no longer what the owner approved.
   recheck: Callable[[dict[str, str]], Awaitable[None]] | None = None
+  # Whether no other such call may run on the connection from ``recheck`` until
+  # it is done: what was checked cannot change before it is sent.
+  alone: bool = False
 
 
 class ToolAdapter(Protocol):
-  def describe(self, name: str, tool: dict) -> dict:
-    """The tool as agents see it."""
-  async def prepare(self, name: str, arguments: object, headers: dict[str, str]) -> PreparedCall:
+  # Whether agents an app started send nothing the owner has not approved.
+  ASKS_BEFORE_APP_SENDS: bool
+
+  def describe(self, name: str, tool: dict, *, app_chat: bool = False) -> dict:
+    """The tool as agents see it; ``app_chat``: agents an app started."""
+  def refuse(self, name: str, arguments: object, *, app_chat: bool = False) -> None:
+    """Raises ``CallRefused`` for a call that is never made, before the owner is
+    asked for anything it would need."""
+  async def prepare(
+    self, name: str, arguments: object, headers: dict[str, str], *, app_chat: bool = False,
+  ) -> PreparedCall:
     """The call to make. ``headers`` sign in to the service. Raises ``CallRefused``."""
 
 
@@ -80,6 +94,7 @@ class Service(Protocol):
   files: Mapping[str, FileInput]  # tool -> where it takes a file
   adapter: ToolAdapter | None
 
+  def knows_tool(self, tool: str) -> bool: ...
   def allows_tool(self, tool: str, granted_scopes) -> bool: ...
   def permission_for(self, tool: str) -> Permission | None: ...
 

@@ -1,11 +1,8 @@
 /* A helper's one activity row; opening its conversation never resumes its parent. */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import './SubagentChips.css'
 import { peerTime } from './peerTimeline.js'
-import { formatDateTime, formatTime } from '../../lib/dateTimeFormat.js'
-import { preserveTogglePosition } from './preserveTogglePosition.js'
-import { useDisclosureState } from './disclosureState.js'
 import { helperPresentation, isWorkingHelper } from './workingHelper.js'
 import { elapsedLabel } from './toolTasks.js'
 import { toolCallLabel } from './toolActivityLabel.js'
@@ -104,43 +101,4 @@ export function HelperRowLine({ event, chatId, foot = false }) {
 
 export default function HelperResultCard({ event, chatId }) {
   return <HelperRowLine event={event} chatId={chatId} />
-}
-
-export function HelperResultGroupCard({ events, chatId }) {
-  const [open, setOpen] = useDisclosureState(
-    chatId,
-    `helper-results:${events.map(event => event.activityId || event.id).join(',')}`,
-  )
-  const headerRef = useRef(null)
-  const detailRef = useRef(null)
-  const headerId = useId()
-  const detailId = useId()
-  const working = events.filter(event => isWorkingHelper({ ...event, type: 'helper_result' })).length
-  const finished = events.filter(event => event.status === 'completed').length
-  const failed = events.length - finished - working
-  const label = working
-    ? [`${events.length} helpers`, `${working} working`,
-        finished ? `${finished} finished` : null,
-        failed ? `${failed} need attention` : null].filter(Boolean).join(' · ')
-    : failed
-    ? `${events.length} helper results · ${finished} finished, ${failed} need attention`
-    : `${events.length} helpers finished`
-  const date = peerTime(events.at(-1)?.created_at)
-  const last = Number.isFinite(date) ? new Date(date) : null
-  return <div className="chat__tool chat__tool--done chat__tool--compact chat__peer-tool chat__helper-result-group">
-    <button ref={headerRef} id={headerId} type="button" className="chat__tool-header"
-      aria-expanded={open} aria-controls={detailId} aria-label={label}
-      onClick={() => {
-        preserveTogglePosition(headerRef.current, detailRef.current)
-        setOpen(value => !value)
-      }}>
-      <span className="chat__tool-icon" data-tool-kind="agents" aria-hidden="true"><ArrowDown width={14} height={14} /></span>
-      <span className="chat__tool-name" title={label}>{label}</span>
-      {last && <time className="chat__peer-time" dateTime={last.toISOString()} title={formatDateTime(last)}>{formatTime(last)}</time>}
-    </button>
-    <div ref={detailRef} id={detailId} className="chat__tool-detail chat__peer-detail chat__helper-result-group-detail" role="region"
-      aria-labelledby={headerId} tabIndex={open ? 0 : undefined} hidden={!open}>
-      {open && events.map(event => <HelperResultCard key={event.activityId || event.id} event={event} chatId={chatId} />)}
-    </div>
-  </div>
 }

@@ -137,21 +137,17 @@ export function stretchProse(groups, positions = new Map(), liveQuestionId = nul
  *  are not known: the footer has not settled, or its stretch began before the
  *  loaded page and `startRows` (that start, see useStretchPrefix) is not read
  *  yet. `messages` is the transcript's peer timeline, `offset` its first
- *  row's index, `slots` its peer notes and `displayKeys` its row keys. A
- *  stretch wholly on the page is the transcript's own reply groups; one with
+ *  row's index and `displayKeys` its row keys. A stretch wholly on the page is the transcript's own reply groups; one with
  *  a read start is regrouped with that start before the loaded rows, with the
- *  same keys and peer-note slots, so a reply split across the page's edge
+ *  same keys, so a reply split across the page's edge
  *  reads as one and both cases project exactly as the transcript does. */
-function stretchReplies(footer, { startRows, messages, offset = 0, slots = new Map(), displayKeys }) {
+function stretchReplies(footer, { startRows, messages, offset = 0, displayKeys }) {
   if (footer?.state !== 'settled') return null
   if (!footer.truncated) return footer.groups
   if (!startRows) return null
   const shift = startRows.length
   const rows = [...startRows, ...messages.slice(0, footer.group.end + 1)]
-  const groups = assistantReplyGroups(rows, {
-    offset: offset - shift, displayKeys,
-    slots: new Map([...slots].map(([index, notes]) => [index + shift, notes])),
-  })
+  const groups = assistantReplyGroups(rows, { offset: offset - shift, displayKeys })
   return [...new Set(groups.values())]
 }
 

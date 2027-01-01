@@ -775,11 +775,36 @@ def test_an_app_created_chat_merges_on_a_message_the_owner_typed_and_on_no_other
   assert [merge["sha"] for merge in github.merges] == [SHA]
 
 
+@pytest.mark.parametrize("action,reviewer", [("request-review", "bob"), ("request-reviewers", "sam")])
+def test_an_app_created_chat_asks_for_a_review_on_a_message_the_owner_typed_and_on_no_other(
+    app_chat, client, chat, db, action, reviewer):
+  from tests.test_owner_message_approval import say
+  agent, github, _ = app_chat
+  if action == "request-reviewers":  # asks again someone who reviewed an earlier version
+    github.reviews = [{**APPROVAL, "commit": {"oid": OLDER}}]
+  body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, "reviewers": [reviewer]}}
+  owner_id = db.query(models.Owner).first().id
+  say(db, chat.id, owner_id, cid="embedded", typed=False)
+  say(db, chat.id, owner_id, cid="typed")
+
+  def cite(cid):
+    return client.post("/api/github/pulls/status-approval", headers=agent,
+                       json={**body, "owner_message": {"chat_id": chat.id, "cid": cid}})
+
+  assert cite("embedded").status_code == 403
+  assert github.writes_seen == []
+  asked = cite("typed")
+  assert asked.status_code == 200, asked.text
+  sent = apply(client, agent, asked.json()["approval_id"], body)
+  assert sent.status_code == 200, sent.text
+  assert len(github.writes_seen) == 1
+
+
 @pytest.mark.parametrize("action", ["close", "ready", "draft"])
-def test_an_app_created_chat_can_ask_for_nothing_but_a_merge(app_chat, client, db, action):
+def test_an_app_created_chat_cannot_change_a_pull_requests_status(app_chat, client, db, action):
   agent, github, body = app_chat
   body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
   refused = client.post("/api/github/pulls/status-approval", json=body, headers=agent)
-  assert (refused.status_code, refused.json()["detail"]) == (403, routes.APP_CHAT_ONLY_MERGES)
+  assert (refused.status_code, refused.json()["detail"]) == (403, routes.APP_CHAT_REFUSED)
   assert github.writes_seen == []
   assert db.query(models.OwnerInputRequest).count() == 0

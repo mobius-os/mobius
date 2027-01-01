@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import re
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -323,6 +324,15 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
     path: project_versions.revision_of(book.texts[path].encode("utf-8")) if path in book.texts else None
     for path in files
   }
+  # What the model writes may repeat any note it was shown, so beside one that
+  # came with the project all of it waits for the owner's review.
+  data_dir, written = Path(get_settings().data_dir), [path for path, text in files.items() if text]
+  own = await asyncio.to_thread(
+    project_knowledge.all_filed, data_dir, work.project_id,
+    {note.path for note in book.notes} | {path for path, text in book.texts.items() if text},
+  )
+  if not own:
+    await asyncio.to_thread(project_knowledge.forget_filed, data_dir, work.project_id, written)
   _txn, outcomes = await pm.apply_changeset(
     project_id=work.project_id, root=work.root, actor_key=ACTOR_KEY, display_name=ACTOR_NAME,
     recheck=partial(_require_readable, work),
@@ -331,10 +341,35 @@ async def _land(work: _Work, book: _Book, files: dict[str, str | None]) -> None:
       base_revision=revision[path], expected_revision=revision[path], check_expected=True,
     ) for path, text in files.items()],
   )
-  await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   left = [outcome.path for outcome in outcomes if outcome.result in pm.NOT_MADE]
+  started = [path for path in written if not book.texts.get(path) and path not in left]
+  if own and started:
+    await asyncio.to_thread(_remember_started, data_dir, work, started)
+  await asyncio.to_thread(_announce, work.project_id, outcomes, set(files))
   if left:
     raise Unusable(f"could not write {left}")
+
+
+def _remember_started(data_dir: Path, work: _Work, paths: list[str]) -> None:
+  """Except a file that is only deleted here: what someone else wrote in it
+  comes back when the changes since the last commit are discarded, or when the
+  version that deleted it is undone. Runs before this change has a version of
+  its own. Where that cannot be told, the owner reviews the file."""
+  from app import project_agent_access, project_git, project_history
+  with SessionLocal() as db:
+    project = db.get(models.Project, work.project_id)
+    if project is None:
+      return
+    confined, repository = project_agent_access.is_confined(db, project), project.github_repository
+  try:
+    with project_git.untrusted_settings(confined, repository=repository):
+      held = project_git.in_last_commit(work.root, paths)
+    held |= project_history.ever_held(work.project_id, paths)
+  except (project_git.GitProjectError, subprocess.SubprocessError, OSError) as exc:
+    log.warning("cannot tell what else project %s's new notes held: %s", work.project_id, exc)
+    return
+  if started := set(paths) - held:
+    project_knowledge.add_filed(data_dir, work.project_id, started)
 
 
 def _announce(project_id: str, outcomes: list, paths: set[str]) -> None:
@@ -465,16 +500,18 @@ def _chats_readable_from(db, project: models.Project) -> int | None:
   Not in a shared project: there a chat may be private to one person, and
   only what an agent saved on purpose may reach everyone. Nor while an
   invitation is open: whoever accepts it reads the notes. Once it is private
-  and trusted again, only what came after that counts. Nor while files from
-  outside await the owner's review."""
+  and trusted again, only what came after that counts. Nor while knowledge
+  that came with the project awaits the owner's review."""
   from app import project_agent_access
-  state = project_knowledge.load_state(Path(get_settings().data_dir), project.id)
+  from app.routes.projects import _project_root
   invited = db.query(models.ProjectInvite.id).filter(
     models.ProjectInvite.project_id == project.id,
     models.ProjectInvite.revoked_at.is_(None), models.ProjectInvite.consumed_at.is_(None),
     models.ProjectInvite.expires_at > now_naive_utc(),
   ).first()
-  if invited or project_agent_access.is_confined(db, project) or project_knowledge.review_pending(project, state):
+  if invited or project_agent_access.is_confined(db, project) or project_knowledge.withheld(
+    Path(get_settings().data_dir), project, _project_root(project),
+  ):
     return None
   return 0 if project.trusted_at is None else _ms(project.trusted_at)
 

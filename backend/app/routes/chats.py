@@ -33,6 +33,7 @@ from app import (
   chat_archive,
   chat_failure_activity,
   chat_search,
+  connector_confirmations,
   drawer_pins,
   guest_responses,
   models,
@@ -62,6 +63,7 @@ from app.chat_waits import (
   outstanding_waits_for_chat,
   serialize_wait,
 )
+from app.turn_results import running_turn_results
 from app.config import get_settings
 from app.chat import (
   _finish_run,
@@ -1184,6 +1186,8 @@ def _chat_detail_response(
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
     ] if expose_session else [],
+    # What the running turn carries: those waits left the composer for its reply.
+    "turn_results": running_turn_results(db, chat.id, run_id) if expose_session else None,
     "background_helpers": (
       serialize_background_helpers(db, chat.id, goal=goal)
       if expose_session else {"count": 0, "items": []}
@@ -2655,6 +2659,7 @@ def get_chat_runtime(
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
     ] if principal.scope != "chat_embed" else [],
+    "turn_results": running_turn_results(db, chat.id, run_id) if principal.scope != "chat_embed" else None,
     "background_helpers": (
       serialize_background_helpers(db, chat.id, goal=goal)
       if principal.scope != "chat_embed" else {"count": 0, "items": []}
@@ -5074,6 +5079,10 @@ async def save_question_answers(
 
   require_chat_embed_operation(principal, "chat:send")
   chat = get_active_chat_for_principal(db, chat_id, principal)
+  # The card named and the one waiting: an answer may name no card.
+  named, waiting = questions.saved_question(chat, body.question_id), questions.get(chat_id)
+  connector_confirmations.refuse_answer(chat, principal, (named or {}).get("questions"))
+  connector_confirmations.refuse_answer(chat, principal, waiting and waiting.questions)
   if not is_owner_input_principal(principal):
     if not body.question_id:
       raise HTTPException(

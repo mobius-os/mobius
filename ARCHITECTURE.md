@@ -720,7 +720,7 @@ installing Möbius.
 
 ## Chat scroll + steer contract
 
-**Owner-authoritative contract — v1.31 (2026-12-29).** This section is the
+**Owner-authoritative contract — v1.32 (2026-12-29).** This section is the
 canonical source of truth for how a chat scrolls and steers. When implementation,
 comments, and this contract disagree, the implementation/comments are the bug:
 fix behavior to match this contract. If a real case is unspecified or the desired
@@ -817,6 +817,24 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   (v1.31): where the row being read is on screen stays reachable, so the turn's
   output fills the room they left, and a hold on one of them moves to that row.
   Neither room is restored after a reload.
+  Text stays put when something below it goes away (v1.32, owner-chosen): the
+  Thinking row, a checklist, a row above the composer, a collapsed part. Each
+  time the view settles in `FOLLOW_BOTTOM` or `ANCHOR_AT`, the controller
+  records where the text on screen is, answered questions included, and the
+  reservation keeps that place reachable. What leaves below the text therefore
+  leaves room, which new text fills before anything moves up; what leaves
+  between two texts (a turn folding its steps) leaves none. The place is
+  always the last settled one: the reader's own scroll replaces it, so the room
+  ends unseen once they scroll away from it. A view that gets shorter loses
+  this room first; one that grows or reflows drops the place, because its tail
+  moves with it. It never holds what follows the text (that may come and go),
+  except open questions while they are all there is on screen.
+  Text that itself got shorter is held only while it still reaches the middle
+  of the view, so the room never leaves the screen mostly blank. At a Submit
+  the answered entry's place is held instead (v1.31). A pin does not need the
+  place, and it is not saved. Nothing is held before the transcript is on
+  screen: while a chat opens, a running reply can be laid out alone before the
+  messages above it.
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical
@@ -1128,6 +1146,7 @@ path means routing it through the same entries rather than inventing another rul
 | Streaming reply consumes the armed pin reservation | pin hold | `FOLLOW_BOTTOM` | Follow physical tail |
 | Short reply settles before consuming the reservation | armed pin hold | settled pin hold | Keep prompt fixed; retire automatic handoff |
 | Other layout grows/collapses while latest user is visible | any hold | same hold | Consume/restore exact R1 deficit |
+| Something below the text leaves or shrinks (Thinking row, checklist, a row above the composer) | follow or anchor hold | same mode | None: the text keeps its place and the room it leaves is reserved (R1) |
 | Latest user leaves the viewport | any | same reader mode | Collapse spacer to zero |
 | Viewport/keyboard changes | armed `PIN_USER_MSG` | same pin while responsive room remains; `FOLLOW_BOTTOM` if it reaches zero | Keep the same-width pin ceiling reachable before growth; reapply pin or perform R3's ordinary filled-reservation handoff |
 | Viewport/keyboard changes | settled `PIN_USER_MSG` | same `PIN_USER_MSG` | Reapply the same pin; geometry never reclassifies it |
@@ -1627,15 +1646,24 @@ retain their existing Stop behavior. Neither is a new cross-chat dependency
 policy: dependencies share the handoff projection and exact-Goal receipt seam,
 but retain their own source-outcome and withdrawal lifecycle.
 
-History markers derive from durable wait rows, using exact receiving-run identity
-for new receipts and timestamps only for legacy or temporary anchors; no duplicate outcomes are written into chat messages.
-Explicit retirement/withdrawal markers carry their disposition and stay beside
+History markers derive from durable wait rows, using the runs that carried them
+and timestamps only for legacy ones; no duplicate outcomes are written into chat messages.
+A marker has one place for good (`turn_results.py`): it leads the first reply
+whose run carried the result, from the moment provider admission froze it in
+`ChatRun.admitted_*_results_json`, and stays there whether that run succeeds,
+fails or is retried, and whatever later becomes of the result. Until a run
+carries it, the result is owed work, shown above the composer, and has no marker. The admitted run's lines also travel in
+the runtime read (`turn_results`), so its reply shows them before it has a row,
+and the composer lets go of the waits it carries at the same moment. The server
+says whether a marker leads its answer or closes it (`woke_answer`); a decision
+the declaring run got back from its own call never leads that run's reply.
+Retirement/withdrawal markers of a result no run carried keep their disposition and stay beside
 the declaring answer or another visible answer of their owning Goal, never an
 invented recipient. They cannot become an answer's starting cause. Legacy
 ambiguous receipts and the activation scheduling exception retain their prior
-placement; a page with no visible owning answer omits the non-waking marker.
-This currently scans terminal history and can move a temporary marker to the
-wake's answer. Measure before changing that projection or adding a history index.
+placement, a restart's activation wait beside the one run it starts; a page
+with no visible owning answer omits the non-waking marker.
+This currently scans terminal history. Measure before adding a history index.
 
 Focused contracts live in `test_chat_waits.py`, `test_wait_check_processes.py`,
 `test_wait_recovery_admission.py`, and frontend `waitHistory.test.js`.
@@ -1794,7 +1822,7 @@ owned by the saved owner-input route and writer transaction described below.
 The answer POST is intercepted before normal send handling in `backend/app/routes/chats_stream.py:send_message` whenever `body.answers` is truthy. The shared bridge registers the pending owner before save-before-broadcast can expose its card, so the route checks that exact owner immediately; after a process restart it instead recovers from the durable question block. For a live provider question, the route checks `question_id` identity when supplied, persists the answer FIRST through the writer actor's `AnswerQuestion`, then `questions.claim_if(chat_id, pending)` before resolving the future. That ordering is load-bearing: a concurrent Stop can cancel and pop the pending entry while the answer write awaits its ack, and resolving a cancelled/superseded future would feed the answer to the wrong SDK call. On success the route publishes `answers_applied` and returns `status:"answer_delivered"` plus `answer_turn:"same"`, which `useStreamConnection.js:sendMessage` treats as terminal for the POST without reconnecting the SSE. Durable-question recovery instead returns `status:"started"` plus `answer_turn:"new"`. The dedicated `answer_turn` field owns frontend row/bridge semantics; the status fallback exists only for rolling compatibility with older backends. A stale/missing pending question returns `410` rather than falling through and sending the answer as a new user turn.
 **Question settlement invariant:** live stream items, a persisted partial, and the settled transcript are alternate sources for one active assistant row. An in-process answer resumes that same row; the live-to-durable handoff preserves the question, its answer, and all pre/post-answer thinking, tool, and text blocks in event order without hiding, duplicating, or reordering them. Only a recovered answer with `answer_turn:"new"` creates a separate hidden continuation. Unknown future modes fail closed to a separate boundary so an existing question row is never overwritten.
 
-Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and saved question blocks through `MsgContent.jsx`, which passes `QuestionCard` a `disabled` prop based on durable question identity and answerability—not global streaming state (the runner is paused while `sending`/`isStreaming` can still be true). `ChatView.jsx:doSendSilent` allows submissions carrying `resolvedAnswers` through both `sendingRef` and `isStreamingRef`, uses `sendSilentInFlightRef` as the synchronous double-submit guard, optimistically patches message + stream question answers, and sends a hidden message with `answers` + `question_id`. Persistence identity lives in `chat_writer.py`: `apply_answers_to_last_question()` writes by exact `question_id` when present, and both the live-snapshot and final-merge paths carry existing answers forward by `events.question_block_key()` so later streaming snapshots don't wipe them. Do not key answer carry by block position, do not resolve the pending future before the writer ack, and do not make live cards inherit global send/stream disabled state.
+Three frontend gates must stay aligned. `AssistantReply.jsx` renders live and saved question blocks through `MsgContent.jsx`, which passes `QuestionCard` a `disabled` prop based on durable question identity and answerability—not global streaming state (the runner is paused while the turn is still active). `ChatView.jsx:doSendSilent` allows submissions carrying `resolvedAnswers` while a turn is active (`hooks/useTurnPhase.js` holds the one record of that; the open stream is the only other evidence), uses `sendSilentInFlightRef` as the synchronous double-submit guard, optimistically patches message + stream question answers, and sends a hidden message with `answers` + `question_id`. Persistence identity lives in `chat_writer.py`: `apply_answers_to_last_question()` writes by exact `question_id` when present, and both the live-snapshot and final-merge paths carry existing answers forward by `events.question_block_key()` so later streaming snapshots don't wipe them. Do not key answer carry by block position, do not resolve the pending future before the writer ack, and do not make live cards inherit global send/stream disabled state.
 
 ### Saved owner-input pauses
 

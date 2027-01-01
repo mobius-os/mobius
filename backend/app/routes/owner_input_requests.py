@@ -138,6 +138,9 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
         goal_id=run.goal_id,
       )
       return _result(db, chat_id, result, row, revision=True)
+    if body.op == "resolve" and body.source == "owner_message" and requests.find_open(
+        db, chat_id, body.key).spec_json.get("kind") == requests.APPROVAL:
+      return _settle_by_typed_words(db, principal, chat_id, body)
     if body.op == "resolve":
       row = requests.resolve_request(
         db, chat_id=chat_id, ref=body.key, answer=body.answer or "",
@@ -151,6 +154,16 @@ def _edit(db: Session, chat: models.Chat, run: models.ChatRun, principal: Princi
             **({"released": released} if released is not None else {})}
   except requests.RequestError as exc:
     raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _settle_by_typed_words(db: Session, principal: Principal, chat_id: str, body: RequestEdit) -> dict:
+  """The owner wrote their decision on this approval instead of ticking it."""
+  row = requests.find_open(db, chat_id, body.key)
+  read_at = row.updated_at
+  cited = owner_typed_messages.verify(
+    db, principal, owner_typed_messages.OwnerMessageCitation(chat_id=chat_id, request_id=row.id))
+  requests.settle_by_typed_words(db, row, option=body.answer or "", cited=cited, unchanged_since=read_at)
+  return _result(db, chat_id, "resolved", row)
 
 
 def _result(db: Session, chat_id: str, result: str, row: models.OwnerInputRequest,
@@ -249,6 +262,8 @@ def _edit_mode_by_owner_message(db: Session, chat: models.Chat, run: models.Chat
   the change in this chat only and leaves the switch as it is."""
   if body.op != "add" or body.kind != requests.EDIT_MODE:
     raise requests.RequestError("owner_message is only for adding an edit_mode request")
+  if body.owner_message.request_id is not None:
+    raise requests.RequestError("words typed on a card do not allow Möbius changes; ask with edit_mode and a reason")
   if platform_edit_mode.agent_may_change_mobius():
     raise requests.RequestError("changing Möbius itself is already on; no request is needed")
   key = requests.require_valid_key(body.key)

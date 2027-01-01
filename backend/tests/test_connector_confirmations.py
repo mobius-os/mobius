@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app import auth as auth_mod
 from app import connector_confirmations as confirmations
 from app import connectors as core
-from app import models
+from app import models, questions
 
 GMAIL = "https://gmailmcp.googleapis.com/mcp/v1"
 OTHER = "https://mcp.example.test/mcp"
@@ -341,6 +341,58 @@ def test_the_agent_cannot_answer_an_owner_only_card(client, auth, chat):
   })
   assert refused.status_code == 403
   assert refused.json()["detail"] == "Only the owner can answer this."
+
+
+@pytest.fixture
+def app_card(client, owner_token):
+  """An owner-only card waiting in a chat an app created, and the app's own session for that chat."""
+  from concurrent.futures import Future
+
+  from app.chat_writer import QuestionCommit, ReplaceTranscript, get_writer
+  from app.pending_questions import PendingQuestion
+  from tests.test_chat_embed_capability import _embed_headers, _session
+
+  _, app_token, chat_id, _, session = _session(client, owner_token)
+  asked = [{"question": "**Send it?**", "options": [{"label": "Allow"}], "owner_only": True}]
+  get_writer().submit(ReplaceTranscript(
+    chat_id=chat_id, messages=[{"role": "user", "content": "Send it", "ts": 1}],
+  )).result(timeout=5)
+  get_writer().submit(QuestionCommit(chat_id=chat_id, snapshot={
+    "role": "assistant", "content": "", "ts": 2,
+    "blocks": [{"type": "question", "question_id": "held-1", "questions": asked}],
+  })).result(timeout=5)
+  waiting = Future()  # what the held call waits on
+  questions._pending[chat_id] = PendingQuestion(question_id="held-1", questions=asked, future=waiting)
+  yield SimpleNamespace(
+    chat_id=chat_id, waiting=waiting, frame=_embed_headers(session), app={"Authorization": f"Bearer {app_token}"},
+  )
+  questions._pending.pop(chat_id, None)
+
+
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("route", ["messages", "question-answers"])
+def test_an_app_cannot_allow_its_own_held_action(client, auth, db, app_card, route, named):
+  """Through its session for the chat it created, or with its own token; naming the card or not."""
+  answer = {"answers": {"**Send it?**": "Allow"}, **({"question_id": "held-1"} if named else {})}
+  if route == "messages":
+    answer["content"] = "- **Send it?**: Allow"
+  url = f"/api/chats/{app_card.chat_id}/{route}"
+  framed = client.post(url, headers=app_card.frame, json=answer)
+  assert framed.status_code == 409 and "signed-in Möbius" in framed.json()["detail"]
+  assert client.post(url, headers=app_card.app, json=answer).status_code in (403, 409)
+  assert not app_card.waiting.done()
+  card = questions.saved_question(db.get(models.Chat, app_card.chat_id), "held-1")
+  assert "answers" not in card
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_the_owner_allows_an_apps_held_action_in_their_own_moebius(client, auth, app_card, named):
+  allowed = client.post(f"/api/chats/{app_card.chat_id}/messages", headers=auth, json={
+    "content": "- **Send it?**: Allow", "answers": {"**Send it?**": "Allow"},
+    **({"question_id": "held-1"} if named else {}),
+  })
+  assert allowed.status_code in (200, 202), allowed.text
+  assert app_card.waiting.result(timeout=1) == {"**Send it?**": "Allow"}
 
 
 def test_legacy_tools_list_reaches_google_with_matching_stateless_headers(db, gmail):

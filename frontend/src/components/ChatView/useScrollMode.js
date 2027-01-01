@@ -97,6 +97,9 @@ import {
   applyMode,
   contentHoldModeFromScroll,
   conversationPlaceFromScroll,
+  readPlaceFromScroll,
+  readPlaceTop,
+  answerRecordPending,
   entryHoldAfterRemoval,
   entryHoldOnWork,
   followTopAboveQuestion,
@@ -235,6 +238,14 @@ function _appendScrollTrace(bucket, entry) {
 
 const NEVER_DETACHED = Object.freeze({ current: false })
 
+/** The entry phases whose transcript may be on screen. A safe cached window can
+ * prepare while its freshness check runs; history and progressive preparation
+ * stay hidden, and `cached` is granted only after its saved coordinate is known
+ * to be covered. Such a frame, idle or mid-reply, shows at once at the reader's
+ * position, and the activation verdict and stream catch-up reconcile beneath
+ * it into the same active assistant row. */
+const phaseShows = phase => phase === 'cached' || phase === 'stream-catchup' || phase === 'ready'
+
 /**
  * Hook that owns the chat scroll subsystem.
  *
@@ -246,8 +257,7 @@ const NEVER_DETACHED = Object.freeze({ current: false })
  *     controller methods returned by this hook.
  *   - Read `gestureWindowUntilRef.current` in any custom scroll
  *     handlers (e.g., pagination triggers) to gate on user intent
- *   - Combine `revealed` with the caller's authoritative-data gate before
- *     painting the scroll container.
+ *   - Paint the scroll container only while `shown`.
  *
  * @param {object} args
  * @param {string} args.chatId
@@ -423,6 +433,15 @@ export default function useScrollMode({
   // the open questions stepped aside for a turn (conversationPlaceFromScroll):
   // the reservation keeps it reachable.
   const tailPlaceRef = useRef(null)
+  // Where the text on screen was after the last settled position
+  // (geometry.readPlaceFromScroll). The reservation keeps it reachable while
+  // the view follows or holds, so nothing that leaves below the text lets it
+  // slide down; new text fills the room, and the reader's next place ends it.
+  const readPlaceRef = useRef(null)
+  // Whether the transcript is on screen. Until it is, nobody has read a place in
+  // it: a running reply can be laid out alone, before the messages above it.
+  const shown = revealed && phaseShows(initialEntryPhase)
+  const shownRef = useRef(false)
   // The height of questions about to step aside, reserved on top of the rest
   // until the commit without them (holdPlaceForQuestions, questionsSteppedAside).
   const leavingRoomRef = useRef(0)
@@ -573,11 +592,7 @@ export default function useScrollMode({
       }
       // A deadline may release slow layout, never unvalidated data. `cached`
       // is assigned only after the caller proves saved-coordinate coverage.
-      if (
-        initialEntryPhaseRef.current !== 'cached'
-        && initialEntryPhaseRef.current !== 'stream-catchup'
-        && initialEntryPhaseRef.current !== 'ready'
-      ) return
+      if (!phaseShows(initialEntryPhaseRef.current)) return
       if (forceRevealRef.current) forceRevealRef.current()
       else {
         // Defensive fallback for a mount whose scroll DOM never materialized.
@@ -667,6 +682,31 @@ export default function useScrollMode({
   // remains exported as a pure executor for unit tests, but live code routes
   // every mode-owned write through here and records only writes that actually
   // moved the viewport.
+  // What the reservation keeps reachable besides the latest sent message.
+  const heldPlaces = useCallback(() => (tailDetachedRef.current ? {} : {
+    tailPlace: tailPlaceRef.current, readPlace: readPlaceRef.current,
+  }), [tailDetachedRef])
+
+  // The view has settled: this is where the text is from now on. A browser
+  // rests up to a device pixel past the place it was given; keeping the given
+  // place then stops that remainder from adding up.
+  const keepReadPlace = useCallback(scrollEl => {
+    const { kind } = modeRef.current
+    const listEl = scrollEl.querySelector('.chat__list')
+    // An answer on its way holds its own place instead of the text above it:
+    // the block's heading leaves between the two when its record is drawn.
+    if (!shownRef.current || (kind !== 'FOLLOW_BOTTOM' && kind !== 'ANCHOR_AT')
+        || answerRecordPending(scrollEl, listEl, tailPlaceRef.current)) {
+      readPlaceRef.current = null
+      return
+    }
+    const held = readPlaceTop(scrollEl, readPlaceRef.current)
+    const past = held == null ? -1 : scrollEl.scrollTop - held
+    readPlaceRef.current = readPlaceFromScroll(
+      scrollEl, listEl, past >= 0 && past < 2 ? held : scrollEl.scrollTop,
+    )
+  }, [])
+
   const writeMode = useCallback((
     scrollEl,
     mode,
@@ -695,7 +735,7 @@ export default function useScrollMode({
     if (waitsBelow) followEndRoomRef.current ??= questionFootHeight(listEl)
     applyMode(scrollEl, mode, waitsBelow ? {
       followTop: followTopAboveQuestion(
-        scrollEl, listEl, followEndRoomRef.current, _lastUserRowEl(scrollEl), tailPlaceRef.current,
+        scrollEl, listEl, followEndRoomRef.current, _lastUserRowEl(scrollEl), tailPlaceRef.current, readPlaceRef.current,
       ),
     } : undefined)
     if (listEl) {
@@ -711,8 +751,9 @@ export default function useScrollMode({
         scrollEl,
       })
     }
+    if (mode === modeRef.current) keepReadPlace(scrollEl)
     return true
-  }, [recordTrace, spacerRef])
+  }, [keepReadPlace, recordTrace, spacerRef])
 
   const rememberAppliedMode = useCallback((scrollEl) => {
     const mode = modeRef.current
@@ -1622,7 +1663,7 @@ export default function useScrollMode({
         : _lastUserRowEl(scrollEl) || lastUserMsgRef.current
       const h = _computeSpacerH(
         scrollEl, listEl, lastUserEl, modeRef.current,
-        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, tailPlace: tailDetachedRef.current ? null : tailPlaceRef.current },
+        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, ...heldPlaces() },
       )
       // The reservation is a pure function of tail geometry (R1). Growth above
       // the latest user row moves that row and the list together, so the
@@ -1879,6 +1920,7 @@ export default function useScrollMode({
         deferLayoutUntilReaderYields(authorityVersion)
         return
       }
+      readPlaceRef.current = null
       sizeSpacer(authorityVersion)
       const k = modeRef.current.kind
       if (k === 'FOLLOW_BOTTOM') {
@@ -1904,11 +1946,7 @@ export default function useScrollMode({
     // by the caller and cannot be bypassed by a timer.
     let revealTimer = 0
     let mountMutationObserver = null
-    const entryReady = () => !readingLayoutPending(scrollEl) && (
-      initialEntryPhaseRef.current === 'cached'
-      || initialEntryPhaseRef.current === 'stream-catchup'
-      || initialEntryPhaseRef.current === 'ready'
-    )
+    const entryReady = () => !readingLayoutPending(scrollEl) && phaseShows(initialEntryPhaseRef.current)
     const requestRevealOnQuiet = () => {
       clearTimeout(revealTimer)
       if (revealedRef.current && !mountStabilizingRef.current) return
@@ -2139,6 +2177,11 @@ export default function useScrollMode({
         }),
       }
       if (viewportChanged) {
+        // The tail moves with a view that grows (a keyboard closing) or reflows.
+        // One that gets shorter first loses the room left below the text (R1).
+        if (currentViewportH > previousViewportH || Math.abs(currentViewportW - previousViewportW) >= 1) {
+          readPlaceRef.current = null
+        }
         syncLayout({
           viewportChange: true,
           authorityVersion,
@@ -2304,6 +2347,7 @@ export default function useScrollMode({
           ? 'reader:scroll-bottom'
           : 'reader:hold-exact',
       )
+      keepReadPlace(scrollEl)
       persistMode()
       if (exiting) {
         // The outgoing surface has no layout or reveal authority. A reveal
@@ -2868,6 +2912,12 @@ export default function useScrollMode({
     footRef,
   ])
 
+  // After the layout above has placed the commit that shows the transcript.
+  useLayoutEffect(() => {
+    shownRef.current = shown
+    if (shown && scrollRef.current) keepReadPlace(scrollRef.current)
+  }, [shown, keepReadPlace, scrollRef])
+
   // Terminal stream promotion and final buffered text can land in separate
   // React/browser phases. Observe committed geometry until two consecutive
   // animation frames agree; then either honor a filled reservation or disarm
@@ -2926,7 +2976,7 @@ export default function useScrollMode({
 
       const spacerH = _computeSpacerH(
         scrollEl, listEl, lastUserEl, mode,
-        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, tailPlace: tailDetachedRef.current ? null : tailPlaceRef.current },
+        { pinViewportHeight: observedScrollViewportRef.current.pinHeight, ...heldPlaces() },
       )
       const signature = [
         Math.round(listEl.offsetHeight),
@@ -3001,6 +3051,7 @@ export default function useScrollMode({
     const leavesQuestions = openQuestionCount(scrollEl?.querySelector('.chat__list')) > answered.length
     const staysBelow = leavesQuestions && (inUnanswered || !requestInView(scrollEl, answered))
     tailPlaceRef.current = staysBelow ? null : answerPlaceFromScroll(scrollEl, answered)
+    if (tailPlaceRef.current) readPlaceRef.current = null
     const follow = entrySubmitFollow({
       mode: modeRef.current,
       followedAt: entryFollowedAtRef.current,
@@ -3068,6 +3119,7 @@ export default function useScrollMode({
   return {
     gestureWindowUntilRef,
     revealed,
+    shown,
     pinning: pinModeActive,
     following,
     followingReply,

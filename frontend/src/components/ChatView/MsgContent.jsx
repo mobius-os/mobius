@@ -418,6 +418,7 @@ function MsgContentInner({
       positionedNotes,
       activitySourceBlocks || displayBlocks,
       chatId,
+      { growing: isStreaming },
     )
     const coalescedEntries = coalesceThinkingEntries(
       mergeAdjacentPeerActivityEntries(positionedEntries),

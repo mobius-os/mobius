@@ -63,6 +63,9 @@ class Service:
     by_name = {p.name: p for p in self.permissions}
     return next((by_name[n] for n in self.tools.get(tool, ()) if n in by_name), None)
 
+  def knows_tool(self, tool: str) -> bool:
+    return tool in self.tools
+
   def allows_tool(self, tool: str, granted_scopes) -> bool:
     allowed_by = self.tools.get(tool)
     if allowed_by is None:

@@ -937,6 +937,31 @@ def test_a_members_assistant_refused_for_room_keeps_its_changes_and_is_told(clie
   assert (root / "notes.md").read_text() == "new\n"
 
 
+@pytest.mark.parametrize("way", ["a folder the project has", "folders deleted in Files"])
+def test_a_members_assistant_at_the_folder_limit_can_publish_by_doing_what_it_is_told(client, auth, db, monkeypatch, way):
+  from app import project_member_storage
+  project, mo = _project(client, auth, files={"old/a.txt": "a\n", "keep/b.txt": "b\n"})
+  root = _root(db, project)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  db.rollback()
+  ws = _ws(db, project, "member-agent")
+  ws.author_key = f"member:{member.id}"
+  held = sum(len(inside) for _folder, inside, _files in os.walk(root))
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_FOLDERS", held)
+  (ws.folder / "new").mkdir()
+  (ws.folder / "new/c.txt").write_text("c\n")
+  note = _step(ws).note()
+  assert "Put your new files in folders the project already has" in note
+  assert "delete folders in the project’s Files" in note and "Remove folders" not in note
+  assert not (root / "new").exists()
+  if way == "a folder the project has":
+    (ws.folder / "new/c.txt").rename(ws.folder / "keep/c.txt")
+  else:
+    assert client.delete(f"/api/projects/{project}/file?path=old", headers=mo).status_code == 200
+  assert _step(ws).no_room is None
+  assert (root / ("keep/c.txt" if way == "a folder the project has" else "new/c.txt")).read_text() == "c\n"
+
+
 def test_a_file_grown_past_the_size_limit_is_neither_published_nor_removed(client, auth, db, monkeypatch):
   from app import project_scan
   project, _mo = _project(client, auth, files={"data.csv": "a,b\n", "app.py": "x\n"})

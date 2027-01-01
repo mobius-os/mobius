@@ -251,5 +251,5 @@ def test_report_builder_preserves_transition_facts_without_mutating_saved_eviden
   assert result == {**previous, "summary": "new", "scope": body.scope, "tests": "verified",
     "tests_passed": body.tests_passed, "reviewed_base_sha": body.reviewed_base_sha,
     "independent_receipt_id": None, "head_sha": body.head_sha, "blocking": True, "blocked": None, "review_chat_id": row.chat_id,
-    "review_run_id": principal.run_id}
+    "review_run_id": principal.run_id, "reported_findings": {"head_sha": body.head_sha, "after": 0}}
   assert previous["summary"] == "old"

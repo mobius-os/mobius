@@ -1,15 +1,13 @@
 /* A reply owns continuous prose and saved/live sources. The reply ending a
    complete answer stretch holds its time, Copy, Branch and References. */
-import { Fragment, memo, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react'
+import { memo, useCallback, useContext, useLayoutEffect, useMemo, useRef } from 'react'
 import MsgContent from './MsgContent.jsx'
 import ReplyFoldLine from './ReplyFoldLine.jsx'
 import MessageSources from './MessageSources.jsx'
 import MessageMetaRow from './MessageMetaRow.jsx'
 import { carryDurableBlockState, streamItemsToAssistantPayload } from './streamPromotion.js'
 import { projectSteerContinuationMessage } from './steerContinuity.js'
-import { mergeProjectedActivity } from './peerTimeline.js'
 import { presentAssistantReply, presentAssistantActivity, replyOpening, replyQuestionSuppression } from './assistantReplies.js'
-import { PeerTimelineRows } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 import { foldFinishedReply, listsInReplyLine } from './activityGrouping.js'
 import { REVEAL_FOLDED_EVENT } from './replyFoldContext.js'
@@ -65,20 +63,17 @@ function AssistantReply({
       source = activeMirrorMsg
     } else if (hasLivePayload) {
       const livePayload = streamItemsToAssistantPayload(streamItems, { finalize: false })
-      const blocks = mergeProjectedActivity(
-        livePayload.blocks, activeMirrorMsg?.blocks || [], activitySourceBlocks || [],
-      )
       source = {
         ...(activeMirrorMsg || presentationRows[activeRowIndex]?.message || {}),
         ...livePayload,
         role: 'assistant',
-        blocks: carryDurableBlockState(blocks, activeMirrorMsg?.blocks || []),
+        blocks: carryDurableBlockState(livePayload.blocks, activeMirrorMsg?.blocks || []),
       }
     }
     return presentationRows.length > 1 ? source : projectSteerContinuationMessage(
       sealedSteerAssistant, source, { active: isStreaming },
     )
-  }, [activeMirrorMsg, activitySourceBlocks, hasLivePayload, isStreaming,
+  }, [activeMirrorMsg, hasLivePayload, isStreaming,
     sealedSteerAssistant, streamItems, useDbActivePayload, presentationRows, activeRowIndex])
 
   const sourceRows = useMemo(() => presentationRows.map((row, index) => (
@@ -145,9 +140,8 @@ function AssistantReply({
   const { positions: drawnPositions } = activity
   const lead = useMemo(() => plan ? <div className="chat__reply-lead">
     <ReplyFoldLine plan={plan} open={foldOpen} onToggle={toggleFold}>
-      {plan.rows.map((row, index) => <Fragment key={row.key}>
-        <PeerTimelineRows notes={row.notes} chatId={chatId} onInternalNav={onInternalNav} folded />
-        {holdsFoldedWork(row.message, drawnPositions) && <li className="chat__reply-fold-row">
+      {plan.rows.map((row, index) => holdsFoldedWork(row.message, drawnPositions) && (
+        <li key={row.key} className="chat__reply-fold-row">
           <MsgContent
             foldPart="work"
             msg={row.message}
@@ -157,8 +151,8 @@ function AssistantReply({
             activitySourceBlocks={sourceBlocksAt(index)}
             onInternalNav={onInternalNav}
           />
-        </li>}
-      </Fragment>)}
+        </li>
+      ))}
     </ReplyFoldLine>
   </div> : EMPTY_LEAD, [plan, foldOpen, toggleFold, chatId, onInternalNav, drawnPositions, sourceBlocksAt])
   // A step the reader had focused folds away with the rest: the block's line
@@ -247,9 +241,9 @@ function AssistantReply({
       {rows.map((row, index) => {
         const active = index === activeRowIndex
         const tail = index === lastVisibleRow
-        return <Fragment key={row.key}>
-          {!plan && <PeerTimelineRows notes={row.notes} chatId={chatId} onInternalNav={onInternalNav} />}
-          {!row.message.hidden && <li
+        return !row.message.hidden && (
+          <li
+            key={row.key}
             className="chat__msg chat__msg--assistant"
             data-key={row.key}
             data-source-key={row.message.id !== row.key ? row.message.id : undefined}
@@ -287,8 +281,8 @@ function AssistantReply({
               // Suppressing its key would remove its only card on acceptance.
               suppressedQuestionKeys={replyQuestionSuppression(messageProps.suppressedQuestionKeys, activeRowIndex, index)}
             />
-          </li>}
-        </Fragment>
+          </li>
+        )
       })}
     </ul>
     {footerPart === 'inside' && metaRow}

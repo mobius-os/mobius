@@ -20,10 +20,7 @@ function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKe
 
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
-const EMPTY_NOTES = Object.freeze([])
-const sameNotes = (a, b) => a === b || (a.length === b.length && a.every((note, index) => note === b[index]))
-
-export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
+export function assistantReplyGroups(messages, { offset = 0, activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
   const groups = new Map()
   // The active row keeps its scroll-anchor key; any other row that would
   // repeat a key falls back to its own identity.
@@ -35,24 +32,21 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
   for (let start = 0; start < messages.length; start += 1) {
     const first = messages[start]
     if (first?.role !== 'assistant' || first.hidden) continue
-    const rows = [{ message: first, index: start, notes: EMPTY_NOTES }]
+    const rows = [{ message: first, index: start }]
     const root = assistantReplyRoot(first)
     let end = start
     while (root) {
       let next = end + 1
       let sawCarrier = false
-      const notes = []
       while (next < messages.length) {
         const carrier = messages[next]
         if (!isHiddenReplyCarrier(carrier, root)) break
         sawCarrier = true
-        notes.push(...(slots.get(next) || []))
         next += 1
       }
       const candidate = messages[next]
       if (!sawCarrier || assistantReplyRoot(candidate) !== root) break
-      notes.push(...(slots.get(next) || []))
-      rows.push({ message: candidate, index: next, notes: notes.length ? notes : EMPTY_NOTES })
+      rows.push({ message: candidate, index: next })
       end = next
     }
     const lastVisibleIndex = rows.findLast(row => !row.message.hidden)?.index ?? -1
@@ -70,10 +64,10 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
       && keyedRows.every((row, index) => {
         const old = priorRows[index]
         return old.message === row.message && old.key === row.key
-          && old.anchorKey === row.anchorKey && sameNotes(old.notes, row.notes)
+          && old.anchorKey === row.anchorKey
       })
     const presentationRows = samePresentation ? priorRows : keyedRows.map(
-      ({ message, key, anchorKey, notes }) => ({ message, key, anchorKey, notes }),
+      ({ message, key, anchorKey }) => ({ message, key, anchorKey }),
     )
     // A group nothing changed or moved stays the same object, so a refresh of
     // the list redraws only the replies it changed.
@@ -184,7 +178,6 @@ export function presentAssistantReply(rows, { activeIndex = -1, positions = new 
       && replay.textIndex === 0 && terminal?.type === 'text'
       && !previous.goal_summaries?.length && !previous.wait_summaries?.length
       && !current.continuation_reason && !current.wait_summaries?.length
-      && !rows[index].notes.length
       && !hasTextPosition(positions.get(previous.id), terminal, terminalIndex)
       && !hasTextPosition(positions.get(current.id), after[0], 0)
     if (canJoin) {
@@ -245,7 +238,7 @@ export function presentAssistantActivity(rows, { activeIndex = -1, positions: so
     const candidate = presented[index].message
     const targetBlocks = target.blocks || []
     const candidateBlocks = candidate.blocks || []
-    if (rows[index].notes.length || hasTrailingOutcome(rows[index - 1].message)
+    if (hasTrailingOutcome(rows[index - 1].message)
         || hasLeadingCause(candidate) || !isActivityBlock(targetBlocks.at(-1))
         || !isActivityBlock(candidateBlocks[0])) {
       tailOwner = index

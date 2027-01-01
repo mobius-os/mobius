@@ -29,12 +29,10 @@ const resumed = {
   blocks: [{ type: 'text', content: 'Continuing.' }],
 }
 const { projectChatActivity } = await vite.ssrLoadModule('/src/components/ChatView/chatActivity.js')
-const { foldPeerActivity } = await vite.ssrLoadModule('/src/components/ChatView/peerTimeline.js')
-// The same grouping PeerTimeline applies around ordinary activity folding.
+// The same grouping PeerTimeline applies.
 const projectTimeline = (rows, events = []) => {
   const settled = supersedeResumedPauseBlocks(rows)
-  return combineRecoveryHistory({ ...projectChatActivity(settled, events, 'chat'), messages: settled },
-    projected => foldPeerActivity(projected.messages, projected, 'chat'))
+  return combineRecoveryHistory({ ...projectChatActivity(settled, events, 'chat'), messages: settled })
 }
 const project = (rows, events) => projectTimeline(rows, events).messages
 const show = (msg, panel = null) => mount(h(Message, { msg, chatId: 'chat', messageKey: msg.id }), {
@@ -118,8 +116,8 @@ test('a helper that finished before a folded restart pause stays above the resum
   assert.ok(resumeRow.recovery_events?.length, 'the resumed reply carries the recovery notice')
   assert.ok(!resumeRow.blocks.some(block => block.type === 'helper_result'),
     'the earlier helper is not drawn below the resumed card')
-  const slotted = [...timeline.slots.entries()].find(([, notes]) => notes.some(note => note.id === helper.id))
-  assert.ok(slotted && slotted[0] <= 1, 'the helper keeps its place before the pause')
+  assert.deepEqual([...timeline.positions].map(([id, notes]) => [id, notes[0].id]), [['earlier', helper.id]],
+    'the helper keeps its place before the pause')
 })
 
 // Ordinary activity keeps the placement it had before restart grouping existed.
@@ -142,14 +140,10 @@ test('a peer note just before a resumed tool stretch joins that answer and the p
   const [pauseRow, resumeRow] = timeline.messages
   assert.equal(pauseRow.hidden, true, 'the pause joins the resume header as it did before grouping')
   assert.deepEqual(resumeRow.recovery_events?.map(event => event.type), ['pause', 'resume'])
-  assert.equal(resumeRow.blocks[0].tool, 'PeerMessage', 'the note leads the resumed tool stretch')
-  assert.equal(timeline.slots.size, 0)
-  const view = text(show(resumeRow))
-  assert.ok(view.indexOf('Resumed automatically') > -1 && view.indexOf('Resumed automatically') < view.indexOf('Exchanged messages'),
-    'the note is drawn inside the answer, below its resume header')
+  assert.deepEqual([...timeline.positions.keys()], [resumeRow.id], 'the note leads the resumed tool stretch')
 })
 
-test('a peer note just before a pause-only row stays before the recovery notice', () => {
+test('a peer note just before a pause-only row belongs to the reply that resumed, and the pause still joins it', () => {
   const earlier = {
     id: 'earlier', role: 'assistant', ts: Date.UTC(2026, 0, 1, 9),
     blocks: [{ type: 'text', content: 'Started the work.' }],
@@ -159,7 +153,5 @@ test('a peer note just before a pause-only row stays before the recovery notice'
   const [, pauseRow, resumeRow] = timeline.messages
   assert.equal(pauseRow.hidden, true)
   assert.deepEqual(resumeRow.recovery_events?.map(event => event.type), ['pause', 'resume'])
-  assert.ok(!resumeRow.blocks.some(block => block.tool === 'PeerMessage'),
-    'the note is not pulled into the resumed tool stretch')
-  assert.deepEqual([...timeline.slots].map(([index, notes]) => [index, notes.map(n => n.body)]), [[1, [note.body]]])
+  assert.deepEqual([...timeline.positions].map(([id, notes]) => [id, notes.map(n => n.body)]), [[resumeRow.id, [note.body]]])
 })

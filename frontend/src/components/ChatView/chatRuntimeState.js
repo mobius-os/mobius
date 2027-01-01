@@ -270,7 +270,7 @@ function eachRecoveryPair(messages, visit) {
 // join: running at the park, ended by that restart before the chat resumed,
 // and drawn between the pause and the resume. A drain parks every live run at
 // once, so a helper may end a moment before its parent's recorded park.
-function restartHelpers({ messages, slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE }) {
+function restartHelpers({ messages, positions = EMPTY_TIMELINE }) {
   const found = new Map()
   eachRecoveryPair(messages, (previousIndex, index, pause) => {
     const previous = messages[previousIndex]
@@ -284,12 +284,8 @@ function restartHelpers({ messages, slots = EMPTY_TIMELINE, positions = EMPTY_TI
     const notes = new Set()
     for (let boundary = previousIndex; boundary <= index; boundary += 1) {
       const id = messages[boundary]?.id
-      if (boundary < index && id != null) {
-        for (const note of positions.get(id) || []) if (eligible(note, boundary === previousIndex)) notes.add(note)
-      }
-      if (boundary > previousIndex) {
-        for (const note of slots.get(boundary) || []) if (eligible(note, false)) notes.add(note)
-      }
+      if (id == null) continue
+      for (const note of positions.get(id) || []) if (eligible(note, boundary === previousIndex)) notes.add(note)
     }
     if (notes.size) found.set(index, notes)
   })
@@ -309,16 +305,15 @@ function withoutNotes(timeline, drop) {
     }
     return result
   }
-  return { ...timeline, slots: strip(timeline.slots), positions: strip(timeline.positions) }
+  return { ...timeline, positions: strip(timeline.positions) }
 }
 
-// Fold each settled pause into the notice of the row that resumed it, on the
-// timeline after ordinary folding. A peer note or helper result still drawn
-// between them (in a slot, after the pause on its row, or on a hidden carrier)
-// is a boundary like prose, questions and Goal/Wait outcomes. `helpers` were
+// Fold each settled pause into the notice of the row that resumed it. A peer
+// note or helper result drawn between them (after the pause on its row, or on
+// a hidden carrier) is a boundary like prose, questions and Goal/Wait outcomes. `helpers` were
 // lifted out beforehand and join the card; `joined` reports whose did.
 function combineFolded(timeline, helpers, joined) {
-  const { messages, slots = EMPTY_TIMELINE, positions = EMPTY_TIMELINE } = timeline
+  const { messages, positions = EMPTY_TIMELINE } = timeline
   let result = messages
   const write = (index, row) => {
     if (result === messages) result = [...messages]
@@ -341,10 +336,9 @@ function combineFolded(timeline, helpers, joined) {
     const pauseIndex = pause.raw_index ?? remaining.length
     const onPause = previous.id != null ? positions.get(previous.id) || [] : []
     if (onPause.some(note => folds || !(note.display_position?.block_index < pauseIndex))) return
-    for (let boundary = previousIndex + 1; boundary <= index; boundary += 1) {
-      if (slots.get(boundary)?.length) return
+    for (let boundary = previousIndex + 1; boundary < index; boundary += 1) {
       const id = messages[boundary]?.id
-      if (boundary < index && id != null && positions.get(id)?.length) return
+      if (id != null && positions.get(id)?.length) return
     }
     const interruptions = [...(helpers.get(index) || [])]
       .map(note => ({ type: 'helper', source: note, ts: parseApiTimestamp(note.restart_interrupted_at) }))
@@ -361,19 +355,17 @@ function combineFolded(timeline, helpers, joined) {
   return result === messages ? timeline : { ...timeline, messages: result }
 }
 
-/** Group recovery history for display around `fold`, the ordinary activity
- * folding into tool stretches. Helpers a restart interrupted are lifted out
- * first so they join the restart card instead of a tool stretch; everything
- * else folds exactly as it would without grouping, and only then does a pause
- * join its resume where nothing is left between them. If a pause cannot join,
- * its helpers go back and fold like any other activity. Neither stored rows
- * nor activity are rewritten. */
-export function combineRecoveryHistory(timeline, fold = projected => projected) {
+/** Group recovery history for display. Helpers a restart interrupted are
+ * lifted out first so they join the restart card instead of a tool stretch;
+ * then a pause joins its resume where nothing is left between them. If a pause
+ * cannot join, its helpers go back to their places. Neither stored rows nor
+ * activity are rewritten. */
+export function combineRecoveryHistory(timeline) {
   let helpers = restartHelpers(timeline)
   for (;;) {
     const joined = new Set()
     const drop = new Set([...helpers.values()].flatMap(notes => [...notes]))
-    const combined = combineFolded(fold(withoutNotes(timeline, drop)), helpers, joined)
+    const combined = combineFolded(withoutNotes(timeline, drop), helpers, joined)
     if (joined.size === helpers.size) return combined
     helpers = new Map([...helpers].filter(([index]) => joined.has(index)))
   }

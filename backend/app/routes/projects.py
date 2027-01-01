@@ -22,6 +22,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -67,7 +68,8 @@ from app.deps import (
 )
 from app.path_utils import validate_path_within_base
 from app.storage_io import (
-  make_parent_folders, require_existing_parent_folder, require_parent_folders, require_same_source,
+  BLOCK_BYTES, make_parent_folders, missing_parent_folders, require_existing_parent_folder, require_parent_folders,
+  require_same_source,
 )
 from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
@@ -344,13 +346,25 @@ class ProjectInviteCheck(BaseModel):
   invite: str = Field(min_length=20, max_length=256)
 
 
+# Characters that show nothing though Unicode files them under marks, letters
+# or symbols, or has not assigned them, rather than under format characters:
+# joiners and fillers (U+034F, Hangul, Khmer), variation selectors (Mongolian
+# ones too), the blank Braille pattern, the places kept for more of them
+# (U+2065, U+FFF0 to U+FFF8) and the tag block.
+_BLANK_CHARACTERS = re.compile(
+  "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8"
+  "\U000e0000-\U000e0fff]"
+)
+
+
 def _clean_member_name(value: str) -> str:
   """A name as typed, without the invisible characters that make one name
-  look like another (zero-width and direction marks, control characters),
-  with its spaces collapsed."""
-  value = unicodedata.normalize("NFKC", value)
+  look like another (zero-width and direction marks, control characters,
+  ``_BLANK_CHARACTERS``), with its spaces collapsed. They go first, so none
+  keeps a letter apart from its accent."""
+  value = _BLANK_CHARACTERS.sub("", value)
   value = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf"})
-  return " ".join(value.split())
+  return " ".join(unicodedata.normalize("NFKC", value).split())
 
 
 def _name_key(value: str | None) -> str:
@@ -879,6 +893,16 @@ def _storage_refusals():
     if not is_disk_full(exc):
       raise
     raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+
+
+async def _folder_room(root: Path, actor: str, new: int) -> int:
+  """The bytes ``new`` folders take, once ``actor`` may make them (413
+  otherwise, ``project_member_storage.require_folder_room``)."""
+  with _storage_refusals():
+    await asyncio.to_thread(  # unsettled: read-only
+      project_member_storage.require_folder_room, root, actor, new,
+    )
+  return new * BLOCK_BYTES
 
 
 async def _save_project_file(
@@ -3016,10 +3040,13 @@ async def create_project_folder(
   async with fs_locks.source_dir_lock(str(root)):
     require_parent_folders(target)
     project_names.require_new_names(root, [(target.relative_to(root).as_posix(), None)])
-    try:
-      target.mkdir(parents=True, exist_ok=False)
-    except FileExistsError as exc:
-      raise HTTPException(409, "A file or folder already uses that path.") from exc
+    actor, _by = _change_actor(principal)
+    room = await _folder_room(root, actor, 1 + len(missing_parent_folders(target)))
+    with _storage_refusals(), project_member_storage.reserved(actor, room):
+      try:
+        target.mkdir(parents=True, exist_ok=False)
+      except FileExistsError as exc:
+        raise HTTPException(409, "A file or folder already uses that path.") from exc
   project.updated_at = now_naive_utc()
   change = _record_project_change(
     db, project, principal, kind="folder_created",
@@ -3878,12 +3905,18 @@ async def pull_project_git_remote(
   owner: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
+  from app import project_knowledge
   project = _live_project(db, project_id)
   _require_project_github_connection()
   root = _project_root(project)
   with _project_git(db, project):
     async with fs_locks.source_dir_lock(str(root)):
-      result = await settled.run_settled(project_git.pull_project, root, body.expected_head)
+      result = await settled.run_settled(
+        project_git.pull_project, root, body.expected_head,
+        before_replacing=partial(
+          project_knowledge.forget_filed, Path(get_settings().data_dir), project.id,
+        ),
+      )
   project.updated_at = now_naive_utc()
   change = append_project_change(
     db,
@@ -4390,7 +4423,9 @@ async def move_project_path(
       _require_file_path(body.to_path)
     from_path = source.relative_to(root).as_posix()
     project_names.require_new_names(root, [(dest.relative_to(root).as_posix(), from_path)], frees=[from_path])
-    with _storage_refusals(), project_member_storage.moving(
+    actor, _by = _change_actor(principal)
+    room = await _folder_room(root, actor, len(missing_parent_folders(dest)) if body.create_parents else 0)
+    with _storage_refusals(), project_member_storage.reserved(actor, room), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):
       if body.create_parents:

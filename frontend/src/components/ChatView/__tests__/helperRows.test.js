@@ -6,7 +6,7 @@ import { renderWithModels } from './modelRegistryRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 const vite = await createSsrRenderServer()
 const { default: SubagentChips } = await vite.ssrLoadModule('/src/components/ChatView/SubagentChips.jsx')
-const { default: HelperResultCard, HelperResultGroupCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
+const { default: HelperResultCard } = await vite.ssrLoadModule('/src/components/ChatView/HelperResultCard.jsx')
 const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
 const priorWindow = globalThis.window
 globalThis.window = { location: new URL('https://mobius.test/shell') }
@@ -123,15 +123,6 @@ test('a cutover-interrupted helper visibly keeps its conversation', () => {
   assert.match(html, /GPT-6-Luna · Interrupted/)
   assert.match(html, /aria-label="audit-login: [^"]*Open its conversation"/)
   assert.doesNotMatch(html, /chat__subagent--running/)
-})
-
-test('a group with working helpers says so instead of claiming they need attention', () => {
-  const html = renderWithModels(inChat(React.createElement(HelperResultGroupCard, {
-    chatId: 'chat',
-    events: [working, { ...working, id: 'delegation:d2:completed', status: 'completed' }],
-  })))
-  assert.match(html, /2 helpers · 1 working · 1 finished/)
-  assert.doesNotMatch(html, /need attention/)
 })
 
 test('a working Subagents-app helper inside a collapsed activity group counts as running', async () => {

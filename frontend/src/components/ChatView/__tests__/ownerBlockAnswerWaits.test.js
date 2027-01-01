@@ -31,8 +31,9 @@ const watch = page => page.evaluate(() => {
   const read = () => {
     requestAnimationFrame(read)
     const scroller = [...document.querySelectorAll('.chat__scroll')].find(shown)
-    // Only this chat's own frames, not the other one's.
-    if (!scroller?.textContent.includes('Draft part 6')) return
+    // Only this chat's own frames, not the other one's, once it is shown: it
+    // is clipped away while it opens.
+    if (!scroller?.textContent.includes('Draft part 6') || scroller.ariaHidden === 'true') return
     const top = scroller.getBoundingClientRect().top - scroller.scrollTop
     const frame = JSON.stringify([...scroller.querySelectorAll('[data-request-id="r-publish"]')].filter(shown).map(node => {
       const card = node.closest('section.owner-requests').getBoundingClientRect()

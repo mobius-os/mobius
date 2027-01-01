@@ -20,7 +20,9 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import event
 
-from app import models, owner_input_requests as requests, pull_set_approval as cards
+from app import contribution_review_runs as reviews, contribution_same_work as same_work
+from app import models, owner_input_requests as requests
+from app import pull_set_approval as cards
 from app.chat_writer import create_chat
 from app.database import SessionLocal
 from app.deps import Principal, get_chat_view_principal_with_guests
@@ -60,6 +62,8 @@ class FakeGitHub:
     self.merge_queue = False
     self.queued = set()
     self.state_reads = 0
+    self.base = BASE
+    self.work = {}  # commit -> the lines it changes against the base; an unlisted one cannot be read
     for number, title in ((17, "Fix the widget"), (18, "Speed up search"), (19, "Tidy the docs")):
       self.add(number, title)
 
@@ -91,8 +95,14 @@ class FakeGitHub:
     pull = self.read(f"repos/{body.repo}/pulls/{body.number}")
     if pull["head"]["sha"] != body.head_sha:
       raise HTTPException(409, "changed")
-    return {"actor_id": self.user["id"], "author_id": pull["user"]["id"], "base_sha": BASE,
+    return {"actor_id": self.user["id"], "author_id": pull["user"]["id"], "base_sha": self.base,
             "checks": self.checks if action == "merge" else None}
+
+  def compare(self, _gh, _cwd, _repo, base_sha, commit):
+    if base_sha != self.base or commit not in self.work:
+      return None
+    return {"files": [{"filename": "a.py", "status": "modified", "additions": 1, "deletions": 0,
+                       "patch": self.work[commit]}]}
 
   def approve(self, by="reviewer", commit=SHA, state="APPROVED", writer=True):
     self.opinions.append({"by": by, "state": state, "commit": commit, "writer": writer})
@@ -106,6 +116,8 @@ def github(monkeypatch, client, chat, db):
   monkeypatch.setattr(cards, "_states_now", gh.states)
   monkeypatch.setattr(cards, "review_opinions", lambda *_a: [dict(o) for o in gh.opinions])
   monkeypatch.setattr(routes, "_read_cited_facts", gh.facts)
+  monkeypatch.setattr(same_work, "_compare", gh.compare)
+  real_run_evidence = routes._run_evidence
   monkeypatch.setattr(routes, "_run_evidence", lambda *_a: None)
 
   async def sheet(_db, _principal, action, body):
@@ -121,7 +133,7 @@ def github(monkeypatch, client, chat, db):
     authorize()
     pull = gh.read(f"repos/{body.repo}/pulls/{body.number}")
     if guard is not None:
-      checked = guard({"base_sha": BASE}, pull, gh.checks)
+      checked = guard({"base_sha": gh.base}, pull, gh.checks)
       if asyncio.iscoroutine(checked):
         await checked
     authorize()
@@ -136,7 +148,8 @@ def github(monkeypatch, client, chat, db):
   monkeypatch.setattr(routes.pull_status, "change_pull_status", step)
   monkeypatch.setattr(routes.direct_merge, "merge_exact_pull", merge)
   auth = inputs.start_run(db, chat.id, f"set-{chat.id}")
-  return SimpleNamespace(gh=gh, client=client, chat=chat, db=db, auth=auth)
+  return SimpleNamespace(gh=gh, client=client, chat=chat, db=db, auth=auth,
+                         real_run_evidence=real_run_evidence)
 
 
 def ask_card(env, *pulls, status=200):
@@ -218,12 +231,12 @@ def test_someone_elses_or_a_closed_pull_request_is_refused_at_ask_naming_it(gith
 
 
 def test_a_conversation_an_app_created_has_no_set_card(github, client, owner_token):
-  """An app can show that conversation in its own frame, so only its merge has its own proof of the owner's hand."""
+  """An app can show that conversation in its own frame, and a set card has no proof there of the owner's hand."""
   app_id, _token = _app_token(client, owner_token)
   card_id = approved(github, 17)
   github.db.query(models.Chat).filter_by(id=github.chat.id).update({"created_by_app_id": app_id})
   github.db.commit()
-  assert ask_card(github, 18, status=403) == routes.APP_CHAT_ONLY_MERGES
+  assert ask_card(github, 18, status=403) == routes.APP_CHAT_REFUSED
   assert step(github, "request-review", 17, card_id, extra={"reviewers": ["sam"]}).status_code == 403
 
 
@@ -318,6 +331,10 @@ def test_typed_text_never_approves_a_set_card(github):
   github.db.commit()
   assert github.db.get(models.OwnerInputRequest, card_id, populate_existing=True).status == "open"
   assert detail(step(github, "merge", 17, card_id)) == cards.ENDED["open"]
+  # Nor may the agent settle it by those words: they name no pull requests.
+  with pytest.raises(requests.RequestError, match="own tick"):
+    requests.settle_by_typed_words(github.db, row, option="Approve these pull requests",
+                                   cited={"revision": row.revision}, unchanged_since=row.updated_at)
 
 
 def test_not_now_allows_nothing(github):
@@ -660,6 +677,365 @@ def test_in_this_conversations_review_run_its_all_clear_is_needed(github, monkey
   assert detail(step(github, "merge", 17, card_id)) == cards.CHANGES_REQUESTED
   github.gh.opinions.clear()
   assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def moved_to(github, head, *, old="+fix", new="+fix"):
+  """The branch gained ``head``; what it and the approved version change against the base."""
+  github.gh.pulls[(REPO, 17)]["head"]["sha"] = head
+  github.gh.checks = checks("SUCCESS", head)
+  github.gh.work = {SHA: old, head: new}
+
+
+def test_an_approval_still_counts_after_only_the_target_branch_was_merged_in(github):
+  card_id = approved(github, 17)
+  github.gh.approve(commit=SHA)
+  moved_to(github, NEW)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+  assert github.gh.merges == [(17, NEW)]
+
+
+@pytest.mark.parametrize("case", ["own change differs", "cannot be compared", "no write access", "the author's own"])
+def test_an_approval_of_an_earlier_version_is_refused_without_proof(github, case):
+  card_id = approved(github, 17)
+  github.gh.approve(by="owner" if case == "the author's own" else "reviewer", writer=case != "no write access")
+  moved_to(github, NEW, new="+other" if case == "own change differs" else "+fix")
+  if case == "cannot be compared":
+    github.gh.work.pop(SHA)
+  # An approval that does not count, on the head itself, neither stands in for the proof nor hides its absence.
+  github.gh.approve(by="passer-by", commit=NEW, writer=False)
+  response = step(github, "merge", 17, card_id, head=NEW)
+  assert response.status_code == 403 and detail(response) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_an_outsiders_approval_of_the_head_does_not_hide_a_carried_one(github):
+  card_id = approved(github, 17)
+  github.gh.approve(commit=SHA)
+  github.gh.approve(by="passer-by", commit=NEW, writer=False)
+  moved_to(github, NEW)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+
+
+def review_run(github, *receipts, state="all_clear", request="r1"):
+  """A review run of this conversation naming #17, holding (state, head, base[, purpose]) independent verdicts."""
+  rows = [{"id": f"{request}-{i}", "delegation_id": f"{request}-{i}", "state": verdict, "head_sha": head,
+           "base_sha": base, "tests_passed": True, **({"purpose": purpose[0]} if purpose else {})}
+          for i, (verdict, head, base, *purpose) in enumerate(receipts)]
+  head = github.gh.pulls[(REPO, 17)]["head"]["sha"]
+  run = models.ContributionReviewRun(
+    id=f"run-{request}", owner_id=github.db.query(models.Owner).first().id, request_id=request, mode="review",
+    github_actor_id="42", chat_id=github.chat.id, targets_json=[{"repo": REPO, "number": 17, "head_sha": head,
+                                                                 "base_sha": BASE}],
+    outcomes_json={f"{REPO}#17": {"state": state, "head_sha": head, "independent_reviews": rows,
+                                  "independent_receipt_id": rows[-1]["id"] if rows else None}})
+  github.db.add(run)
+  github.db.commit()
+  return run
+
+
+@pytest.fixture
+def real_runs(github, monkeypatch):
+  monkeypatch.setattr(routes, "_run_evidence", github.real_run_evidence)
+  return github
+
+
+def test_a_review_run_the_target_branch_outran_leaves_the_approval_to_decide(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  review_run(github, ("all_clear", SHA, BASE))
+  github.gh.base = "e" * 40  # the target branch moved after the all-clear
+  assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
+  github.gh.approve()
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_a_review_run_without_a_verdict_leaves_the_approval_to_decide(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  review_run(github, state="reviewing")
+  assert detail(step(github, "merge", 17, card_id)) == cards.NOT_REVIEWED
+  github.gh.approve()
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_a_version_this_conversations_review_found_problems_in_is_refused_despite_an_approval(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+  review_run(github, state="reviewing", request="r2")  # a newer run without a verdict hides nothing
+  response = step(github, "merge", 17, card_id)
+  assert response.status_code == 403 and detail(response) == cards.FINDINGS_OPEN
+  # Merging the target branch in fixes nothing: the approval of that version does not carry over either.
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  github.gh.approve(commit=NEW)  # the new version was reviewed itself
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == 200
+
+
+def test_findings_in_a_version_between_the_approval_and_the_head_stop_the_approval_carrying_over(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  moved_to(github, NEW)
+  review_run(github, ("needs_you", "d" * 40, BASE), state="needs_you")
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_a_later_all_clear_of_the_same_version_lifts_the_earlier_findings(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  review_run(github, ("needs_you", SHA, BASE), ("all_clear", SHA, BASE))
+  github.gh.base = "e" * 40
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+@pytest.mark.parametrize("found_in, refusal", [(SHA, cards.FINDINGS_OPEN), ("d" * 40, cards.NOT_REVIEWED)])
+def test_newer_findings_outweigh_the_all_clear_the_run_names(real_runs, found_in, refusal):
+  """In this version or an older one."""
+  github = real_runs
+  card_id = approved(github, 17)
+  run = review_run(github, ("all_clear", SHA, BASE), ("needs_you", found_in, BASE))
+  outcome = run.outcomes_json[f"{REPO}#17"]
+  run.outcomes_json = {f"{REPO}#17": {**outcome, "independent_receipt_id": outcome["independent_reviews"][0]["id"]}}
+  github.db.commit()
+  assert detail(step(github, "merge", 17, card_id)) == refusal
+  assert github.gh.merges == []
+
+
+def report(github, run, **result):
+  return github.client.post(f"/api/github/review-runs/{run.id}/outcomes", headers=github.auth, json={
+    "repo": REPO, "number": 17, "head_sha": SHA, "state": "needs_you", "summary": "P1: deletes the owner's data", **result})
+
+
+def reported(github, run, *, head=SHA, **result):
+  """The review chat reports its own result on the run, without a reviewer helper."""
+  run.targets_json = [{**run.targets_json[0], "head_sha": head}]
+  github.db.commit()
+  response = report(github, run, head_sha=head, **result)
+  assert response.status_code == 200, response.text
+  github.db.refresh(run)
+  return run.outcomes_json[f"{REPO}#17"]
+
+
+@pytest.mark.parametrize("receipts", [(), (("all_clear", SHA, BASE),)], ids=["alone", "after a helper's all-clear"])
+def test_findings_the_review_chat_reports_itself_stop_the_merge(real_runs, receipts):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  reported(github, review_run(github, *receipts, state="reviewing"))
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  moved_to(github, NEW)  # nor does the approval carry over a merge of the target branch
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def add_verdict(github, run, receipt):
+  item = run.outcomes_json[f"{REPO}#17"]
+  run.outcomes_json = {f"{REPO}#17": {**item, "independent_reviews": [*item["independent_reviews"], receipt]}}
+  github.db.commit()
+
+
+def test_only_a_later_independent_all_clear_lifts_what_the_review_chat_reported(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, state="reviewing")
+  reported(github, run)
+  reported(github, run, blocked="The tests could not start")  # an unfinished review takes nothing back
+  reported(github, run, blocking=False, summary="Only a nit")
+  assert reported(github, run, state="all_clear", scope=sorted(routes.SCOPE), tests="ran",
+                  tests_passed=True)["state"] == "all_clear"
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  add_verdict(github, run, {"id": "later", "delegation_id": "later", "state": "all_clear", "head_sha": SHA,
+                            "base_sha": BASE, "tests_passed": True})
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+ALL_CLEAR = {"state": "all_clear", "scope": sorted(routes.SCOPE), "tests": "ran", "tests_passed": True}
+
+
+@pytest.mark.parametrize("review", [None, "not_dispatched", "posted"],
+                         ids=["private", "its all-clear not posted yet", "its all-clear posted"])
+@pytest.mark.parametrize("receipts", [(), (("all_clear", SHA, BASE),)], ids=["alone", "after a helper's all-clear"])
+def test_problems_found_after_the_review_chats_own_all_clear_stop_the_merge(real_runs, review, receipts):
+  """The all-clear itself stays as it was given."""
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, *receipts, state="reviewing")
+  item = reported(github, run, **ALL_CLEAR)
+  if review:
+    run.options_json = {"post_review": True}
+    run.outcomes_json = {f"{REPO}#17": {**item, "public_review": {"state": review}}}
+    github.db.commit()
+  late = report(github, run, publish=bool(review))
+  assert late.status_code == (409 if review else 200), late.text
+  github.db.refresh(run)
+  assert run.outcomes_json[f"{REPO}#17"]["state"] == "all_clear"
+  github.gh.base = "e" * 40  # the target branch outran the all-clear, so the approval would decide
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+def test_a_posted_verdict_sent_again_finds_nothing_new(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, state="reviewing")
+  item = reported(github, run)
+  run.options_json = {"post_review": True}
+  run.outcomes_json = {f"{REPO}#17": {**item, "public_review": {"state": "posted"}}}
+  add_verdict(github, run, {"id": "later", "delegation_id": "later", "state": "all_clear", "head_sha": SHA,
+                            "base_sha": BASE, "tests_passed": True})
+  assert report(github, run, publish=True).status_code == 200
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+@pytest.fixture
+def takeover_run(real_runs, monkeypatch):
+  """Asks a repair of #17 in a "Review, fix & merge" run holding these independent verdicts."""
+  from app import contribution_review_repairs as repairs
+  github = real_runs
+  monkeypatch.setattr(routes.repair_actions, "sweep_checkout_receipts_once", lambda: None)
+  monkeypatch.setattr(reviews, "read", lambda *_a: {"id": 42})
+  monkeypatch.setattr(reviews, "base_head", lambda *_a: BASE)
+
+  def ask(*receipts, prepared=True):
+    def prepare(*_a):
+      if not prepared:
+        raise HTTPException(409, "The branch cannot be checked out.")
+      return {"checkout": "/fake/repair", "initial_head_sha": SHA, "allowed_files": ["a.py"]}
+    monkeypatch.setattr(repairs, "prepare_checkout", prepare)
+    run = review_run(github, *receipts, state="reviewing")
+    run.mode, run.options_json = "review_fix_merge", {"confirmation_scope": routes.TAKEOVER_SCOPE, "max_rounds": 2}
+    run.targets_json = [{**run.targets_json[0], "base_ref": "main", "head_repo": REPO, "head_ref": "topic",
+                         "allowed_files": ["a.py"]}]
+    github.db.commit()
+    response = github.client.post(f"/api/github/review-runs/{run.id}/repair-checkout", headers=github.auth, json={
+      "repo": REPO, "number": 17, "head_sha": SHA, "findings": "P1: deletes the owner's data"})
+    assert response.status_code == (200 if prepared else 409), response.text
+    github.db.refresh(run)
+    return run
+  return ask
+
+
+@pytest.mark.parametrize("case", ["alone", "after a helper's all-clear", "repair not prepared", "asked before they were kept"])
+def test_problems_the_review_chat_asks_to_repair_stop_the_merge(real_runs, takeover_run, case):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run(*([("all_clear", SHA, "e" * 40)] if "helper" in case else []), prepared=case != "repair not prepared")
+  if case == "asked before they were kept":
+    item = dict(run.outcomes_json[f"{REPO}#17"])
+    del item["repair_findings"]
+    run.outcomes_json = {f"{REPO}#17": item}
+    github.db.commit()
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  assert github.gh.merges == []
+
+
+@pytest.mark.parametrize("change, status", [("+fix", 200), ("+other", 403)],
+                         ids=["only the target branch merged in", "the pull request's own lines changed"])
+def test_a_pushed_repair_lifts_only_the_problems_it_was_asked_for(real_runs, takeover_run, change, status):
+  """A repair may only merge the target branch in, to resolve a conflict: the earlier approval still carries over."""
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run()
+  pushed = {"id": "repair-1", "state": "pushed", "from_sha": SHA, "head_sha": NEW, "base_sha": BASE}
+  run.outcomes_json = {f"{REPO}#17": reviews.confirmed_successor(run.outcomes_json[f"{REPO}#17"], [pushed], pushed)}
+  github.db.commit()
+  moved_to(github, NEW, new=change)
+  assert step(github, "merge", 17, card_id, head=NEW).status_code == status
+
+
+def test_a_pushed_repair_keeps_the_problems_the_review_chat_reported(real_runs, takeover_run):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = takeover_run()
+  item = {**run.outcomes_json[f"{REPO}#17"], "reported_findings": {"head_sha": SHA, "after": 0}}
+  pushed = {"id": "repair-1", "state": "pushed", "from_sha": SHA, "head_sha": NEW, "base_sha": BASE}
+  run.outcomes_json = {f"{REPO}#17": reviews.confirmed_successor(item, [pushed], pushed)}
+  github.db.commit()
+  moved_to(github, NEW)
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+
+
+@pytest.mark.parametrize("result", [{"blocked": "The tests could not start"}, {"blocking": False}])
+def test_a_result_that_holds_nothing_up_leaves_the_approval_to_decide(real_runs, result):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  reported(github, review_run(github, state="reviewing"), **result)
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_the_servers_own_needs_you_is_not_a_finding(real_runs):
+  """It writes that state when the target branch outruns an all-clear."""
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, state="reviewing")
+  item = reported(github, run, state="all_clear", scope=sorted(routes.SCOPE), tests="ran", tests_passed=True)
+  run.outcomes_json = {f"{REPO}#17": {**item, "state": "needs_you", "summary": "The target branch moved."}}
+  github.db.commit()
+  assert step(github, "merge", 17, card_id).status_code == 200
+
+
+def test_findings_reported_before_they_were_kept_apart_still_count(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  run = review_run(github, state="reviewing")
+  item = reported(github, run)
+  del item["reported_findings"]
+  run.outcomes_json = {f"{REPO}#17": item}
+  github.db.commit()
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+
+
+def test_a_private_all_clear_never_lifts_findings(real_runs):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  moved_to(github, NEW)
+  review_run(github, ("needs_you", SHA, BASE), ("all_clear", NEW, BASE, reviews.PRIVATE_REVIEW))
+  assert detail(step(github, "merge", 17, card_id, head=NEW)) == cards.NOT_REVIEWED
+  moved_to(github, SHA)  # the branch is back at the version with the findings
+  assert detail(step(github, "merge", 17, card_id)) == cards.FINDINGS_OPEN
+  assert github.gh.merges == []
+
+
+@pytest.mark.parametrize("moment", ["before the guard", "after the guard"])
+def test_findings_recorded_while_the_merge_runs_stop_it(real_runs, monkeypatch, moment):
+  github = real_runs
+  card_id = approved(github, 17)
+  github.gh.approve()
+  real = cards.merge_guard
+
+  def verdict_lands(*args):
+    guard = real(*args)
+
+    async def around(*facts):
+      if moment == "before the guard":
+        review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+      await guard(*facts)
+      if moment == "after the guard":
+        review_run(github, ("needs_you", SHA, BASE), state="needs_you")
+    return around
+
+  monkeypatch.setattr(cards, "merge_guard", verdict_lands)
+  response = step(github, "merge", 17, card_id)
+  assert response.status_code == 409 and detail(response).startswith("The review evidence changed.")
+  assert github.gh.merges == []
 
 
 def test_a_reviewers_write_access_is_read_from_github():

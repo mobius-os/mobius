@@ -71,6 +71,34 @@ def test_invisible_characters_are_taken_out_of_a_name(client, auth, db):
   assert db.get(models.ProjectMember, member_id).display_name == "Kat Lee"
 
 
+# Each shows nothing, and none is a control or format character.
+BLANKS = [
+  "\u034f", "\u115f", "\u17b4", "\u180b", "\u2065", "\u2800", "\u3164", "\uffa0", "\ufe0f", "\ufff0", "\ufff8",
+  "\U000e0100",
+]
+
+
+@pytest.mark.parametrize("blank", BLANKS, ids=lambda blank: f"U+{ord(blank):04X}")
+def test_a_blank_character_never_makes_a_taken_or_reserved_name_new(client, auth, db, blank):
+  project = _project(client, auth)
+  _member(client, auth, project, "Sam")
+  owner = db.query(models.Owner).first()
+  secret = _secret(_invite(client, auth, project))
+  for name in [f"Sam{blank}", f"S{blank}am", f"{blank}@ana", f"own{blank}er", f"Mo{blank}\u0308bius",
+               f"{owner.username}{blank}", blank, f" {blank} "]:
+    refused = _join(client, secret, name)
+    assert refused.status_code == 422, (ascii(name), refused.text)
+  joined = _join(client, secret, f"Sam{blank}ira")
+  assert joined.status_code == 200, joined.text
+  assert db.get(models.ProjectMember, joined.json()["member_id"]).display_name == "Samira"
+
+
+@pytest.mark.parametrize("name", ["José", "علی", "김민수", "ខេមរា", "ᠪᠠᠲᠤ", "山田 太郎", "Zoë 🌻"])
+def test_ordinary_names_are_kept_as_typed(client, auth, db, name):
+  member_id = _member(client, auth, _project(client, auth), name)
+  assert db.get(models.ProjectMember, member_id).display_name == name
+
+
 def test_an_invitation_addressed_to_a_handle_is_not_spent_by_link(client, auth, db):
   from app.routes.projects import _issue_project_invite
 

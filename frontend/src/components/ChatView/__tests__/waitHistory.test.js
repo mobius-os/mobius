@@ -11,7 +11,7 @@ const { default: WaitHistoryCard } = await vite.ssrLoadModule(
 const { WaitCard } = await vite.ssrLoadModule(
   '/src/components/ChatView/WaitingChip.jsx',
 )
-const { waitHistoryViewModel, waitWokeItsAnswer } = await vite.ssrLoadModule(
+const { owedWaits, waitHistoryViewModel, waitWokeItsAnswer, withTurnResults } = await vite.ssrLoadModule(
   '/src/components/ChatView/waitHistory.js',
 )
 
@@ -127,7 +127,7 @@ test('what started an answer leads it while live; a stopped wait trails the sett
     continuation_reason: 'restart',
     wait_summaries: [
       ...['met', 'expired', 'failed'].map(status => ({
-        id: status, description: `Check ${status}`, status,
+        id: status, description: `Check ${status}`, status, woke_answer: true,
       })),
       { id: 'stopped', description: 'Obsolete deploy check', status: 'cancelled' },
     ],
@@ -192,7 +192,6 @@ test('history distinguishes a saved result from the continuation it has not woke
   assert.match(html, /follow-up pending/)
   assert.match(html, /chat__wait-history--met/, 'a met condition is good news, not a call for attention')
   for (const status of ['failed', 'expired']) assert.equal(waitHistoryViewModel({ ...summary, status }).tone, 'attention')
-  assert.equal(waitWokeItsAnswer({ ...summary, delivery_pending: false }), true)
 })
 
 test('Goal completion and cancellation without a receipt trail the owning answer', async () => {
@@ -221,25 +220,52 @@ test('Goal completion and cancellation without a receipt trail the owning answer
   }
 })
 
-test('normal delivery wakes an answer; legacy and activation receipts keep their placement', async () => {
+test('a wait that woke an answer leads it', async () => {
   const previousWindow = globalThis.window
   globalThis.window = { location: { href: 'http://localhost/' } }
   after(() => { globalThis.window = previousWindow })
   const { default: MsgContent } = await vite.ssrLoadModule(
     '/src/components/ChatView/MsgContent.jsx',
   )
-  const base = { description: 'Exact Goal result', status: 'met', delivery_pending: false }
-  for (const result_disposition of ['delivered', 'legacy_consumed', 'scheduled', null]) {
-    const summary = { ...base, id: String(result_disposition), result_disposition }
-    assert.equal(waitWokeItsAnswer(summary), true, String(result_disposition))
+  // Older receipts (legacy, a restart's) too: the server says what woke what.
+  for (const [status, delivery_pending] of [['met', false], ['met', true], ['failed', false]]) {
+    const summary = { id: status, description: 'Exact Goal result', status, delivery_pending, woke_answer: true }
+    const label = waitHistoryViewModel(summary).kicker
     const html = renderToStaticMarkup(createElement(MsgContent, {
       msg: { id: 'receiving-answer', role: 'assistant', content: 'Follow-up begins.', wait_summaries: [summary] },
     }))
-    assert.ok(html.indexOf('Wait completed') < html.indexOf('Follow-up begins.'), String(result_disposition))
+    assert.ok(html.indexOf(label) >= 0 && html.indexOf(label) < html.indexOf('Follow-up begins.'), label)
   }
-  assert.equal(waitWokeItsAnswer(base), true, 'old summaries omit the disposition')
-  assert.equal(waitWokeItsAnswer({ ...base, result_disposition: 'legacy_consumed', delivery_pending: true }), false)
-  assert.equal(waitWokeItsAnswer({ ...base, status: 'cancelled', result_disposition: null }), false)
+})
+
+test('an answer saved before the server said what woke it keeps its place', () => {
+  const base = { id: 'w', description: 'CI', status: 'met', delivery_pending: false }
+  for (const [summary, leads] of [
+    [base, true], [{ ...base, result_disposition: 'scheduled' }, true], [{ ...base, delivery_pending: true }, false],
+    [{ ...base, status: 'cancelled' }, false], [{ ...base, result_disposition: 'withdrawn' }, false],
+    [{ target_kind: 'owner_card', result_disposition: 'delivered', received_run_id: 'run' }, true],
+    [{ target_kind: 'owner_card', result_disposition: null }, false],
+    [{ ...base, woke_answer: false }, false],
+  ]) assert.equal(waitWokeItsAnswer(summary), leads, JSON.stringify(summary))
+})
+
+test('the running turn takes its waits from above the composer to the head of its reply', () => {
+  const line = { id: 'ci', status: 'met', description: 'CI', woke_answer: true, delivery_pending: false }
+  const results = { run_id: 'run', carried: ['ci', 'retried'], wait_summaries: [line] }
+  assert.deepEqual(owedWaits({ waits: [{ id: 'ci' }, { id: 'other' }, { id: 'retried' }], turn_results: results }), [{ id: 'other' }])
+  assert.deepEqual(owedWaits({ waits: [{ id: 'ci' }] }), [{ id: 'ci' }], 'owed again once no turn follows it up')
+
+  const before = { role: 'assistant', id: 'earlier' }
+  const live = { role: 'assistant', id: 'run', blocks: [] }
+  const later = { role: 'assistant', id: 'run:assistant:1', blocks: [] }
+  assert.deepEqual(withTurnResults([before, live, later], results), [before, { ...live, wait_summaries: [line] }, later])
+  const unchanged = [before]
+  assert.equal(withTurnResults(unchanged, results), unchanged, 'never on another reply while its own is not there')
+  assert.equal(withTurnResults(unchanged, null), unchanged)
+  const saved = [before, { ...live, wait_summaries: [{ ...line, delivery_pending: true }] }]
+  assert.equal(withTurnResults(saved, results), saved, 'the saved line replaces it, never beside it')
+  const withdrawn = [{ ...before, wait_summaries: [{ ...line, woke_answer: false }] }, live]
+  assert.equal(withTurnResults(withdrawn, results), withdrawn)
 })
 
 test('owed ordinary results expose Stop follow-up even behind a recovery hold', () => {

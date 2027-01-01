@@ -5303,6 +5303,8 @@ class ChatWriterActor:
       applied = False
       if existing_message is None:
         edit_mode_turned_on = _stage_owner_answers(db, chat, cmd, new_msg)
+        # The words typed on the cards, now that the row carries them.
+        owner_typed_messages.stamp(cmd.chat_id, new_msg, cmd.owner_typed_by)
     else:
       metadata = {}
       if cmd.selected_options is not None:
@@ -8217,7 +8219,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
   # Each answer keeps what it answered, so the transcript can show the
   # block where it was asked; the history row names a participant other
   # than the owner as such.
-  answers = [{**report, "asked": shown[row.id],
+  answers = [{**report, "asked": {**shown[row.id], "revision": row.revision},
               **({} if cmd.owner_input else {"by": "participant"}),
               **({"author": guest.get("handle")} if guest else {})}
              for report, row in zip(reports, rows)]
@@ -8230,7 +8232,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> bool:
                 if request_id not in {row.id for row in rows}]
   owner_record(answer_site, answers=answers, unanswered=unanswered, rows=rows, into=new_msg,
                content="\n\n".join(part for part in (
-                 answers_message(reports, owner=cmd.owner_input, by=cmd.author), new_msg.get("content"),
+                 answers_message(reports, owner=cmd.owner_input, typed=cmd.owner_typed_by is not None, by=cmd.author), new_msg.get("content"),
                ) if part))
   return turns_on_edit_mode(reports)
 

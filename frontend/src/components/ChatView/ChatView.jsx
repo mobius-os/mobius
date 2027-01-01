@@ -20,7 +20,7 @@ import {
   subscribeChatCompaction,
 } from './chatCompactionStore.js'
 import { questionAnswerPatch } from './questionSubmission.js'
-import { usePeerTimeline, PeerTimelineRows } from './PeerTimeline.jsx'
+import { usePeerTimeline } from './PeerTimeline.jsx'
 import { PeerTimelineContext } from './peerTimelineContext.js'
 import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import { consumeChatChanges, subscribeChatChanges } from '../../lib/chatChangesNavigation.js'
@@ -110,6 +110,7 @@ import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
+import useTurnPhase from './hooks/useTurnPhase.js'
 import useQueuedEditFiles from './hooks/useQueuedEditFiles.js'
 import { createSentAttachmentPreviews, SentAttachmentPreviews } from './sentAttachmentPreviews.js'
 import { attachmentKeyName, blocksAttachmentSubmission, chatAttachmentPayload, deferredFileMetadata } from './chatAttachmentPayload.js'
@@ -163,6 +164,7 @@ import { messageCopyText } from './messageCopy.js'
 import { RevealInChatContext } from './revealInChat.js'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import { isResourcePause, resourcePausePresentation } from './waitingPresentation.js'
+import { owedWaits, withTurnResults } from './waitHistory.js'
 import { limitRecoveryCredit } from './limitRecoveryCredit.js'
 import {
   resetDeadlineDelay,
@@ -247,7 +249,7 @@ import {
   commitAssistantPromotion,
   deriveActiveAssistantSelection,
 } from './activeAssistantSelection.js'
-import { beginFinishedReplyHandoff, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
+import { beginFinishedReplyHandoff, beginKeptReplyHandoff, keepPaintedReply, reconcileFinishedReplyHandoff } from './finishedReplyHandoff.js'
 import { assistantReplyGroups, runningReplyAtTail } from './assistantReplies.js'
 import { stretchClipboard } from './messageCopy.js'
 import { footerCopyParts, footerCopyPending, footerHasCopy, replyFooters } from './replyFooter.js'
@@ -746,7 +748,6 @@ export default function ChatView({
     setLoading(true)
     setLoadNonce(nonce => nonce + 1)
   }, [setActivationPhase])
-  const [sending, setSending] = useState(() => !!cached?.running)
   // Authoritative transcript reads can replace a locally promoted live answer
   // with its compact settled projection without changing the row count. Bump
   // this alongside that commit so the scroll owner can re-apply the semantic
@@ -762,13 +763,7 @@ export default function ChatView({
   const steerKeyboardDismissRequestRef = useRef(null)
   const [committedSteerKeyboardDismiss, setCommittedSteerKeyboardDismiss] =
     useState(null)
-  // Server-hydrated running marker. `sending` is the local UI flag and
-  // `isStreaming` belongs to the SSE hook; both can briefly be false across
-  // app/chat remounts or reconnect windows even though the backend still has
-  // an active run. Keep the durable server verdict separate so the composer
-  // does not fall back to Mic while a turn is still running with queued work.
-  const [serverRunning, setServerRunning] = useState(() => !!cached?.running)
-  const serverRunningRef = useRef(!!cached?.running)
+  const { phase: turnPhase, phaseRef: turnPhaseRef, setPhase: setTurnPhase } = useTurnPhase(!!cached?.running)
   // HTTP runtime reads share the database lifecycle stream's monotonic cursor.
   // Keep one accepted snapshot, rather than a second observed-running latch,
   // so a slow older response can never erase a newer run transition.
@@ -784,20 +779,16 @@ export default function ChatView({
       queryClient.getQueryData(chatMessagesQueryKey(chatId)),
     )
   }, [chatId, queryClient])
-  const setServerRunningLocalState = useCallback((v) => {
-    const running = !!v
-    serverRunningRef.current = running
-    setServerRunning(running)
-  }, [])
-  const setServerRunningState = useCallback((v) => {
-    const running = !!v
-    setServerRunningLocalState(running)
+  // A turn this tab knows started or ended, as opposed to one a read reports
+  // (whose whole answer goes to the cache at once).
+  const setTurnRunning = useCallback((running) => {
+    setTurnPhase(running ? 'running' : 'idle')
     updateChatRuntimeCache(
       queryClient,
       chatMessagesQueryKey(chatId),
-      { running },
+      { running: !!running },
     )
-  }, [chatId, queryClient, setServerRunningLocalState])
+  }, [chatId, queryClient, setTurnPhase])
   // The server names the only assistant row allowed to own regenerable live
   // stream state. Keep a synchronous ref for terminal/promotion callbacks;
   // React state drives source selection for ordinary renders.
@@ -807,8 +798,13 @@ export default function ChatView({
   const activeAssistantMessageIdRef = useRef(
     cached?.activeAssistantMessageId ?? null,
   )
+  // What the last frame drew from the live stream, and the one place that keeps
+  // it (keepLiveReply below): every way another reply can take over goes there.
+  const paintedLiveReplyRef = useRef(null)
+  const keepLiveReplyRef = useRef(() => {})
   const setActiveAssistantMessageId = useCallback((value) => {
     const next = typeof value === 'string' && value ? value : null
+    if (next) keepLiveReplyRef.current(next)
     activeAssistantMessageIdRef.current = next
     setActiveAssistantMessageIdState(next)
   }, [])
@@ -1004,7 +1000,14 @@ export default function ChatView({
   // Armed durable waits — the visible "agent is waiting for X" state. Server
   // truth arrives with every chat detail/runtime read; wait-change events and
   // run lifecycle reconciliation keep an already-mounted view current.
-  const [armedWaits, setArmedWaits] = useState(() => cached?.waits || [])
+  const [armedWaits, setArmedWaits] = useState(() => owedWaits(cached))
+  // What started the latest reply that finished waits woke. It outlives its
+  // turn: the saved reply brings the same lines a read later.
+  const [turnResults, setTurnResults] = useState(() => cached?.turn_results || null)
+  const adoptWaits = useCallback(runtime => {
+    setArmedWaits(owedWaits(runtime))
+    setTurnResults(current => runtime?.turn_results || current)
+  }, [])
   const [serverHandoff, setServerHandoff] = useState(() => cached?.handoff || null)
   const [backgroundHelpers, setBackgroundHelpers] = useState(() => (
     normalizeBackgroundHelpers(cached?.background_helpers)
@@ -1060,10 +1063,10 @@ export default function ChatView({
     setGoalPresentationLocalState(runtime?.goal)
     // A pane can reuse ChatView for a different chat. Reset immediately to the
     // destination cache so the prior chat's wait never flashes during fetch.
-    setArmedWaits(Array.isArray(runtime?.waits) ? runtime.waits : [])
+    adoptWaits(runtime)
     setServerHandoff(runtime?.handoff || null)
     setBackgroundHelpers(normalizeBackgroundHelpers(runtime?.background_helpers))
-  }, [chatId, queryClient, setGoalPresentationLocalState])
+  }, [chatId, queryClient, setGoalPresentationLocalState, adoptWaits])
 
   // Pending queue (the items shown in the queued-tray above the
   // composer) lives entirely inside usePendingQueue. Every mutation
@@ -1292,16 +1295,11 @@ export default function ChatView({
   }))
   const bridgeHook = useBridgePartial(bridgeMountInputs)
 
-  // Ref mirror of `sending`. Read by doSend's queue-vs-fresh-send
-  // guard (and by fetchMessages). Reading state directly would
-  // capture a render-time value in doSend's closure — stale when
-  // doSend is invoked from a callback that crosses a render boundary
-  // (e.g. a send right after Stop's setSending(false)).
-  // The ref is updated every render so it always reflects the latest
-  // commit. The peer ref for streaming state lives inside
-  // useStreamConnection and is exposed below as `isStreamingRef`.
-  const sendingRef = useRef(false)
-  sendingRef.current = sending
+  // `turnActive` for callbacks, which run between renders. Called only from
+  // them, after useStreamConnection below has run.
+  function turnActiveNow() {
+    return turnPhaseRef.current !== 'idle' || isStreamingRef.current
+  }
   // The answer the attached stream says is running, or null with no stream.
   // Called only from callbacks, after useStreamConnection below has run.
   function liveStreamAssistantOwner() {
@@ -1333,9 +1331,9 @@ export default function ChatView({
       failedSendTerminalRef.current = null
     }
   }, [chatId])
-  // Re-entrancy guard for doSendSilent (answer submissions). sendingRef
+  // Re-entrancy guard for doSendSilent (answer submissions). The running turn
   // alone cannot guard doSendSilent because answer sends are deliberately
-  // allowed while sendingRef is true (the runner is parked waiting for
+  // allowed while it is active (the runner is parked waiting for
   // the answer). A dedicated flag flipped synchronously at entry protects
   // against a fast double-tap submitting the same answer twice.
   const sendSilentInFlightRef = useRef(false)
@@ -1387,6 +1385,23 @@ export default function ChatView({
   // Bumped by handleStop (and any future hard-clear of local state)
   // so any in-flight fetchMessages can't resurrect cleared data.
   const fetchGenRef = useRef(0)
+  // The transcript read in flight, with its options, so a reader that retires
+  // it (a run-activity reconcile bumping fetchGenRef) can issue it again
+  // instead of dropping it.
+  const transcriptReadRef = useRef(null)
+  // Reads that left before news that a turn started or ended know nothing of
+  // it: one from before the start would take Stop away again, one from before
+  // the end would bring it back. Whoever has such news retires them here. A
+  // transcript read among them is returned, to be issued again: its caller
+  // needed it (after a restart, the reply the stream left behind exists only
+  // there) and is answered with its `replacement`.
+  const retireReads = useCallback(() => {
+    const retired = transcriptReadRef.current?.gen === fetchGenRef.current
+      ? transcriptReadRef.current : null
+    fetchGenRef.current += 1
+    invalidateSharedRuntimeRead(chatId)
+    return retired
+  }, [chatId])
 
   // Every authoritative runtime read owns the same transport decision. This
   // includes chat activation after hidden work finishes: that path can inherit
@@ -1468,6 +1483,7 @@ export default function ChatView({
   const {
     gestureWindowUntilRef,
     revealed,
+    shown: transcriptPaintable,
     capturePaginationRequest,
     preparePaginationPrepend,
     restorePaginationPrepend,
@@ -1691,7 +1707,7 @@ export default function ChatView({
     expectedFailedAttempt,
     failedAttemptTerminalOutcome = null,
   } = {}) => {
-    if (sendingRef.current && !force) return
+    if (turnPhaseRef.current !== 'idle' && !force) return
     // Until activation has loaded the transcript, it alone reads history and
     // attaches the live stream (see settleRuntime). Like a superseded read,
     // this is not the ambiguous `null` that callers may attach on.
@@ -1705,6 +1721,10 @@ export default function ChatView({
       return
     }
     const gen = fetchGenRef.current
+    const read = { gen, options: {
+      force, terminal204, authoritative, isCurrent, onReconciled, expectedFailedAttempt, failedAttemptTerminalOutcome,
+    } }
+    transcriptReadRef.current = read
     try {
       const res = await apiFetch(
         `${chatPath(chatId)}?limit=20&compact=1`,
@@ -1713,8 +1733,9 @@ export default function ChatView({
       if (!res.ok) throw new Error(`CHAT_FETCH_FAILED_${res.status}`)
       const data = await res.json()
       if (chatIdStaleRef.current || isCurrent?.() === false) return
-      // Discard if a Stop (or other clear) bumped gen while we waited.
-      if (fetchGenRef.current !== gen) return
+      // Discard if a Stop (or other clear) bumped gen while we waited. A read
+      // retired by newer news answers with the read issued in its place.
+      if (fetchGenRef.current !== gen) return read.replacement
       let msgs = data.messages || []
       for (const msg of msgs) {
         if (msg.blocks) {
@@ -1737,15 +1758,15 @@ export default function ChatView({
       })
       // Outbox reconciliation is asynchronous too. A replaced stream or Stop
       // must not install an older terminal snapshot over its successor.
-      if (chatIdStaleRef.current || fetchGenRef.current !== gen
-          || isCurrent?.() === false) return
+      if (chatIdStaleRef.current || isCurrent?.() === false) return
+      if (fetchGenRef.current !== gen) return read.replacement
       const runtimeTransition = inspectRuntimeSnapshot(data)
       if (!runtimeTransition.adopt) return null
       commitRuntimeSnapshot(runtimeTransition)
       const preserveLocalTurn =
         !authoritative
         && force
-        && (sendingRef.current || isStreamingRef.current || serverRunningRef.current)
+        && turnActiveNow()
       const staleSnapshot =
         !terminal204
         && !preserveLocalTurn
@@ -1783,14 +1804,8 @@ export default function ChatView({
         commitMessages(handoff.messages, refreshed.offset, { total: data.total })
         setTranscriptReconcileSeq(seq => seq + 1)
       }
-      if (data.running) {
-        setSending(true)
-      } else if (force && !preserveLocalTurn && !staleSnapshot) {
-        setSending(false)
-        sendingRef.current = false
-      }
       if (data.running || (!preserveLocalTurn && !staleSnapshot)) {
-        setServerRunningLocalState(!!data.running)
+        setTurnPhase(data.running ? 'running' : 'idle')
       }
       const runtimeGoal = goalPresentationFromRuntime(data)
       // A new provider session is created during the first turn, after this
@@ -1814,7 +1829,7 @@ export default function ChatView({
         setActiveAssistantMessageId(data.active_assistant_message_id || null)
       }
       if (applyOwnerProjection(data)) setLiveQuestionId(data.pending_question_id || null)
-      if (Array.isArray(data.waits)) setArmedWaits(data.waits)
+      if (Array.isArray(data.waits)) adoptWaits(data)
       setServerHandoff(data.handoff || null)
       if (!staleSnapshot) setChatCompacting(chatId, data.compacting || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(data.background_helpers))
@@ -1837,6 +1852,7 @@ export default function ChatView({
           activeAssistantMessageId: data.active_assistant_message_id || null,
         } : {}),
         waits: data.waits || [],
+        turn_results: data.turn_results || null,
         background_helpers: normalizeBackgroundHelpers(data.background_helpers),
         chatInfo: refreshedChatInfo,
       })
@@ -1879,6 +1895,8 @@ export default function ChatView({
       // to a newly announced run must distinguish this ambiguous result from
       // an authoritative idle verdict.
       return null
+    } finally {
+      if (transcriptReadRef.current === read) transcriptReadRef.current = null
     }
   }, [
     chatId,
@@ -1960,7 +1978,7 @@ export default function ChatView({
       // The SSE stream is the source of truth for "a turn is live" — this poll
       // is only a fallback. While the stream is alive (isStreamingRef) or a Stop
       // is in flight, local optimistic state is authoritative: this background
-      // poll must NOT tear down sending nor hydrate/clobber the queue (the poll
+      // poll must NOT end the turn nor hydrate/clobber the queue (the poll
       // racing the optimistic queue was the steer + handleStop e2e flake). Only
       // when the stream is genuinely dead (a stale Stop with no real turn) does
       // the server snapshot win. Event-driven over polling — see
@@ -2026,27 +2044,27 @@ export default function ChatView({
       }
       if (transcriptReconcile === 'defer') latestDeferredRef.current = true
       if (data.running) {
-        setSending(true)
+        setTurnPhase('running')
       } else if (serverPending.length === 0 && !localAuthoritative) {
         // Stream is dead and the server is idle+empty: clear the stale Stop.
-        setSending(false)
-        sendingRef.current = false
+        setTurnPhase('idle')
         // Same retirement rule as activation: a settled runtime with no
         // queue, owner input, or local turn owner retires the drawer marker.
         if (shouldRetireSettledRunMarker({
           pendingQuestionId: runtime.pendingQuestionId,
         })) onRuntimeSettledIdle?.()
+      } else if (turnPhaseRef.current !== 'idle') {
+        setTurnPhase('claimed')
       }
       // Apply local UI state directly, then publish the complete runtime
       // snapshot once. The side-effecting field setters are for independent
       // optimistic transitions; using them here made one poll emit up to three
       // persisted-cache updates for a single server response.
-      setServerRunningLocalState(!!data.running)
       const runtimeGoal = goalPresentationFromRuntime(data)
       setGoalPresentationLocalState(runtimeGoal)
       const pendingQuestionId = runtime.pendingQuestionId
       if (applyOwnerProjection(data)) setLiveQuestionId(pendingQuestionId)
-      if (Array.isArray(data.waits)) setArmedWaits(data.waits)
+      if (Array.isArray(data.waits)) adoptWaits(data)
       setServerHandoff(data.handoff || null)
       setChatCompacting(chatId, data.compacting || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(data.background_helpers))
@@ -2069,6 +2087,7 @@ export default function ChatView({
           activeAssistantMessageId: runtime.activeAssistantMessageId,
         } : {}),
         waits: data.waits || [],
+        turn_results: data.turn_results || null,
         background_helpers: normalizeBackgroundHelpers(data.background_helpers),
       })
       // Don't let the fallback poll add/clobber the queue while a turn is live
@@ -2243,22 +2262,13 @@ export default function ChatView({
       // onNeedsRefresh below is the authority for whether the run truly ended.
       promoteStreamToMessages({ keepTurnOpen: true })
     },
-    onReplyReplaced: () => {
-      // A restart paused the reply on screen and the resumed turn's stream got
-      // here first. Keep it as a row until the read that follows brings the
-      // saved one, or the transcript is shorter by all of it meanwhile. A saved
-      // row that says more stays, and a window of older history has no place
-      // for it.
-      const saved = messagesRef.current.find(msg => msg.id && msg.id === latestAssistantMessageIdRef.current)
-      if (hasUnloadedNewerRef.current || (saved && !assistantStreamCoversMessage(saved, latestItemsRef.current))) return
-      promoteStreamToMessages({ keepTurnOpen: true, authoritativeCut: true })
-    },
     onStreamEnd: ({ continues, promotedMessage, runEndedTs } = {}) => {
       dispatchQuestionFollowHandoff({ type: 'stream_ended' })
       dispatchOwnerAnswerFollowHandoff({ type: 'stream_ended' })
       if (embedded && continues === false) setEmbeddedRunActive(false)
       const continuation = continues ? queuedContinuationRef.current : null
       queuedContinuationRef.current = null
+      const retiredRead = retireReads()
       const localPromoted = continuation?.rows || null
       const continuationPinIntent = continuation?.intent || null
       const promotedRows = continues
@@ -2310,13 +2320,10 @@ export default function ChatView({
           promotedRef.current = false
           fetchMessages({ force: true })
         }
-        setSending(true)
-        setServerRunningState(true)
+        setTurnRunning(true)
       } else {
         setActiveAssistantMessageId(null)
-        setSending(false)
-        sendingRef.current = false
-        setServerRunningState(false)
+        setTurnRunning(false)
         // A physical stream ending is not proof that the Goal is complete:
         // restart and other parks use this same transport boundary. Keep the
         // last verdict until the durable runtime supplies its actual outcome.
@@ -2333,6 +2340,9 @@ export default function ChatView({
         }
         setPinnedSettleSeq(seq => seq + 1)
       }
+      if (retiredRead && !handlingStopRef.current) {
+        retiredRead.replacement = fetchMessages(retiredRead.options)
+      }
       onStreamEnd?.({ continues })
     },
     onSystemEvent: event => {
@@ -2345,6 +2355,7 @@ export default function ChatView({
       }
       onSystemEvent?.(systemEventForChat(event, chatId))
     },
+    onReplyReplaced: nextId => keepLiveReplyRef.current(nextId),
     onNeedsRefresh: fetchMessages,
     onQueuedTurnStarting: ({ ts, message } = {}) => {
       // Queue promotion, not enqueue, is when an owner row's actual model is
@@ -2582,11 +2593,26 @@ export default function ChatView({
     )
     if (externalReconcileInFlightRef.current) return
     externalReconcileInFlightRef.current = true
+    let unanswered = null // a read this news retired, and whoever still waits for it
     try {
       while (signalPending()) {
         const previous = processedExternalSignalRef.current
         const target = externalSignalRef.current
         processedExternalSignalRef.current = target
+        const isNewest = () => externalSignalRef.current.seq === target.seq
+        // A read overtaken by newer news shows nothing: what it says may be
+        // older than that news, which the next pass reads for.
+        const read = async (options) => {
+          const snapshot = await fetchMessages({
+            ...options,
+            isCurrent: () => isNewest() && options.isCurrent?.() !== false,
+          })
+          if (isNewest()) {
+            unanswered?.answer(snapshot)
+            unanswered = null
+          }
+          return snapshot
+        }
         const delta = chatRunSignalDelta(previous, target)
         // A Stop in flight ends this turn itself (handleStop). Until it
         // settles, a detail read would still show the stopped run open (its
@@ -2596,26 +2622,31 @@ export default function ChatView({
           await reconcileRuntimeState()
           continue
         }
+        const retiredRead = retireReads()
+        if (retiredRead) {
+          unanswered?.answer()
+          retiredRead.replacement = new Promise(resolve => {
+            unanswered = { options: retiredRead.options, answer: resolve }
+          })
+        }
         const locallyActive = (
-          sendingRef.current
-          || isStreamingRef.current
+          turnActiveNow()
           || localStartRequestRef.current?.chatId === String(chatId)
         ) && !externalClaimedRunRef.current
         if (!delta.started && !delta.finished) {
-          // Retire reads begun before this committed invalidation.
-          fetchGenRef.current += 1
-          invalidateSharedRuntimeRead(chatId)
           // Read fresh rather than joining a poll that predates the change.
           const runtime = await refreshRuntimeState()
-          // Idle lifecycle changes also add finished records to the transcript.
-          // Skip the detail page only when the runtime read proved the retained
-          // transcript current: every reconnect raises this signal per visible chat.
-          if (!runtime?.transcriptCurrent && !sendingRef.current && !isStreamingRef.current) {
-            await fetchMessages({ force: true, authoritative: true })
+          if (unanswered) {
+            await read(unanswered.options)
+          } else if (!runtime?.transcriptCurrent && !turnActiveNow()) {
+            // Idle lifecycle changes also add finished records to the transcript.
+            // Skip the detail page only when the runtime read proved the retained
+            // transcript current: every reconnect raises this signal per visible chat.
+            await read({ force: true, authoritative: true })
           } else if (runtime?.running && sharedQueueRef.current) {
             // A guest's own agent can write here while a reply is going on; this
             // read adds its row and leaves the reply being drawn alone.
-            await fetchMessages({ force: true })
+            await read({ force: true })
           }
           continue
         }
@@ -2627,27 +2658,38 @@ export default function ChatView({
           // transcript and retires the stale stream. The old non-authoritative
           // detail read deliberately preserved local activity, so the pane
           // could return with its shimmer and Stop control stuck on.
-          await reconcileRuntimeState()
+          const runtime = await reconcileRuntimeState()
+          // A stream refresh waits for this read to settle the stream too.
+          if (unanswered && (unanswered.options.onReconciled || !runtime?.transcriptCurrent)) {
+            await read(unanswered.options)
+          }
           continue
         }
 
         if (delta.started && !delta.finished) {
           externalClaimedRunRef.current = true
-          sendingRef.current = true
-          setSending(true)
-          setServerRunningState(true)
-        } else if (delta.finished) {
-          externalClaimedRunRef.current = false
-          sendingRef.current = false
-          setSending(false)
-          setServerRunningState(false)
+          setTurnRunning(true)
         }
 
-        const snapshot = await fetchMessages({
+        // A finished turn stays on screen until this read brings what it left
+        // (its reply, a question it closed), and ends with that in one commit.
+        const snapshot = await read({
+          ...unanswered?.options,
           force: true,
           authoritative: true,
         })
-        if (externalSignalRef.current.seq !== target.seq) continue
+        if (!isNewest()) {
+          // A plain refresh does not say how this turn began or ended, so it
+          // carries that along; a newer start or finish replaces it.
+          const newer = chatRunSignalDelta(target, externalSignalRef.current)
+          if (!newer.started && !newer.finished) processedExternalSignalRef.current = previous
+          continue
+        }
+        // No read could end it (a failed one, a detached window): the news does.
+        if (delta.finished && !snapshot?.running) {
+          externalClaimedRunRef.current = false
+          if (turnPhaseRef.current !== 'idle') setTurnRunning(false)
+        }
         // A detached window defers the detail read (no snapshot), but the
         // signal alone still settles a finish for the embedding app. Without
         // that read a finish cannot be told from a usage-limit pause, so it
@@ -2676,6 +2718,7 @@ export default function ChatView({
         }
       }
     } finally {
+      unanswered?.answer()
       externalReconcileInFlightRef.current = false
       if (signalPending()) queueMicrotask(reconcileExternalActivity)
     }
@@ -2722,11 +2765,11 @@ export default function ChatView({
     commitRuntimeSnapshot(transition)
     setCaughtUpChatId(activationIdentity)
     const running = !!saved.running
-    setServerRunningLocalState(running)
+    setTurnPhase(running ? 'running' : 'idle')
     setActiveAssistantMessageId(saved.activeAssistantMessageId)
     setRecoveryRunId(saved.recoveryRunId || null)
     setGoalPresentationLocalState(saved.goal)
-    setArmedWaits(saved.waits || [])
+    adoptWaits(saved)
     setServerHandoff(saved.handoff || null)
     setBackgroundHelpers(normalizeBackgroundHelpers(saved.background_helpers))
     // The saved copy may predate an answer this one saw saved, so its rows never
@@ -2737,12 +2780,7 @@ export default function ChatView({
     pendingQueue.hydrateFromTranscript(
       saved.pending_messages, saved.messages, saved.pending_revision,
     )
-    if (running) {
-      setSending(true)
-      return
-    }
-    setSending(false)
-    sendingRef.current = false
+    if (running) return
     // The turn this copy last showed ended while it was hidden. Its reply is in
     // the saved transcript now, so the live frame must not be drawn beside it. A
     // copy that keeps its own rows lacks that reply, so it keeps whatever frame
@@ -2768,7 +2806,7 @@ export default function ChatView({
       const cacheIsNewer = runtimeSnapshot(cached)?.revision > runtimeSnapshotRef.current?.revision
       updateChatRuntimeCache(queryClient, queryKey, {
         ...(!cacheIsNewer && {
-          running: sendingRef.current || isStreamingRef.current || serverRunningRef.current,
+          running: turnActiveNow(),
           activeAssistantMessageId: activeAssistantMessageIdRef.current,
         }),
         ...confirmedQueue(cached?.pending_revision),
@@ -2854,6 +2892,25 @@ export default function ChatView({
   useEffect(() => {
     if (hidden && listeningRef.current) stopVoiceRef.current?.()
   }, [hidden, listeningRef])
+
+  // Another reply is about to take over from the live one on screen, whose end
+  // this tab missed. Its words move into the transcript first, in the same
+  // commit, and stay until a read brings the saved reply.
+  function keepLiveReply(nextId) {
+    const painted = paintedLiveReplyRef.current
+    if (!painted || painted.id === nextId || painted.id !== latestAssistantMessageIdRef.current) return
+    paintedLiveReplyRef.current = null
+    const items = latestItemsRef.current
+    // A window of older history has no place for it.
+    if (hasUnloadedNewerRef.current || !streamItemsHaveRenderableContent(items)) return
+    const kept = keepPaintedReply(messagesRef.current, { items, assistantMessageId: painted.id })
+    if (kept === messagesRef.current) return
+    commitMessages(kept)
+    finishedReplyHandoffRef.current = beginKeptReplyHandoff(
+      painted.id, nextId, kept, runtimeSnapshotRef.current?.runId,
+    ) || finishedReplyHandoffRef.current
+  }
+  keepLiveReplyRef.current = keepLiveReply
 
   // Snapshot stream into a permanent message. Idempotent — both
   // handleStop and onStreamEnd may call this.
@@ -2968,7 +3025,7 @@ export default function ChatView({
 
     // Wipe the live streamItems now that they live in `messages`. The
     // conditional live `<li>` (rendered at the bottom of the list
-    // when `sending && streamItems.length > 0`) would otherwise
+    // when `turnActive && streamItems.length > 0`) would otherwise
     // double-render the just-promoted assistant message during the
     // ~150ms gap between this promote and the next reconnect that
     // would otherwise clear streamItems — the user sees a duplicate
@@ -3193,14 +3250,14 @@ export default function ChatView({
         running,
         pendingQuestionId: runtime.pending_question_id,
       })
-      setServerRunningLocalState(running)
+      setTurnPhase(running ? 'running' : 'idle')
       setActiveAssistantMessageId(
         runtime.active_assistant_message_id || null,
       )
       setGoalPresentationLocalState(goalPresentationFromRuntime(runtime))
       hadMessagesRef.current = visibleMessages.length > 0
       if (applyOwnerProjection(runtime)) setLiveQuestionId(runtime.pending_question_id || null)
-      setArmedWaits(Array.isArray(runtime.waits) ? runtime.waits : [])
+      adoptWaits(runtime)
       setServerHandoff(runtime.handoff || null)
       setBackgroundHelpers(normalizeBackgroundHelpers(runtime.background_helpers))
       setBridgeMountInputs({
@@ -3233,13 +3290,10 @@ export default function ChatView({
         pendingQuestionId: runtime.pending_question_id,
       })
       if (running) {
-        setSending(true)
         if (attachesToStream) {
           connectToStream(false)
         }
       } else {
-        setSending(false)
-        sendingRef.current = false
         // A settled activation retires the Shell streaming marker this view
         // (or a previous mount) published for a run whose finish event was
         // missed. The list must never stay purple behind settled runtime.
@@ -3374,6 +3428,7 @@ export default function ChatView({
           owner_requests_version: runtime.owner_requests_version,
           owner_requests_hidden: Boolean(runtime.pending_question_id),
           waits: runtime.waits || [],
+          turn_results: runtime.turn_results || null,
           background_helpers: normalizeBackgroundHelpers(
             runtime.background_helpers,
           ),
@@ -4115,14 +4170,13 @@ export default function ChatView({
     if (Array.isArray(consumed)) {
       pendingQueue.promoteManyByCid(consumed, { revision: result.message._pending_revision })
     }
+    keepLiveReplyRef.current(null)
     const rows = startedMessagesFromResponse(result) || (fallbackRow ? [fallbackRow] : null)
     if (rows) commitMessages(prev => appendMessageBatch(prev, rows))
     onMessageStartRef.current?.()
     promotedRef.current = false
     setBuildPhases(railAtRunStart())
-    setSending(true)
-    sendingRef.current = true
-    setServerRunningState(true)
+    setTurnRunning(true)
     forgetSendIntent({ cidList: consumed })
     bridgeHook.markBridged()
   }
@@ -4204,9 +4258,8 @@ export default function ChatView({
     const deliveryDeferred = stagesFiles || !getDeliveryReadySnapshot() || queuesBehindLocalAnswer
     const queuesBehindActiveTurn = !!(
       deliveryDeferred
-      || sendingRef.current
-      || isStreamingRef.current
-      || serverRunningRef.current
+      || turnActiveNow()
+      || sendSilentInFlightRef.current
       || pendingQueue.pendingMessagesRef.current.length > 0
       || waitsForLimitResetRef.current
     )
@@ -4316,12 +4369,8 @@ export default function ChatView({
     // The backend still owns the durable reserve until provider acknowledgement,
     // but provider latency can no longer make owner-authored text disappear.
     //
-    // Read from refs (not React state) so doSend stays closure-safe.
-    // A send right after Stop runs AFTER setSending(false) — the
-    // captured `sending` state would still
-    // be `true` in this render's closure, sending the message to the
-    // queue path instead of the fresh-send path. Refs reflect the
-    // latest commit and dodge that.
+    // `turnActiveNow` rather than this render's `turnActive`, so doSend stays
+    // closure-safe: a send right after Stop must not take this path.
     if (queuesBehindActiveTurn) {
       const queuedMsg = { role: 'user', content: text, ts: Date.now(), cid, queued: true, ...authorMark(viewer) }
       if (attachments.length > 0 || stagesFiles) {
@@ -4395,9 +4444,7 @@ export default function ChatView({
           }
           const continues = result.running === true
           if (!continues) {
-            setSending(false)
-            sendingRef.current = false
-            setServerRunningState(false)
+            setTurnRunning(false)
             onStreamEndRef.current?.({ continues: false })
           }
           fetchMessages({ force: true, authoritative: true })
@@ -4569,9 +4616,10 @@ export default function ChatView({
 
     const userMsg = { role: 'user', content: text, ts: Date.now(), cid, optimistic: true, ...authorMark(viewer) }
     if (attachments.length > 0) userMsg.attachments = attachments
+    keepLiveReplyRef.current(null)
     commitMessages(prev => [...prev, userMsg])
     clearComposerForSend()
-    setSending(true)
+    setTurnPhase('claimed')
     // Pin per the R2 send rule via the funnel: it arms the reservation spacer
     // on every send and, when not pinning, retires any stale PIN to the
     // reader's anchor so their viewport stays fixed. The row carries its final
@@ -4623,9 +4671,7 @@ export default function ChatView({
           forgetSendIntent({ cid })
           void fetchMessages({ force: true, authoritative: true })
         }
-        setSending(false)
-        sendingRef.current = false
-        setServerRunningState(false)
+        setTurnRunning(false)
         releaseComposerFilesAfterAccepted()
         clearComposerFailedAttempt()
         return true
@@ -4647,9 +4693,7 @@ export default function ChatView({
           ))
         }
         const continues = result.running === true
-        setSending(continues)
-        sendingRef.current = continues
-        setServerRunningState(continues)
+        setTurnRunning(continues)
         if (!continues) onStreamEndRef.current?.({ continues: false })
         fetchMessages({ force: true, authoritative: true })
         return 'duplicate'
@@ -4698,8 +4742,7 @@ export default function ChatView({
           event: 'send:not-started-hold',
         })
         const continues = result.running === true
-        setSending(false)
-        setServerRunningState(continues)
+        setTurnRunning(continues)
         if (!continues) onStreamEndRef.current?.({ continues: false })
         return true
       }
@@ -4717,9 +4760,7 @@ export default function ChatView({
     } catch (err) {
       const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
       if (!pendingQuestionBlocked) {
-        setSending(false)
-        sendingRef.current = false
-        setServerRunningState(false)
+        setTurnRunning(false)
       }
       const keepQueued = shouldKeepQueuedAfterSendFailure(err)
       let failedAttempt = null
@@ -4773,8 +4814,7 @@ export default function ChatView({
         localStartRequestRef.current = null
       }
     }
-    // doSend doesn't need `sending` / `isStreaming` in deps anymore —
-    // the guard reads sendingRef/isStreamingRef, and refs are stable.
+    // doSend needs no turn state in its deps: `turnActiveNow` reads refs.
     // Same for the prop callbacks (onMessageStart, onFirstMessage,
     // stopVoice): doSend reads them via the ref mirrors declared near
     // the top of the component, so they don't need to be in deps and
@@ -4887,8 +4927,8 @@ export default function ChatView({
     }
     // Synchronous re-entrancy guard: flip BEFORE any other logic so a
     // second concurrent call (fast double-tap) bails immediately. This
-    // is separate from sendingRef because answer submissions are
-    // deliberately allowed while sendingRef is true (the runner is
+    // is separate from the turn's own state because answer submissions are
+    // deliberately allowed while a turn is active (the runner is
     // parked waiting for the answer), but we still need to prevent the
     // same answer from being submitted twice concurrently.
     if (sendSilentInFlightRef.current) {
@@ -4903,13 +4943,10 @@ export default function ChatView({
     }
     // Answer submissions (resolvedAnswers truthy) are allowed mid-turn:
     // the runner is paused on the AskUserQuestion future and is waiting
-    // for exactly this POST. BOTH gates must relax — `sending` is set
-    // by the originating user prompt and stays true through the whole
-    // turn, `isStreaming` is true while the SSE stream is open. Without
-    // both relaxations, Submit on a question card silently no-ops even
-    // though the agent is parked indefinitely for the answer. QuestionCard's
+    // for exactly this POST. Without this relaxation, Submit on a question
+    // card silently no-ops even though the agent is parked indefinitely for the answer. QuestionCard's
     // own `submitted` state guards against double-clicks on the same card.
-    if ((sendingRef.current || isStreamingRef.current) && !resolvedAnswers) {
+    if (turnActiveNow() && !resolvedAnswers) {
       sendSilentInFlightRef.current = false
       cancelPreparedQuestion()
       return false
@@ -4940,9 +4977,7 @@ export default function ChatView({
     // parked/durable question that premature parent transition swaps the
     // history row into the active-assistant surface, remounting QuestionCard
     // while it awaits the request and discarding its local retry error.
-    const wasSending = sendingRef.current
-    const wasServerRunning = serverRunningRef.current
-    sendingRef.current = true
+    const phaseBefore = turnPhaseRef.current
     if (!questionSubmissionContext?.closeOnlySelection) promotedRef.current = false
     // Keep the answer's cid and hidden row available to the failure path. A
     // restart can lose the POST acknowledgement after the outbox write; that
@@ -4967,9 +5002,7 @@ export default function ChatView({
       })
       if (response?.status === 'locally_queued' || response?.status === 'locally_settled') {
         if (response.status === 'locally_settled') void fetchMessages({ force: true, authoritative: true })
-        sendingRef.current = wasSending
-        setSending(wasSending)
-        setServerRunningState(wasServerRunning)
+        setTurnPhase(phaseBefore)
         dispatchQuestionFollowHandoff({ type: 'cancelled', submission: questionSubmission })
         return response
       }
@@ -4982,13 +5015,10 @@ export default function ChatView({
         // Settling a card does not start a turn or invalidate its current row.
         // The publisher may still be finishing; use the server's real verdict
         // without inventing a continuation or attaching a stream for the answer.
-        sendingRef.current = response.running === true
-        setSending(response.running === true)
-        setServerRunningState(response.running === true)
+        setTurnRunning(response.running === true)
       } else {
         onMessageStartRef.current?.()
-        setSending(true)
-        setServerRunningState(true)
+        setTurnRunning(true)
       }
       // The 202 means the answer write committed. Settle the durable and live
       // card sources only now; an optimistic pre-request answer made transient
@@ -5056,9 +5086,7 @@ export default function ChatView({
       if (keepQueued) {
         // The outbox projects this answer on its own card, not as an accepted
         // answer or a visible user row. Restore the interrupted turn exactly.
-        sendingRef.current = wasSending
-        setSending(wasSending)
-        setServerRunningState(wasServerRunning)
+        setTurnPhase(phaseBefore)
         dispatchQuestionFollowHandoff({ type: 'cancelled', submission: questionSubmission })
         return { status: 'locally_queued', cid: silentCid }
       }
@@ -5072,9 +5100,7 @@ export default function ChatView({
         type: 'cancelled',
         submission: questionSubmission,
       })
-      sendingRef.current = wasSending
-      setSending(wasSending)
-      setServerRunningState(wasServerRunning)
+      setTurnPhase(phaseBefore)
       requestModelRecovery(err)
       if (isQuestionStateChangedError(err)) {
         // The backend refused this answer because the durable transcript no
@@ -5153,7 +5179,7 @@ export default function ChatView({
       dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
     }
     const streamedAtPress = isStreamingRef.current
-    if (record) setOwnerSending({ row: record, opens: !(sendingRef.current || isStreamingRef.current || serverRunningRef.current) })
+    if (record) setOwnerSending({ row: record, opens: !turnActiveNow() })
     let data
     try {
       data = await jsonOrThrow(await api.chats.ownerAnswers(chatId, body), 'Answers failed')
@@ -5198,6 +5224,7 @@ export default function ChatView({
     // A waiting answer joins the transcript when its own turn starts; until
     // then it is in the queue, as the next read lists it. A slow response can
     // come after that turn started: its row is in the transcript already.
+    if (data.status === 'started') keepLiveReplyRef.current(null)
     if (data.status === 'queued') {
       for (const row of rows) {
         if (!messagesRef.current.some(message => message.cid === row.cid)) pendingQueue.add({ ...row, queued: true, serverTs: true })
@@ -5205,9 +5232,7 @@ export default function ChatView({
     } else if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
     if (data.status === 'started') {
       onMessageStartRef.current?.()
-      sendingRef.current = true
-      setSending(true)
-      setServerRunningState(true)
+      setTurnRunning(true)
       // The turn's own start signal can come before this response. No turn ran
       // when the answers were saved, so words streamed since the press are its
       // reply: attaching again would take them away until they are replayed.
@@ -5221,7 +5246,7 @@ export default function ChatView({
     }
     onOwnerActivityRef.current?.()
     return data
-  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setServerRunningState, endEntryHoldForSubmit, forgetAnswerPlace, pendingQueue.add,
+  }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setTurnRunning, endEntryHoldForSubmit, forgetAnswerPlace, pendingQueue.add,
     hasUnloadedNewerRef, installLatestBeforeSend, isStreamingRef, latestItemsRef, handleQuestionResponseStart])
 
   // What the owner typed or attached for a request closed under them (by
@@ -5398,16 +5423,15 @@ export default function ChatView({
   }, [chatId, setGoalState])
 
   const acceptResume = useCallback((result) => {
+    keepLiveReplyRef.current(null)
     const rows = startedMessagesFromResponse(result)
     if (rows) commitMessages(previous => appendMessageBatch(previous, rows))
     if (result?.status === 'started' || result?.running === true) {
       promotedRef.current = false
-      setSending(true)
-      sendingRef.current = true
-      setServerRunningState(true)
+      setTurnRunning(true)
       onMessageStartRef.current?.()
     }
-  }, [commitMessages, setServerRunningState])
+  }, [commitMessages, setTurnRunning])
   const refreshResume = useCallback(() => {
     void fetchMessages({ force: true, authoritative: true })
   }, [fetchMessages])
@@ -5415,7 +5439,8 @@ export default function ChatView({
   // runtime truth: Resume (transcript and Goal rail) waits for activation.
   const resumeBlocked = useCallback(() => (
     !activationSettledRef.current
-    || isProviderSwitchBlocking(chatId) || sendingRef.current || serverRunningRef.current
+    || isProviderSwitchBlocking(chatId) || turnActiveNow()
+    || sendSilentInFlightRef.current
   ), [chatId])
   const helperDelegationId = chatInfo?.helper_delegation_id || null
   const helperParentChatId = chatInfo?.helper_parent_chat_id || null
@@ -5760,10 +5785,10 @@ export default function ChatView({
       if (!stoppedCleanly) return
       dispatchQuestionFollowHandoff({ type: 'cancelled' })
       dispatchOwnerAnswerFollowHandoff({ type: 'cancelled' })
+      retireReads()
       disconnect({ clearStreaming: true })
       promoteStreamToMessages()
-      setSending(false)
-      setServerRunningLocalState(false)
+      setTurnPhase('idle')
       // Stop ended the run, whoever started it. Its end signal, if it came
       // while the Stop ran, was left to this (reconcileExternalActivity).
       externalClaimedRunRef.current = false
@@ -5787,9 +5812,6 @@ export default function ChatView({
         },
       )
       setSendFailure(null)
-      // Sync sendingRef now: an empty Send right after Stop reads it before
-      // the next render mirrors the state.
-      sendingRef.current = false
       onStreamEnd?.({ continues: false })
       stopConfirmed = true
     } finally {
@@ -5824,7 +5846,7 @@ export default function ChatView({
       if (activationFailed) retryActivation()
       return
     }
-    if (sendQueueInFlightRef.current || sendingRef.current || isStreamingRef.current
+    if (sendQueueInFlightRef.current || turnActiveNow() || sendSilentInFlightRef.current
       || isProviderSwitchBlocking(chatId)) return
     sendQueueInFlightRef.current = true
     setSendFailure(null)
@@ -6111,7 +6133,7 @@ export default function ChatView({
   // left. Returning freezes hold; only a later manual bottom gesture can
   // re-enter FOLLOW_BOTTOM. No-op when the turn isn't active or the tab is hidden.
   // (The fast-forward identity/readiness gates are computed separately below.)
-  const turnActive = sending || isStreaming || serverRunning
+  const turnActive = turnPhase !== 'idle' || isStreaming
 
   // A new turn/reply retires the previous glance before paint, including a
   // silent Resume whose new assistant row has not reached the transcript yet.
@@ -6428,17 +6450,7 @@ export default function ChatView({
     () => (streamItemQuestionKeyList == null ? null : new Set(JSON.parse(streamItemQuestionKeyList))),
     [streamItemQuestionKeyList],
   )
-  // A safe cached window can prepare while its freshness check runs. History
-  // and progressive preparation remain hidden; `cached` is granted only after
-  // the saved-coordinate coverage check above. A coordinate-validated cached
-  // frame, idle or mid-reply, presents immediately at the reader's position;
-  // the activation verdict and stream catch-up reconcile beneath it into the
-  // same active assistant row. Sending stays blocked until activation settles.
-  const transcriptPaintable = (
-    initialEntryPhase === 'cached'
-    || initialEntryPhase === 'stream-catchup'
-    || initialEntryPhase === 'ready'
-  ) && revealed
+  // Sending stays blocked until activation settles.
   const { showEmpty, showLoadError, displayReady } = chatEntryFrame({
     messageCount: messages.length,
     loading,
@@ -6715,10 +6727,10 @@ export default function ChatView({
   // nudge + SR status can name the recovery. A pause is terminal (the turn has
   // ended), so it only ever lives in `messages`, never in a live stream item.
   const recoveryMessages = useMemo(() => supersedeResumedPauseBlocks(messages, {
-    running: serverRunning && !hasPendingQuestion,
+    running: turnPhase === 'running' && !hasPendingQuestion,
     activeAssistantMessageId,
     streamAssistantMessageId,
-  }), [messages, serverRunning, hasPendingQuestion, activeAssistantMessageId, streamAssistantMessageId])
+  }), [messages, turnPhase, hasPendingQuestion, activeAssistantMessageId, streamAssistantMessageId])
   const pendingResumeBlock = hasUnloadedNewer ? null : tailResumableBlock(recoveryMessages)
   const resourcePause = isResourcePause(pendingResumeBlock)
     ? pendingResumeBlock
@@ -6857,7 +6869,11 @@ export default function ChatView({
   // ends the open questions step aside, unless the owner is answering, and no
   // way down to them is offered.
   const ownerHeld = useOwnerRequestsHeld(chatId)
-  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause)
+  // A restart that will not continue by itself starts nothing before the owner's
+  // Resume or next message; after a crash, also marked manual, the server may
+  // start a turn sooner, and the questions step aside then.
+  const restartNeedsResume = pendingResumeBlock?.pause?.kind === 'restart' && !!pendingResumeBlock.pause.manual
+  const queuePaused = !!(pendingLimitPark || resourcePause || modelCapacityPause || restartNeedsResume)
   const turnUnderway = ownerSending != null
     || turnRunsOrWaits({ turnActive, pendingMessages: pendingQueue.pendingMessages, queuePaused })
   const ownerBlockAside = useOwnerBlockAside({
@@ -6927,6 +6943,8 @@ export default function ChatView({
   }, [showActiveAssistantSurface, sealedSteerAssistant, activeSteerContinuationIndex, useDbActivePayload, activeMirrorMsg,
     hasLiveAssistantPayload, streamAssistantMessageId, activeAssistantMessageId, streamItems, activeAssistantIsStreaming])
   useLayoutEffect(() => {
+    paintedLiveReplyRef.current = activeAssistantIsStreaming && streamAssistantMessageId
+      ? { id: streamAssistantMessageId } : null
     if (showActiveAssistantSurface && activeSourceId) assistantDisplayKeys.set(activeSourceId, streamingDataKey)
     if (!turnActive) {
       activeAssistantDataKeyRef.current = null
@@ -6947,7 +6965,7 @@ export default function ChatView({
             || `${activeMirrorMsg.role}-${activeMirrorMsg.ts ?? activeMirrorMsgIdx}`)
         : null,
     }
-  }, [turnActive, showActiveAssistantSurface, streamingDataKey, activeMirrorMsg, activeMirrorMsgIdx, activeSourceId, assistantDisplayKeys])
+  }, [turnActive, showActiveAssistantSurface, activeAssistantIsStreaming, streamAssistantMessageId, streamingDataKey, activeMirrorMsg, activeMirrorMsgIdx, activeSourceId, assistantDisplayKeys])
 
   // Polite aria-live status: announced once per state transition, not per
   // token. Visually hidden via the sr-only utility in ChatView.css.
@@ -7135,8 +7153,8 @@ export default function ChatView({
   )
   const savedCount = savedMessages.length
   const displayedMessages = useMemo(
-    () => (recordedMessages.length > savedCount ? recordedMessages.slice(0, savedCount) : recordedMessages),
-    [recordedMessages, savedCount],
+    () => withTurnResults(recordedMessages.length > savedCount ? recordedMessages.slice(0, savedCount) : recordedMessages, turnResults),
+    [recordedMessages, savedCount, turnResults],
   )
   const settledCount = savedCount + unlisted.opening.length
   const openingRecords = recordedMessages.slice(savedCount, settledCount)
@@ -7159,6 +7177,7 @@ export default function ChatView({
     // never sent them.
     !hidden && !provisionalNewChat && !guestViewer,
     streamItems,
+    tailTurnActive ? activeSourceId || null : null,
   )
   // Replies read only these two; the rest of the timeline must not redraw them.
   const peerRecords = useMemo(
@@ -7168,11 +7187,11 @@ export default function ChatView({
   const committedReplyGroupsRef = useRef(null)
   const replyGroups = useMemo(() => assistantReplyGroups(
     showActiveAssistantSurface && activeMirrorMsgIdx < 0
-      ? [...peerTimeline.messages, { role: 'assistant', id: streamAssistantMessageId || activeAssistantMessageId || streamingDataKey, blocks: [] }]
+      ? withTurnResults([...peerTimeline.messages, { role: 'assistant', id: streamAssistantMessageId || activeAssistantMessageId || streamingDataKey, blocks: [] }], turnResults)
       : peerTimeline.messages,
-    { offset, slots: peerTimeline.slots, activeIndex: showActiveAssistantSurface ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1, activeKey: streamingDataKey, displayKeys: assistantDisplayKeys,
+    { offset, activeIndex: showActiveAssistantSurface ? (activeMirrorMsgIdx >= 0 ? activeMirrorMsgIdx : messages.length) : -1, activeKey: streamingDataKey, displayKeys: assistantDisplayKeys,
       previousGroups: committedReplyGroupsRef.current },
-  ), [peerTimeline.messages, peerTimeline.slots, offset, showActiveAssistantSurface, activeMirrorMsgIdx, streamingDataKey, streamAssistantMessageId, activeAssistantMessageId, messages.length, assistantDisplayKeys])
+  ), [peerTimeline.messages, offset, showActiveAssistantSurface, activeMirrorMsgIdx, streamingDataKey, streamAssistantMessageId, activeAssistantMessageId, messages.length, assistantDisplayKeys, turnResults])
   useLayoutEffect(() => {
     committedReplyGroupsRef.current = replyGroups
   }, [replyGroups])
@@ -7277,7 +7296,7 @@ export default function ChatView({
       footers,
       context: {
         startRows: stretchStartRows, messages: peerTimeline.messages, offset,
-        slots: peerTimeline.slots, positions: peerTimeline.positions,
+        positions: peerTimeline.positions,
         displayKeys: assistantDisplayKeys, liveQuestionId: answerableQuestionId,
       },
     }
@@ -7663,29 +7682,27 @@ export default function ChatView({
               its turn, then saved) stays the same node. */}
           {[
           ...displayedMessages.flatMap((msg, i) => [...(() => {
-            // Every row's output starts with its peer slot, so the branch
-            // divider rides there, before the first row after the copied history.
-            const peerRows = [
+            // The branch divider goes before the first row after the copied history.
+            const dividers = [
               offset + i === branchOriginIndex ? branchOriginRow : null,
               offset + i === agentUnseenCount ? agentStartsRow : null,
-              <PeerTimelineRows key={`peer-slot-${msg.cid || msg.id || msg.ts || i}`} notes={peerTimeline.slots.get(i)} chatId={chatId} onInternalNav={internalNav} />,
             ]
             const replyGroup = replyGroups.get(i)
             if (replyGroup) return i === replyGroup.start
-              ? [...peerRows, renderAssistantReply(replyGroup)] : []
+              ? [...dividers, renderAssistantReply(replyGroup)] : []
             const projectedMsg = peerTimeline.messages[i] || msg
             if (projectedMsg.hidden) {
               // A hidden request continuation draws its answered block. A
               // closure without answers draws nothing.
-              if (isMessageApproval(projectedMsg)) return [...peerRows, (
+              if (isMessageApproval(projectedMsg)) return [...dividers, (
                 <MessageApprovalRecord key={`owner-approval-${msg.cid || msg.id || msg.ts || i}`} chatId={chatId}
                   rowKey={messageKey(msg, offset + i)} answers={projectedMsg.owner_answers} />
               )]
               return isAnswerRecord(projectedMsg) && projectedMsg.owner_answers?.length
-                ? [...peerRows, answerRecordRow(projectedMsg, i)] : [...peerRows]
+                ? [...dividers, answerRecordRow(projectedMsg, i)] : [...dividers]
             }
             const ownerBatch = ownerMessageBatch(displayedMessages, i)
-            if (ownerBatch && !ownerBatch.first) return [...peerRows]
+            if (ownerBatch && !ownerBatch.first) return [...dividers]
             const renderedMsg = ownerBatch
               ? combineOwnerMessagesForDisplay(
                   peerTimeline.messages.slice(ownerBatch.start, ownerBatch.end + 1),
@@ -7713,7 +7730,7 @@ export default function ChatView({
               || ((people.several || viewer?.role === 'guest') && ownerUserMessage)
               ? messageAuthorship(renderedMsg, viewer, people.ownerHandle || viewer?.ownerHandle || '')
               : null
-            return [...peerRows, (
+            return [...dividers, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
               className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}${authorship?.handle ? ' chat__msg--pictured' : ''}`}
@@ -7772,8 +7789,6 @@ export default function ChatView({
               {!ownerTailShows && <MessageMetaRow side="start" visible={false} />}
             </li>
           ),
-
-          <PeerTimelineRows key="peer-slot-tail" notes={peerTimeline.slots.get(displayedMessages.length)} chatId={chatId} onInternalNav={internalNav} />,
 
           /* Steering is accepted locally before the provider control channel
              acknowledges it. Keep the durable rows out of the actionable

@@ -2778,24 +2778,24 @@ test('a same-chat mode capture describes the line at the incoming view top', () 
 })
 
 test('a same-chat mode capture hands over only rows the server can reopen', () => {
-  const peer = {
-    offsetTop: 1000, offsetHeight: 400, dataset: { key: 'peer-1' },
-    matches: selector => selector.includes('.chat__msg--peer'),
+  const aside = {
+    offsetTop: 1000, offsetHeight: 400, dataset: { key: 'aside-1' },
+    matches: selector => selector.includes('.owner-requests-row'),
   }
   const scrollEl = {
     scrollTop: 1060, scrollHeight: 2280, clientHeight: 800, dataset: {},
     querySelector: selector => (selector === '.spacer-dynamic' ? { offsetHeight: 0 } : null),
-    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? [peer] : []),
+    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? [aside] : []),
   }
-  assert.equal(captureChatModePosition(scrollEl, 34), null, 'a peer line alone has no server address')
+  assert.equal(captureChatModePosition(scrollEl, 34), null, 'an aside line alone has no server address')
   const before = { offsetTop: 900, offsetHeight: 100, dataset: { key: 'm-0' }, matches: () => false }
   const after = { offsetTop: 1400, offsetHeight: 300, dataset: { key: 'm-2' }, matches: () => false }
-  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [before, peer, after] : [])
+  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [before, aside, after] : [])
   assert.deepEqual(captureChatModePosition(scrollEl, 34), { kind: 'ANCHOR_AT', key: 'm-0', offset: -194 },
-    'a peer line hands over the nearest reopenable row at its own distance from the top')
-  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [peer] : [])
-  peer.matches = () => false
-  assert.equal(captureChatModePosition(scrollEl, 34).key, 'peer-1')
+    'an aside line hands over the nearest reopenable row at its own distance from the top')
+  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [aside] : [])
+  aside.matches = () => false
+  assert.equal(captureChatModePosition(scrollEl, 34).key, 'aside-1')
   scrollEl.dataset.scrollMode = 'INITIAL'
   assert.equal(captureChatModePosition(scrollEl, 34), null, 'a view still entering keeps its saved position')
 })
