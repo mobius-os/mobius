@@ -249,11 +249,11 @@ function _entryNeighbours(scrollEl, row, entry, scrollTop, measurement) {
 }
 
 
-/** The one element drawing a request's entry: in the open block, or in the
- * record of its answer once sent. */
+/** A typed reply may leave the request open. Its current entry is last:
+ * the open block, or the latest answer when the block has stepped aside. */
 function _requestEntryEl(scrollEl, targetKey) {
   return [...(scrollEl?.querySelectorAll?.('[data-scroll-anchor-key]') || [])]
-    .find(node => node.dataset.scrollAnchorKey === targetKey) || null
+    .findLast(node => node.dataset.scrollAnchorKey === targetKey) || null
 }
 
 

@@ -10,7 +10,7 @@ import { useOwnerRequestsHeld } from './ownerRequestsStore.js'
 import useOwnerBlockAside from './useOwnerBlockAside.js'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
-  isAnswerRecord, isMessageApproval, savedAnswerRecords, unlistedAnswerRecords, joinsTurnBefore, ownerBlockDraws, recordedSettlements, ownerRequestsOf, heldPresses, withPressesInRecords, replyHostAt,
+  isAnswerRecord, isMessageApproval, savedAnswerRecords, unlistedAnswerRecords, joinsTurnBefore, ownerBlockDraws, approvalHistory, recordedSettlements, ownerRequestsOf, heldPresses, withPressesInRecords, replyHostAt,
   restartPressOutcome, answersSavedAs, noteLostAnswers,
 } from './ownerRequests.js'
 import {
@@ -7217,6 +7217,7 @@ export default function ChatView({
     : null
   // Answers, Restart presses and secure inputs the records drawn here show;
   // they leave the block.
+  const checklistHistory = useMemo(() => approvalHistory(recordedMessages), [recordedMessages])
   const ownerRecordedSettlements = recordedSettlements(recordedMessages.map((msg, i) => peerTimeline.messages[i] || msg))
   // The open block ends the conversation: while it draws something (nothing
   // open once it stepped aside for a turn), only the current answer's footer line follows it. An
@@ -7426,6 +7427,7 @@ export default function ChatView({
       attachClosedAtOnce={ownerAnswerFiles.closedAtOnce}
       rowNodeRef={ownerRequestRef}
       recorded={ownerRecordedSettlements}
+      listed={checklistHistory.listed}
       viewer={viewer}
     />
   )
@@ -7493,7 +7495,7 @@ export default function ChatView({
   // An answered block, drawn the same while its answers wait and once saved.
   const answerRecordRow = (msg, i) => (
     <li key={`owner-answers-${msg.cid || msg.id || msg.ts || i}`} className="chat__msg chat__msg--assistant owner-requests-record" data-key={messageKey(msg, offset + i)}>
-      <AnsweredBlock answers={msg.owner_answers}
+      <AnsweredBlock answers={msg.owner_answers} listedId={checklistHistory.byRecord.get(i)}
         sending={!!msg.sending} attachments={msg.attachments} chatId={chatId} onInternalNav={internalNav} viewer={viewer} />
     </li>
   )

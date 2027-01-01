@@ -108,20 +108,38 @@ export function linkedPrompt({ prompt = '', links = [] }) {
   return { prompt: text, links: left }
 }
 
+const inChecklist = request => Boolean(approvingOption(request)) && !isSetCard(request)
+
+/** A lone approval keeps its checklist shape from the first time it was
+ * listed beside another approval. Never shrink an earlier typed reply to
+ * that same request: each record sees only its own and earlier checklists. */
+export function approvalHistory(records) {
+  const listed = new Set()
+  const byRecord = new Map()
+  for (const [index, msg] of records.entries()) {
+    if (!isAnswerRecord(msg)) continue
+    const answered = (msg.owner_answers || []).map(item => item?.asked).filter(inChecklist)
+    const asked = new Set([...answered, ...(msg.owner_unanswered || []).filter(inChecklist)].map(request => String(request.id)))
+    if (asked.size > 1) for (const id of asked) listed.add(id)
+    if (answered.length === 1 && listed.has(String(answered[0].id))) byRecord.set(index, String(answered[0].id))
+  }
+  return { listed: [...listed], byRecord }
+}
+
 /** The entries drawn together as the approvals checklist: every approval a
  * tick can answer, once there are at least two. One alone is an ordinary
- * entry. */
-export function approvalChecklist(entries) {
-  const list = entries.filter(entry => approvingOption(entry.request) && !isSetCard(entry.request))
-  return list.length > 1 ? list : []
+ * entry, unless it was a row before (`listed`, approvalHistory). */
+export function approvalChecklist(entries, listed = NONE_LISTED) {
+  const list = entries.filter(entry => inChecklist(entry.request))
+  return list.length > 1 ? list : list.filter(entry => listed.includes(entry.id))
 }
+const NONE_LISTED = []
 
 /** What the entry's picks stand for now: none that were made for an older
  * wording or that the server refused. */
 const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANGED ? [] : entry.answer?.selected || [])
 
-/** Whether a request is a set card (PullSetCard): its own rows and buttons,
- * never in the checklist or the shared Submit. */
+/** A PR set has its own rows; Select all never grants its ongoing permissions. */
 export const isSetCard = request => Boolean(request?.pull_set)
 
 // Whether the owner has unticked a row of a set card: its answer begun.
@@ -217,7 +235,7 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, viewer = OW
   const holds = held => holdsEntry(held, recorded)
   const recordedSend = id => recordedOnItsWay(local.held[id], recorded)
   const shown = new Set()
-  const entries = open.filter(request => !recordedSend(request.id)).map(request => {
+  const visible = open.filter(request => !recordedSend(request.id)).map(request => {
     const held = local.held[request.id]
     // A request asked again after this tab settled it shows as asked now.
     if (holds(held) && !(request.revision > held.request.revision)) {
@@ -237,14 +255,21 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, viewer = OW
     entry.replyAside = entry.state !== UPDATED && replySetAside(request, entry.answer)
     return entry
   })
+  // Keep the optional restart below the other decisions. Restore in-flight
+  // answers among those decisions first, even if the list has shrunk.
+  const entries = visible.filter(entry => entry.request.kind !== 'restart')
+  const restarts = visible.filter(entry => entry.request.kind === 'restart')
   const away = Object.values(local.held)
     .filter(held => holds(held) && !shown.has(held.request.id) && !open.some(request => request.id === held.request.id))
     .sort((a, b) => a.index - b.index)
   for (const held of away) {
-    entries.splice(Math.min(held.index, entries.length), 0, {
+    const entry = {
       id: held.request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus,
-    })
+    }
+    if (held.request.kind === 'restart') restarts.push(entry)
+    else entries.splice(held.index, 0, entry)
   }
+  entries.push(...restarts)
   // The checklist's approvals stand together, where the first of them was asked.
   const checklist = approvalChecklist(entries)
   if (checklist.length) {
@@ -253,8 +278,13 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, viewer = OW
     entries.splice(0, entries.length, ...rest.slice(0, at), ...checklist, ...rest.slice(at))
   }
   entries.forEach((entry, index) => { entry.index = index })
-  const answerable = entries.filter(entry => entry.request.kind !== 'secret' && !isSetCard(entry.request)
-    && ANSWERABLE.has(entry.state))
+  // Row ticks choose scope, not consent. Only an explicit Include beside
+  // another approval makes the set an answer in the shared submission.
+  const mixed = entries.some(entry => entry.request.kind === 'approval' && !isSetCard(entry.request) && isEditable(entry.state))
+  const sets = entries.filter(entry => isSetCard(entry.request))
+  for (const entry of sets) entry.sharedSet = mixed
+  const answerable = entries.filter(entry => entry.request.kind !== 'secret' && isEditable(entry.state)
+    && (!isSetCard(entry.request) || (entry.sharedSet && isApproved(entry))))
   const drafted = answerable.filter(entry => entry.state === DRAFTED)
   const count = drafted.length
   const total = answerable.length
@@ -266,14 +296,19 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, viewer = OW
   let label = count > 0 && count < total ? `Submit ${count} of ${total} answers` : 'Submit'
   // Only approvals ticked: the button says what it grants.
   const tickable = checklist.filter(entry => isEditable(entry.state))
-  if (count > 0 && tickable.length > 1 && drafted.every(isApproved)) {
+  if (count > 0 && mixed && sets.length && drafted.every(isApproved)) {
+    const included = drafted.filter(entry => isSetCard(entry.request)).length
+    const actions = count - included
+    label = 'Approve ' + [actions && `${actions} action${actions === 1 ? '' : 's'}`,
+      included && `${included} set${included === 1 ? '' : 's'}`].filter(Boolean).join(' + ')
+  } else if (count > 0 && tickable.length > 1 && drafted.every(isApproved)) {
     label = count === tickable.length ? `Approve all ${count}` : `Approve ${count} of ${tickable.length}`
   }
   if (count === 0 && updated > 0) label = updated === 1 ? 'Edit the updated answer to send it' : 'Edit the updated answers to send them'
   if (local.submitting) label = 'Submitting…'
   else if (total === 0) label = 'Submitted'
   return {
-    entries,
+    entries, drafted,
     submit: {
       visible: total > 0 || entries.some(wentFromBlock),
       ready: count > 0 && !local.submitting && !uploading,
@@ -364,7 +399,7 @@ function edited(state, request, change) {
 
 // The answers a Submit of `entries` carries, as what its cid stands for:
 // request id -> the item sent. A typed or picked change drops the cid itself
-// (`edited`), but a set card's Approve and Not now never pass through its draft.
+// (`edited`), but a standalone set's buttons send directly.
 const cidCovers = entries => Object.fromEntries(answerItems(entries.filter(entry => !isRestartPress(entry)))
   .map(item => [item.request_id, JSON.stringify(item)]))
 
@@ -420,8 +455,11 @@ export function ownerRequestsReducer(state, action) {
       return action.requests.reduce((next, request) => edited(next, request, () => (
         { selected: action.on ? [approvingOption(request).id] : [] })), state)
     case 'rows':
-      // A set card's ticks: the pull requests its Approve names.
-      return edited(state, action.request, () => ({ rows: action.rows }))
+      // Emptying the set revokes inclusion. Ticking rows again is not consent.
+      return edited(state, action.request, () => ({
+        rows: action.rows,
+        selected: action.include && action.rows.length ? [approvingOption(action.request).id] : [],
+      }))
     case 'type':
       // Typing a reply makes it the answer: it clears an excluding pick.
       return edited(state, action.request, () => ({

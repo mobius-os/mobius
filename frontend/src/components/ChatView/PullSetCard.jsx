@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react'
 import { ArrowUpRight } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { APPROVAL_LABEL } from './optionRow.jsx'
-import { approvingOption, isEditable, isSetCard } from './ownerRequests.js'
+import { approvingOption, isApproved, isEditable, isSetCard } from './ownerRequests.js'
 import './PullSetCard.css'
 
 export const PULL_STATES = { open: 'Open', queued: 'In merge queue', merged: 'Merged', closed: 'Closed', not_open: 'Not open yet' }
@@ -101,8 +101,8 @@ function CardTerms({ request }) {
 }
 
 /**
- * The open card. `onTick(rows)` keeps the ticked row ids as the entry's draft;
- * `onAnswer(answer)` sends Approve (`{ selected, rows }`) or Not now.
+ * Beside ordinary approvals, Include opts the checked rows into Submit.
+ * Alone, Approve sends them directly. Not now always declines only this set.
  */
 export function PullSetEntry({ entry, textId, locked, error, onTick, onAnswer }) {
   const { request, state } = entry
@@ -112,7 +112,8 @@ export function PullSetEntry({ entry, textId, locked, error, onTick, onAnswer })
   const approve = approvingOption(request)
   const decline = (request.options || []).find(option => option.id !== approve?.id)
   const many = manyRepos(rows)
-  const toggle = id => onTick(rows.map(row => row.id).filter(rowId => (rowId === id) !== ticked.includes(rowId)))
+  const included = entry.sharedSet && isApproved(entry)
+  const toggle = id => onTick(rows.map(row => row.id).filter(rowId => (rowId === id) !== ticked.includes(rowId)), included)
   return (
     <div className="pull-set" aria-busy={!isEditable(state) || undefined}>
       <CardHead request={request} textId={textId} />
@@ -137,10 +138,18 @@ export function PullSetEntry({ entry, textId, locked, error, onTick, onAnswer })
           onClick={() => onAnswer({ selected: [decline.id] })}>
           {decline?.label || 'Not now'}
         </button>
-        <button type="button" className="qcard__submit" disabled={!editable || !approve || ticked.length === 0}
-          onClick={() => onAnswer({ selected: [approve.id], rows: ticked })}>
-          {isEditable(state) ? approveLabel(ticked.length) : 'Sending…'}
-        </button>
+        {entry.sharedSet ? (
+          <label className="pull-set__include">
+            <input type="checkbox" className="pull-set__tick" checked={included}
+              disabled={!editable || !approve || !ticked.length} onChange={() => onTick(ticked, !included)} />
+            {ticked.length ? `Include ${ticked.length} PR${ticked.length === 1 ? '' : 's'}` : 'Pick at least one'}
+          </label>
+        ) : (
+          <button type="button" className="qcard__submit" disabled={!editable || !approve || ticked.length === 0}
+            onClick={() => onAnswer({ selected: [approve.id], rows: ticked })}>
+            {isEditable(state) ? approveLabel(ticked.length) : 'Sending…'}
+          </button>
+        )}
       </div>
       {error && <div className="qcard__submit-error owner-requests__error" role="status">{error}</div>}
     </div>
