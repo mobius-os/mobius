@@ -204,6 +204,30 @@ def test_managed_request_keeps_ambiguous_http_failures_ambiguous(
   assert exc.value.status_code == 503
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_managed_request_reports_account_disconnect_distinctly(monkeypatch, status):
+  """A rejected instance credential is a fixable disconnect, not an outage."""
+  settings = SimpleNamespace(mobius_sso_enabled=True)
+
+  def handle(_request):
+    return httpx.Response(status, content=b'{"detail":"Unauthorized"}')
+
+  monkeypatch.setattr(dc, "get_settings", lambda: settings)
+  monkeypatch.setattr(
+    dc, "broker_client",
+    lambda **_kwargs: httpx.Client(
+      base_url="http://broker", transport=httpx.MockTransport(handle),
+    ),
+  )
+
+  with pytest.raises(dc.DeploymentControlError) as exc:
+    dc._managed_request("GET", "release")
+
+  assert exc.value.code == "account_disconnected"
+  assert exc.value.status_code == 409
+  assert "Reconnect" in exc.value.message
+
+
 def test_normalize_rejects_unknown_controller_state():
   with pytest.raises(dc.DeploymentControlError) as exc:
     dc._normalize_status({"state": "doing_magic"})

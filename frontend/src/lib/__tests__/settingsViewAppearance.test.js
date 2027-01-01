@@ -199,8 +199,10 @@ test('status failures project unknown rather than retaining an unchecked current
   assert.match(requests, /platformStatusUnavailable/)
   assert.match(requests, /if \(!response\.ok\)/)
   assert.match(requests, /refreshPlatform[\s\S]*responseBody\(await api\.platform\.status\(\)\)/)
-  assert.match(requests, /if \(!preserveCurrentOnFailure\) setPlatform\(current => platformStatusUnavailable\(current\)\)/)
-  assert.match(requests, /results\[0\]\.status === 'rejected'[\s\S]*platformStatusUnavailable\(current\)/)
+  // Failure still projects unavailable, but now carries the backend reason so
+  // an actionable cause (a disconnected account) is not flattened away.
+  assert.match(requests, /if \(!preserveCurrentOnFailure\) \{[\s\S]*platformStatusUnavailable\(current, \{ code: cause\?\.code/)
+  assert.match(requests, /results\[0\]\.status === 'rejected'[\s\S]*platformStatusUnavailable\(current, \{ code: cause\?\.code/)
 })
 
 test('provider rows keep six-dot background priority without reorder chrome', () => {

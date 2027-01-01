@@ -307,6 +307,19 @@ def _managed_request(method: str, suffix: str, payload: dict[str, str] | None = 
       "controller_unavailable", "The Möbius account service is unavailable."
     ) from exc
   if status >= 400:
+    if status in {401, 403}:
+      # The account service refused this instance's own credential: the
+      # instance is disconnected from its Möbius account, not the service
+      # being down. This is a definitive, owner-fixable state (reconnect the
+      # Railway-linked account), so it must not be flattened into the generic
+      # "service unavailable" outage that leaves Settings with no next step.
+      raise DeploymentControlError(
+        "account_disconnected",
+        "This Möbius instance is not connected to your Möbius account, so it "
+        "cannot check for or install updates. Reconnect it through Railway in "
+        "your Möbius account settings, then check again.",
+        status_code=409,
+      )
     try:
       error = json.loads(bytes(raw[:16 * 1024]).decode("utf-8"))
       detail = (

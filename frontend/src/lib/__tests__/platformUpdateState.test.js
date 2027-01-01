@@ -3,6 +3,8 @@ import test from 'node:test'
 import {
   deploymentKind,
   deploymentKindLabel,
+  platformAccountDisconnected,
+  platformAccountDisconnectedNote,
   platformActivationLabel,
   platformStatusFromApply,
   platformPackageWarning,
@@ -57,6 +59,30 @@ test('an unavailable release check cannot inherit a cached current claim', () =>
   assert.equal(
     platformUpdateStatusLabel(unavailable), 'Update status unavailable',
   )
+})
+
+test('a disconnected account is worded as an actionable reconnect, not an outage', () => {
+  const disconnected = platformStatusUnavailable(
+    { state: 'up_to_date', available: true },
+    { code: 'account_disconnected', message: 'Reconnect it through Railway in your Möbius account settings, then check again.' },
+  )
+
+  assert.equal(disconnected.status_unavailable, true)
+  assert.equal(disconnected.status_unavailable_code, 'account_disconnected')
+  assert.equal(platformAccountDisconnected(disconnected), true)
+  assert.equal(platformUpdateStatusLabel(disconnected), 'Reconnect your Möbius account')
+  assert.match(platformAccountDisconnectedNote(disconnected), /Railway/)
+})
+
+test('a generic unavailable status is not treated as a disconnected account', () => {
+  const outage = platformStatusUnavailable(
+    { state: 'up_to_date' },
+    { code: 'controller_unavailable', message: 'The Möbius account service is unavailable.' },
+  )
+  assert.equal(platformAccountDisconnected(outage), false)
+  assert.equal(platformUpdateStatusLabel(outage), 'Update status unavailable')
+  // The default note still reads as reconnect guidance when no message is present.
+  assert.match(platformAccountDisconnectedNote({}), /Reconnect it through Railway/)
 })
 
 test('host maintenance tells the owner where to finish the update', () => {
