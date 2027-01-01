@@ -78,6 +78,28 @@ const DEVICES = [
 ]
 
 for (const [device, viewport, mobile] of DEVICES) {
+  test(`one submission for ordinary approvals and an explicitly included set (${device})`, { skip }, async () => {
+    await withPage({ viewport, mobile, query: '&approvals=2' }, async (page, sent) => {
+      const panel = page.locator('.owner-requests-row:visible')
+      const submit = panel.locator('.qcard__submit:visible')
+      await press(mobile, panel.locator('.owner-requests__check-all'))
+      assert.equal(await card(page).getByRole('checkbox', { name: 'Include 3 PRs' }).isChecked(), false)
+      assert.equal(await submit.innerText(), 'Approve 2 actions')
+      await press(mobile, card(page).getByRole('checkbox', { name: /Link every entry/ }))
+      const before = await card(page).boundingBox()
+      await press(mobile, card(page).getByRole('checkbox', { name: 'Include 2 PRs' }))
+      assert.equal((await card(page).boundingBox()).height, before.height)
+      assert.equal(await submit.innerText(), 'Approve 2 actions + 1 set')
+      assert.equal(await noSpill(page), 0)
+      assert.equal(sent.length, 0)
+      await press(mobile, submit)
+      await record(page).getByRole('button', { name: 'Stop' }).waitFor({ timeout: 10000 })
+      assert.equal(sent.length, 1)
+      assert.deepEqual(sent[0].answers.map(answer => answer.request_id), ['r-pr-0', 'r-pr-1', 'r-set'])
+      assert.deepEqual(sent[0].answers[2], { request_id: 'r-set', revision: 1, selected: ['0'], rows: ['p1', 'p3'] })
+      assert.equal(await record(page).getByText('Left out').count(), 1)
+    })
+  })
   for (const dark of [false, true]) {
     const look = dark ? 'dark' : 'light'
     test(`the set card is ticked, approved and stopped (${device}, ${look})`, { skip }, async () => {

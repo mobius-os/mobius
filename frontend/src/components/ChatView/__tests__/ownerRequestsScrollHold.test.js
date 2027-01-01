@@ -111,6 +111,13 @@ function transcript() {
 const clientTop = node => Math.round(node.getBoundingClientRect().top)
 const restreamed = (reply, by) => { reply.ownHeight += by }
 
+test('submitting a request holds its current entry, not an earlier reply that left it open', () => {
+  const { scrollEl, list, entries } = transcript()
+  list.insertFirst(new Box({ 'data-scroll-anchor-key': 'request:tone' }, 200))
+  scrollEl.scrollTop = 1520
+  assert.deepEqual(answerPlaceFromScroll(scrollEl, ['tone']), { targetKey: 'request:tone', offset: clientTop(entries.tone) })
+})
+
 test('typing in an entry: a reply streamed above the panel never moves it', () => {
   const { scrollEl, reply, entries } = transcript()
   scrollEl.scrollTop = 1200

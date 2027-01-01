@@ -4,7 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds, recordedSettlements,
   rescuedDrafts, pickOrReply, replySetAside, takesFiles,
-  approvalChecklist, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, withPressesInRecords, savedAnswerRecords, unlistedAnswerRecords, retriedCid,
+  approvalChecklist, approvalHistory, approvingOption, canTick, checklistNote, linkedPrompt, heldPresses, withPressesInRecords, savedAnswerRecords, unlistedAnswerRecords, retriedCid,
   ownerBlockInUse, workedEntryIds, joinsTurnBefore,
 } from '../ownerRequests.js'
 
@@ -408,6 +408,23 @@ const approval = (id, labels = ['Approve this exact action', 'Not now'], more = 
 const [one, two, three] = ['1', '2', '3'].map(id => approval(id))
 const tick = (requests, on = true) => ({ type: 'tick', requests, on })
 
+test('a restart asked first stays last and is never part of Approve all', () => {
+  const requests = [restart, one, tone, two, secret]
+  const initial = view(requests, initialOwnerRequestsLocal())
+  assert.deepEqual(initial.entries.map(entry => entry.id), ['1', '2', tone.id, secret.id, restart.id])
+  assert.equal(requests[0], restart, 'the server list is not reordered')
+  const local = run([tick(approvalChecklist(initial.entries).map(entry => entry.request))])
+  const sent = submitting(requests, local)
+  assert.deepEqual(answerItems(sent.entries).map(item => item.request_id), ['1', '2'])
+  assert.equal(view(requests, local).submit.label, 'Approve all 2')
+  assert.equal(view([restart, one, two], local).submit.label, 'Approve all 2')
+  const pressing = reduce(local, { type: 'press', entry: initial.entries.at(-1) })
+  assert.equal(view([one, tone, two, secret, regions], pressing).entries.at(-1).id, restart.id)
+  const secondOnly = run([tick([two])])
+  const sending = reduce(secondOnly, submitting(requests, secondOnly))
+  assert.deepEqual(view([restart], sending).entries.map(entry => entry.id), ['2', restart.id])
+})
+
 test('a tick means the option beside "Not now", wherever it stands, and nothing when that is unclear', () => {
   assert.equal(approvingOption(one).id, '0')
   assert.equal(approvingOption(approval('r', ['Not now (keep it open)', 'Merge it'])).id, '1')
@@ -424,6 +441,18 @@ test('approvals stand together where the first was asked; one alone is an ordina
   assert.deepEqual(entries.map(entry => entry.index), [0, 1, 2, 3, 4, 5])
   assert.deepEqual(approvalChecklist(entries).map(entry => entry.id), ['1', '2', '3'])
   assert.deepEqual(approvalChecklist(view([tone, one], initialOwnerRequestsLocal()).entries), [])
+})
+
+test('an approval asked beside another stays a checklist row once it is alone, answered or open', () => {
+  const answer = (given, left = []) => ({ role: 'user', hidden: true, owner_answers: given.map(asked => ({ kind: asked.kind, asked })), owner_unanswered: left })
+  const history = approvalHistory([
+    answer([one], [one]), answer([one], [tone, two]), answer([regions], [three]), { role: 'user', content: 'Hi' }, answer([two]),
+  ])
+  assert.deepEqual(history.listed, ['1', '2'])
+  assert.deepEqual([...history.byRecord], [[1, '1'], [4, '2']], 'an earlier reply to the same request keeps its full height')
+  const alone = view([tone, two], initialOwnerRequestsLocal()).entries
+  assert.deepEqual(approvalChecklist(alone, ['1', '2']).map(entry => entry.id), ['2'])
+  assert.deepEqual(approvalChecklist(alone, ['1']), [], 'never beside another: an ordinary entry')
 })
 
 test('ticking some sends only those approvals, each as its own answer at the revision shown', () => {
@@ -603,8 +632,7 @@ test('only an answer saved before a message on its way is drawn above it', () =>
   assert.equal(joinsTurnBefore(outcome, null, true), false)
 })
 
-// The set card (PullSetCard): its own rows and buttons, outside the checklist
-// and the shared Submit; its Approve names the pull requests left ticked.
+// A PR set names the pull requests left ticked, outside the ordinary checklist.
 const pullSet = {
   id: 'r-set', key: 'pull-set-x', kind: 'approval', revision: 1, prompt: 'Get these pull requests merged?',
   context: 'Untick any you want to leave out.\nThis allows the agent to: ask for reviews; push reviewed fixes; merge each one once its review and checks pass.\nEnds when all are merged or closed, or after 7 days.',
@@ -615,12 +643,27 @@ const pullSet = {
   ] },
 }
 
-test('a set card stays out of the approvals checklist and the shared Submit', () => {
+test('a set card stays out of the approvals checklist and by default out of Submit', () => {
   const shown = view([pullSet, publish, { ...publish, id: 'r-other' }], initialOwnerRequestsLocal())
   assert.deepEqual(approvalChecklist(shown.entries).map(entry => entry.id), ['r-publish', 'r-other'])
   assert.equal(shown.submit.total, 2)
   const alone = view([pullSet], initialOwnerRequestsLocal())
   assert.equal(alone.submit.visible, false, 'its own buttons answer it')
+})
+
+test('only an explicitly included set joins ordinary approvals, never a restart by default', () => {
+  const requests = [restart, one, two, pullSet]
+  const scope = { type: 'rows', request: pullSet, rows: ['p2'] }
+  const ordinary = run([tick([one, two]), scope])
+  assert.deepEqual(view(requests, ordinary).drafted.map(entry => entry.id), ['1', '2'])
+  const included = reduce(ordinary, { ...scope, include: true })
+  const shown = view(requests, included)
+  assert.equal(shown.submit.label, 'Approve 2 actions + 1 set')
+  assert.deepEqual(answerItems(shown.drafted).at(-1), { request_id: 'r-set', revision: 1, selected: ['0'], rows: ['p2'] })
+  assert.equal(view([pullSet, restart], included).submit.ready, false, 'a set alone has its own button')
+  assert.equal(view([one, { ...pullSet, revision: 2 }], included).submit.count, 1, 'a revised set needs a fresh choice')
+  const cleared = run([{ ...scope, include: true, rows: [] }, scope], included)
+  assert.equal(view(requests, cleared).submit.count, 2, 'ticking again after clearing is not consent')
 })
 
 test('a set card keeps its ticks as its draft and its Approve sends exactly them', () => {

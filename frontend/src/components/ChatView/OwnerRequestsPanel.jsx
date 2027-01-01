@@ -17,7 +17,7 @@ import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive, ownerRequestsRescuing, useOwnerRequestsLocal } from './ownerRequestsStore.js'
 import {
-  CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
+  CHANGED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT,
   UPDATED, WAITING, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
   isApproved, isEditable, isRestartPress, isSetCard, linkedPrompt, ownerRequestsView, rescuedDrafts, retriedCid, sentPart, sentRecord,
   shownOptionLabel, takesFiles,
@@ -159,6 +159,7 @@ export default function OwnerRequestsPanel({
   onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
+  listed = NONE,
   suggestion = null, submitGate = null, onSubmitAccepted, onlyListed = false, viewer = OWNER_VIEWER,
 }) {
   const [local, dispatch] = useOwnerRequestsLocal(chatId)
@@ -349,7 +350,7 @@ export default function OwnerRequestsPanel({
 
   async function submitAnswers() {
     if (!submit.ready) return
-    const drafted = entries.filter(entry => entry.state === DRAFTED)
+    const { drafted } = view
     const presses = drafted.filter(isRestartPress)
     const sending = drafted.filter(entry => !isRestartPress(entry))
     // A picked Restart now is pressed through its own endpoint, once, and
@@ -405,7 +406,7 @@ export default function OwnerRequestsPanel({
     if (text || files.length) onRescue?.({ text, files, focus: false })
   }
 
-  const checklist = approvalChecklist(entries)
+  const checklist = approvalChecklist(entries, listed)
   const showSubmit = submit.visible
   // Mute: the open entries shown here stop needing the owner, as one state
   // the server keeps per request and revision. Muted only while every one is.
@@ -466,7 +467,7 @@ export default function OwnerRequestsPanel({
     <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">
         {entries.flatMap(entry => [
-          entry === checklist[0] && checklistHead({
+          entry === checklist[0] && checklist.length > 1 && checklistHead({
             checklist, disabled: local.submitting,
             onTick: (list, on) => dispatch({ type: 'tick', requests: list.map(item => item.request), on }),
           }),
@@ -475,10 +476,9 @@ export default function OwnerRequestsPanel({
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
               : isSetCard(entry.request)
-                // Its own ticks and buttons; an answer goes out alone, through the same send.
                 ? <PullSetEntry entry={entry} textId={`${panelId}-${entry.index}`}
                     locked={local.submitting} error={!showSubmit && local.error ? SUBMIT_ERRORS[local.error] : ''}
-                    onTick={rows => dispatch({ type: 'rows', request: entry.request, rows })}
+                    onTick={(rows, include) => dispatch({ type: 'rows', request: entry.request, rows, include })}
                     onAnswer={answer => void sendAnswers([{ ...entry, answer, files: [], replyAside: false }], [])} />
               : (checklist.includes(entry) ? checklistEntry : answerEntry)({
                   entry,
@@ -899,12 +899,12 @@ export function SecretEntry({ chatId, entry, onDone }) {
  * continuation's `owner_answers` and `attachments`; `viewer` is who looks. Memoized: a chat with many
  * answers holds many of these, and the chat renders on every written word.
  */
-export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav, sending = false, viewer = OWNER_VIEWER }) {
+export const AnsweredBlock = memo(function AnsweredBlock({ answers, listedId, attachments = [], chatId, onInternalNav, sending = false, viewer = OWNER_VIEWER }) {
   const baseId = useId()
   const selectionRef = useRef(null)
   const details = useChecklistDetails(chatId)
   const view = answeredBlockView(answers, attachments)
-  const checklist = approvalChecklist(view.entries)
+  const checklist = approvalChecklist(view.entries, [listedId])
   // A record saved before answers carried the question as it was asked has
   // no option rows and was never this block greyed in place: it is drawn
   // compactly, the question and the reply, with no foot to hold a size.
@@ -915,7 +915,7 @@ export const AnsweredBlock = memo(function AnsweredBlock({ answers, attachments 
     <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Answers">
       <div className="qcard__questions">
         {view.entries.flatMap(entry => [
-          entry === checklist[0] && checklistHead({ checklist }),
+          entry === checklist[0] && checklist.length > 1 && checklistHead({ checklist }),
           <div key={entry.id} className={entryClass(entry, checklist)} data-request-id={entry.id} data-state={SENT}
             data-scroll-anchor-key={`request:${entry.id}`}>
             {isSetCard(entry.request)

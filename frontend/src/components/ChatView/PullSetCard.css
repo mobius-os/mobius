@@ -29,6 +29,22 @@
   accent-color: var(--accent);
   cursor: pointer;
 }
+.pull-set__include {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+.pull-set__include .pull-set__tick { margin: 0; }
+.pull-set__include:has(:disabled) { color: var(--muted); cursor: default; }
+@media (any-pointer: coarse) {
+  .pull-set__include { min-height: 44px; margin-block: -4px; }
+}
 .pull-set__tick:disabled { cursor: default; }
 .pull-set__tick:focus-visible {
   outline: 2px solid var(--accent);

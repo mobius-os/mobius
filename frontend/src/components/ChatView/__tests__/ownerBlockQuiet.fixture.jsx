@@ -129,10 +129,10 @@ window.pullSetReads = 0
 window.pullSetStops = 0
 const pullSetRows = ticked => pullSet.pull_set.rows.map(row => ({ ...row, ticked: ticked.includes(row.id),
   state: !row.number ? 'not_open' : params.get('pullsetEnd') === 'done' && ticked.includes(row.id) ? 'merged' : params.get('pullsetEnd') === 'queued' && row.id === 'p1' ? 'queued' : 'open' }))
-let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
+let open = params.get('pullset') === '1' ? [...approvals, pullSet]
+  : approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : publishFiles.length ? [sendCard]
   : params.get('secret') === '1' ? [secret]
-  : params.get('pullset') === '1' ? [pullSet]
   : params.get('onlyPublish') === '1' ? [publish]
   : params.get('readable') === '1' ? [tone, publish, channels, note]
     : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
