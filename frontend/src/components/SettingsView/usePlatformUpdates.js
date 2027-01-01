@@ -105,8 +105,10 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       if (errorState.current === null) errorState.current = state
       else if (errorState.current !== state && !pending.current) { setError(''); setErrorCode('') }
       return body
-    } catch {
-      if (!preserveCurrentOnFailure) setPlatform(current => platformStatusUnavailable(current))
+    } catch (cause) {
+      if (!preserveCurrentOnFailure) {
+        setPlatform(current => platformStatusUnavailable(current, { code: cause?.code || '', message: cause?.message || '' }))
+      }
       return null
     }
   }, [cachePlatform])
@@ -230,7 +232,10 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
         if (result.isError) throw result.error
       })(),
     ])
-    if (results[0].status === 'rejected') setPlatform(current => platformStatusUnavailable(current))
+    if (results[0].status === 'rejected') {
+      const cause = results[0].reason
+      setPlatform(current => platformStatusUnavailable(current, { code: cause?.code || '', message: cause?.message || '' }))
+    }
     void platformVersionQueries.checked(queryClient)
     const failure = results.find(result => result.status === 'rejected')
     setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')

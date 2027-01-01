@@ -44,13 +44,41 @@ export function platformStatusFromApply(previous, result) {
   }
 }
 
-export function platformStatusUnavailable(previous) {
+export function platformStatusUnavailable(previous, detail = null) {
   return {
     ...(previous || {}),
     state: 'unavailable',
     available: false,
     status_unavailable: true,
+    // Carry the backend's reason so Settings can word an actionable failure
+    // (a disconnected account) rather than collapsing every cause into one
+    // opaque "unavailable" with no next step.
+    status_unavailable_code: detail?.code || null,
+    status_unavailable_message: detail?.message || null,
   }
+}
+
+/**
+ * True when the update check failed because this instance is no longer
+ * connected to its Möbius account (the account service rejected its
+ * credential). This is owner-fixable by reconnecting Railway, unlike a
+ * transient service outage.
+ */
+export function platformAccountDisconnected(platform) {
+  return (
+    (platform?.status_unavailable || platform?.state === 'unavailable')
+    && platform?.status_unavailable_code === 'account_disconnected'
+  )
+}
+
+/** The reconnect guidance shown in Settings when the account is disconnected. */
+export function platformAccountDisconnectedNote(platform) {
+  return (
+    platform?.status_unavailable_message
+    || 'Möbius can’t check for updates because this instance isn’t connected '
+    + 'to your Möbius account right now. Reconnect it through Railway in your '
+    + 'Möbius account settings, then check again.'
+  )
 }
 
 export function platformUpdateStatusLabel(platform) {
@@ -62,6 +90,9 @@ export function platformUpdateStatusLabel(platform) {
   )
 
   if (platform?.status_unavailable || state === 'unavailable') {
+    if (platform?.status_unavailable_code === 'account_disconnected') {
+      return 'Reconnect your Möbius account'
+    }
     return 'Update status unavailable'
   }
   if (state === 'conflict') return 'Update blocked'

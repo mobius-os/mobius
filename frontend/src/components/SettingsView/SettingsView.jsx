@@ -1245,6 +1245,7 @@ export default function SettingsView({
         </section>
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
+          onOpenAccount={showOwnerAccounts ? () => openDetailPage(MOBIUS_ACCOUNT_PAGE) : null}
           inertBoundaryRef={settingsBoundaryRef} sectionRef={(node) => setSetupFocusRef('updates', node)}
           attention={attentionSection === 'updates'} />
 

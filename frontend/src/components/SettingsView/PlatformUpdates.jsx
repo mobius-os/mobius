@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { DownloadCircle, Reload } from '@openai/apps-sdk-ui/components/Icon'
-import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
+import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild, platformAccountDisconnected, platformAccountDisconnectedNote } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
 import { containerVersionIdentity, platformVersionIdentity } from '../../lib/platformVersionIdentity.js'
 import { formatUpstreamCommitDate } from '../../lib/platformProvenance.js'
@@ -42,7 +42,7 @@ function ApplyProgressLabel({ phase }) {
   return <>{UPDATE_PHASE_LABELS[phase] || 'Preparing the update…'} {elapsedLabel(elapsed)}</>
 }
 
-export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef, sectionRef, attention = false }) {
+export default function PlatformUpdates({ active, refreshToken, onOpenChat, onOpenAccount, inertBoundaryRef, sectionRef, attention = false }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
   const automatic = <AutomaticUpdatesRows active={active} />
@@ -51,7 +51,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
   const versionKey = platform && [platform.checked_target_sha, platform.contained_upstream_sha,
     platform.release_channel?.channel, platform.release_channel?.version].join(':')
   const versionRows = <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} />
-  return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
+  return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat} onOpenAccount={onOpenAccount}
     inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic}
     sectionRef={sectionRef} attention={attention} />{agentPicker}</>
 }
@@ -61,7 +61,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // The update's repair chat previews in the pane Settings renders in
 // (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
 // it navigates to the chat instead.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null, sectionRef, attention = false }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, onOpenAccount, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null, sectionRef, attention = false }) {
   const paneHostRef = usePaneHost()
   const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
@@ -94,6 +94,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   // finishing this update stays the primary action.
   const newerBehind = platform?.newer_updates_available ? platform.unfinished_update : null
   const unavailable = !platform || platform.status_unavailable
+  const accountDisconnected = platformAccountDisconnected(platform)
   const activeRebuild = rebuildIsActive(rebuild)
   const recoveryRequired = rebuild?.state === 'needs_recovery'
   const versionPlatform = platform || cachedPlatform
@@ -248,6 +249,14 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         </div>
         <div className="settings-item-panel platform-updates__notes">
           {repairReason && repair.failed && <UpdateRepairFailedNote />}
+          {accountDisconnected && !busy && (
+            <div className="platform-updates__description">
+              <p role="status">{platformAccountDisconnectedNote(platform)}</p>
+              {onOpenAccount && (
+                <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={onOpenAccount}>Open account settings</button>
+              )}
+            </div>
+          )}
           {newerBehind && !stall && !repairReason && !busy && !recoveryRequired && (
             <div className="platform-updates__description">
               <p role="status">A version newer than the update in progress is available.{newerBehind.cancellable
