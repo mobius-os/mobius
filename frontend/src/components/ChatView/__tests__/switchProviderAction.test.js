@@ -150,6 +150,8 @@ test('the row before the tail is the nearest visible one', () => {
   assert.equal(previousVisibleMessage(rows, 3).id, 2)
   assert.equal(previousVisibleMessage(rows, 1).id, 1)
   assert.equal(previousVisibleMessage(rows, 0), null)
+  const said = { role: 'user', kind: 'guest_agent', content: 'Saturday is free.' }
+  assert.equal(previousVisibleMessage([{ id: 1 }, said, { id: 2 }], 2).id, 1, 'added context is passed over')
 })
 
 test('a second switch in a row still finds the paused turn to continue', () => {

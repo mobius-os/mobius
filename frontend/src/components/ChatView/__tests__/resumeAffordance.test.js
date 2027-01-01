@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { keepUnchangedMessages } from '../chatMessageList.js'
-import { ownsRecoveryAction } from '../recoveryCard.js'
+import { endingError, ownsRecoveryAction } from '../recoveryCard.js'
 
 // The one-tap Resume affordance (design §2.2): a turn paused by a drain-gated
 // restart (or interrupted by a crash) persists a `resumable` error note; the
@@ -133,6 +133,18 @@ test('MsgContent gates the Resume button on a resumable tail note', () => {
     /<RecoveryActions[\s\S]*?onClick: \(\) => onResume\(\{ allowLowStorage: continueAnywayAvailable \}\)/,
     'the Resume control delegates an action without manufacturing message text',
   )
+})
+
+test('the error a reply ended with is the chat’s own until its next turn', () => {
+  const error = { type: 'error', message: 'Sign in again.' }
+  const broke = { role: 'assistant', blocks: [{ type: 'text', content: 'Half' }, error] }
+  const said = ['side_question', 'guest_ask', 'guest_agent'].map(kind => ({ role: 'user', kind, content: 'Is Saturday free?' }))
+  assert.equal(endingError([broke, { role: 'user', content: '', hidden: true }, ...said]), error)
+  assert.equal(endingError([broke, { role: 'user', content: 'Again, please.' }]), null)
+  assert.equal(endingError([{ role: 'assistant', blocks: [error, { type: 'text', content: 'Done.' }] }]), null)
+  assert.equal(endingError([{ role: 'assistant' }]), null)
+  assert.equal(endingError(said), null)
+  assert.equal(endingError([]), null)
 })
 
 test('restart recovery waits for a durable run identity instead of showing a false Resume', () => {

@@ -5,8 +5,9 @@
 // it exists from the start with `?made=1`, `window.agentChatsAsked` counts the
 // asks for it and `?down=1` refuses them. What is sent there is in
 // `window.asked` and starts a turn, which `window.agentSays(event)` streams and
-// `window.agentDone(text, request)` ends, leaving `request` open. `window.posted(on)`
-// says whether everything said reached the shared chat. In the frame,
+// `window.agentDone(text, { request, error })` ends, leaving `request` open or
+// breaking off with `error`. `window.posted(on)` says whether everything said
+// reached the shared chat. In the frame,
 // `window.shared(row)` adds a row to it. All content is invented.
 import '../../ui/Button.css'
 import '../../../index.css'
@@ -110,13 +111,15 @@ if (inFrame) {
     said.push(event)
     stream?.enqueue(encode(event))
   }
-  // As a server ends a turn: its words, its open question and the end come over
-  // the stream, which by then has reached the page.
-  window.agentDone = async (content, request = null) => {
+  // As a server ends a turn: its words, its error or open question and the end
+  // come over the stream, which by then has reached the page.
+  window.agentDone = async (content, { request = null, error = null } = {}) => {
     while (!stream) await new Promise(resolve => setTimeout(resolve, 20))
     window.agentSays({ type: 'text', content, text_item_id: 't-1' })
     const steps = { type: 'tool', tool: 'Bash', tool_use_id: 't1', input: 'Check your calendar for March', output: 'ok', status: 'done' }
-    const row = reply(mine.active_assistant_message_id, Date.now() - 4000, steps, { type: 'text', content })
+    const broke = error ? [{ type: 'error', message: error }] : []
+    broke.forEach(window.agentSays)
+    const row = reply(mine.active_assistant_message_id, Date.now() - 4000, steps, { type: 'text', content }, ...broke)
     mine.messages = [...mine.messages, row]
     mine.updated_at = new Date().toISOString()
     Object.assign(mine, { total: mine.messages.length, running: false, run_status: null, active_assistant_message_id: null })

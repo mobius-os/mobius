@@ -19,6 +19,18 @@ export function isSideQuestionMessage(message) {
   return message?.kind === 'side_question'
 }
 
+/** A row that is added to the chat and starts nothing: the agent gets it as
+ * context at its next turn (backend ADDED_CONTEXT_KINDS). The reply before it
+ * is still the last one the chat can resume or act on. */
+export function isAddedContextMessage(message) {
+  return isSideQuestionMessage(message) || isGuestSideMessage(message)
+}
+
+/** Index of the last visible row that is not such an addition, or -1. */
+export function lastTurnRowIndex(messages) {
+  return messages.findLastIndex(message => !message.hidden && !isAddedContextMessage(message))
+}
+
 /** What a shared chat's guest had their own agent say here (`_author` names
  * the guest): shown like a person's message, but no person typed it and it
  * starts nothing. */
@@ -217,7 +229,7 @@ export function supersedeResumedPauseBlocks(messages, {
     if (message?.role === 'assistant' && message.id === activeAssistantMessageId) {
       activeAssistantInTranscript = true
     }
-    if (message?.hidden) continue
+    if (message?.hidden || isAddedContextMessage(message)) continue
 
     if (resumesPreviousRow(message) && previousVisibleIndex >= 0) {
       const settled = supersedePause(previousVisibleIndex)
@@ -382,8 +394,7 @@ export function isOwnerUserMessage(message) {
     && message.role === 'user'
     && !message.hidden
     && !isContinuationMessage(message)
-    && !isSideQuestionMessage(message)
-    && !isGuestSideMessage(message)
+    && !isAddedContextMessage(message)
 }
 
 /** The complete, contiguous batch of one person's rows that reached the

@@ -7367,8 +7367,8 @@ class ChatWriterActor:
     from app.chat_message_identity import assistant_message_run_id
 
     chat = _active_chat(db, cmd.chat_id)
-    tail = transcript_rows.count(db, chat) - 1 if chat is not None else -1
-    message = copy.deepcopy(transcript_rows.at(db, chat, tail)) if tail >= 0 else None
+    # The chat's newest reply, not its last row: added context can follow it.
+    message = copy.deepcopy(transcript_rows.last_assistant(db, chat)) if chat is not None else None
     if (
       not isinstance(message, dict)
       or assistant_message_run_id(message.get("id")) != cmd.run_token
@@ -7385,7 +7385,7 @@ class ChatWriterActor:
     card["pause"].pop("can_continue", None)
     if not cmd.can_continue:
       card["pause"]["can_continue"] = False
-    transcript_rows.update_at(db, chat, tail, message)
+    transcript_rows.update_at(db, chat, transcript_rows.assistant_index(db, chat, message), message)
     return True
 
   def _prepare_auto_resume(self, db, cmd: PrepareAutoResume):

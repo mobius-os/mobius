@@ -135,10 +135,10 @@ test('a question of her agent’s gets more room and stays until she answers', {
   await own.locator(BOX).first().fill('Tell them why.')
   await own.locator('.chat__pill button').last().click()
   await until(page, () => window.asked.length === 1)
-  await page.evaluate(() => window.agentDone('One thing first.', {
+  await page.evaluate(() => window.agentDone('One thing first.', { request: {
     id: 'why', key: 'why', kind: 'question', revision: 1, asking_run_id: 'run-1', prompt: 'May I say it’s your sister’s birthday?',
     options: [{ id: '0', label: 'Yes, say it' }, { id: '1', label: 'Just say I’m busy' }],
-  }))
+  } }))
   await own.getByText('May I say it’s your sister’s birthday?').waitFor()
   await page.locator('.received-chat--asked').waitFor()
   await page.waitForTimeout(2500)
@@ -150,6 +150,41 @@ test('a question of her agent’s gets more room and stays until she answers', {
   await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
   assert.deepEqual(errors, [])
 })
+
+for (const width of [360, 1280]) {
+  test(`an answer that breaks off stays where she sees why, until she asks again (${width}px)`, { skip }, async t => {
+    const { page, errors, shared, own, shot, openShared } = await open(t, 'chat=notes&made=1', { width })
+    await openShared()
+    await shared.getByRole('radio', { name: 'Your agent' }).click()
+    const ask = async (text, count) => {
+      await own.locator(BOX).first().fill(text)
+      await own.locator('.chat__pill button').last().click()
+      await until(page, asked => window.asked.length === asked, count)
+    }
+    await ask('Which weekend am I free?', 1)
+    await page.evaluate(() => window.agentDone('You have nothing on', { error: 'Claude sign-in has expired. Sign in again in Settings.' }))
+    const why = own.getByText('Claude sign-in has expired.', { exact: false })
+    await why.waitFor()
+    await page.waitForTimeout(2500)
+    await settled(page)
+    assert.equal(await page.locator('.received-chat--steps').count(), 1, 'it does not fold away')
+    assert.equal(await page.locator('.received-chat--asked').count(), 0, 'nor takes the room of a question')
+    const line = own.getByText('It didn’t finish, so its answer isn’t in the chat.')
+    assert.ok(await line.evaluate(node => node.scrollWidth <= node.clientWidth && node.offsetHeight <= 24), 'on one line')
+    const covered = await page.evaluate(() => document.querySelector('.received-chat__frame').getBoundingClientRect().bottom)
+    assert.ok((await why.boundingBox()).y > covered, 'below the shared chat')
+    await shot('broke-off')
+    // Folding it is still hers to do, and a new question starts over.
+    await own.getByRole('button', { name: 'Steps' }).click()
+    await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
+    await ask('And now?', 2)
+    await page.locator('.received-chat--steps').waitFor()
+    await own.getByText('Everyone here reads what you ask and its answer.').waitFor()
+    await page.evaluate(() => window.agentDone('You’re free **27–29 March**.'))
+    await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
+    assert.deepEqual(errors, [])
+  })
+}
 
 test('the frame can’t start her agent, or slip words under an Enter of hers', { skip }, async t => {
   const { page, own, shared, inFrame, openShared } = await open(t, 'chat=notes&made=1', { width: 1280 })

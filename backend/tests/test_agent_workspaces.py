@@ -1411,6 +1411,12 @@ def test_a_waiting_card_offers_continue_anyway_once_it_would_work(client, auth, 
   assert "can_continue" not in freed["pause"] and freed["pause"]["parked_at"] == before["pause"]["parked_at"]
   assert "500 MiB" in freed["message"] and freed["message"].endswith("Your message is saved.")
   assert told == [chat_id]
+  # What a guest asks their own agent below the card does not freeze it.
+  from app import transcript_rows
+  transcript_rows.append(db, db.get(models.Chat, chat_id), {
+    "role": "user", "kind": "guest_ask", "content": "Is Saturday free?", "cid": "guest-ask", "ts": 1,
+  })
+  db.commit()
   assert checked_again(400) == before
 
 

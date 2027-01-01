@@ -117,12 +117,13 @@ export function useOwnAgent(invite, frame) {
   }, [frame, pick, tell])
 
   // Her agent's steps show by themselves while it works or needs her, and fold
-  // once its answer is in the chat. Her own press wins until that changes.
+  // once its answer is in the chat; one that broke off with an error never gets
+  // there, so they stay and say why. Her own press wins until that changes.
   const unposted = !!invite?.agent_unposted
-  const [{ working, waiting }, setActivity] = useState({ working: false, waiting: false })
+  const [{ working, waiting, brokeOff }, setActivity] = useState({})
   const [open, setOpen] = useState(false)
   const wasBusy = useRef(false)
-  const busy = working || waiting || unposted
+  const busy = working || waiting || brokeOff || unposted
   useEffect(() => {
     if (busy) {
       wasBusy.current = true
@@ -135,7 +136,7 @@ export function useOwnAgent(invite, frame) {
       setOpen(false)
     }, FOLD_AFTER_MS)
     return () => clearTimeout(timer)
-  }, [busy, waiting])
+  }, [busy, working, waiting, brokeOff])
   const toggle = useCallback(() => setOpen(value => !value), [])
 
   const draftTaken = useCallback(() => setDraft(''), [])
@@ -155,9 +156,9 @@ export function ownAgentClass({ shown, open, waiting }) {
  * doing (`state`, from ChatView's `composerTop`) and tells its host. */
 function OwnComposerTop({ state, own, paneRef, sharer }) {
   const { switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
-  const { working, waiting, started, takeText, addText, focus } = state
+  const { working, waiting, brokeOff, started, takeText, addText, focus } = state
   const rowRef = useRef(null)
-  useEffect(() => { setActivity({ working, waiting }) }, [setActivity, working, waiting])
+  useEffect(() => { setActivity({ working, waiting, brokeOff }) }, [setActivity, working, waiting, brokeOff])
   // The space this chat's foot takes at the pane's bottom, which grows with a
   // long draft, waiting messages or a wait card: the frame above ends there.
   useLayoutEffect(() => {
@@ -180,7 +181,9 @@ function OwnComposerTop({ state, own, paneRef, sharer }) {
   return (
     <div ref={rowRef} className="own-agent__top">
       <p className="own-agent__note" role="status">
-        {unposted ? 'Not in the chat yet. Trying again.' : 'Everyone here reads what you ask and its answer.'}
+        {unposted ? 'Not in the chat yet. Trying again.'
+          : brokeOff ? 'It didn’t finish, so its answer isn’t in the chat.'
+            : 'Everyone here reads what you ask and its answer.'}
       </p>
       <AgentChoice theirs={sharer} own onPick={() => drop(takeText())}>
         {started && (

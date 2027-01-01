@@ -12,7 +12,8 @@
 // person)` has the agent give one to someone else; `&goal=1` adds a Goal that
 // waits on @alice's), `?asks=answered` has @alice's and @sam's answers instead,
 // `?agent=1` has @alice's own agent answer her after @sam's last message, and
-// `window.agentSays(text)` has it write again,
+// `window.agentSays(text)` has it write again, `?paused=1` has the chat's own
+// agent's last reply paused, to be resumed once, before @alice asks hers,
 // `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
 // note and steps on the way, which @alice is sent as bare markers, and
 // `?live=1` has a reply still being written, whose stream
@@ -103,6 +104,14 @@ const agentRow = (id, ts, content) => ({ role: 'user', kind: 'guest_agent', cid:
 if (params.has('agent')) {
   transcripts.trip.push(agentRow('agent-1', now - 250000, 'I checked Alice’s calendar:\n\n- she is free **27–29 March**\n- her train pass covers the *Sintra* line\n\nNothing is booked yet.'))
 }
+let paused = params.has('paused')
+if (paused) {
+  transcripts.trip.at(-1).blocks.push({ type: 'error', message: 'This turn was interrupted before it finished. Tap Resume to continue.', resumable: true, pause: { kind: 'interrupted' } })
+  transcripts.trip.push(
+    { ...agentRow('ask-1', now - 200000, 'Which weekend am I free?'), kind: 'guest_ask' },
+    agentRow('agent-2', now - 190000, 'You’re free 27–29 March.'),
+  )
+}
 let chatStream = null
 window.chatEvent = event => chatStream.enqueue(encode(event))
 // A card only the owner may answer, open at the end of the chat.
@@ -165,10 +174,10 @@ for (const entry of chats) {
 }
 const detail = id => ({
   ...chats.find(entry => entry.id === id), messages: transcripts[id], offset: 0, total: transcripts[id].length,
-  run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null, goal: id === 'trip' ? goal : null, handoff: null,
+  run_id: null, run_status: null, recovery_run_id: id === 'trip' && paused ? 'a3' : null, runtime_revision: 3, active_assistant_message_id: null, goal: id === 'trip' ? goal : null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('sending') ? [
+  pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('paused') && !params.has('sending') ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],
@@ -307,6 +316,12 @@ async function serve(path, method, body) {
   if (path === '/api/events/system') return system.open()
   // The chat's own Möbius has not answered the message yet.
   if (params.has('sending') && path === '/api/chats/trip/messages') return new Promise(() => {})
+  if (paused && path === '/api/chats/trip/messages' && body.resume_run_id === 'a3') {
+    paused = false
+    const marker = { role: 'user', kind: 'continuation', continuation_reason: 'manual', id: 'r4', cid: body.cid, ts: Date.now(), content: 'Resume' }
+    transcripts.trip.push(marker, reply('a4', Date.now() + 1, 'Booked: two nights near Graça.'))
+    return json({ status: 'started', run_id: 'a4', message: marker, assistant_message_id: 'a4' }, 202)
+  }
   if (path === '/api/chats') return json(chats)
   if (path === '/api/chat-invites') return window.invitesDown ? json({ detail: 'Off' }, 500) : json(received)
   if (path === '/api/chat-invites/i-2' && method === 'DELETE') {
