@@ -1,7 +1,7 @@
 /** Owner filing is a UI move, not a chat close or transcript deletion. */
 import { test, expect } from '@playwright/test'
 import { attachCleanup, registerCreatedChats, workerChatTitle } from './_chatTracker.mjs'
-import { mockDeliveryReady } from './_chatTestPrerequisites.mjs'
+import { hideAppExtras, mockDeliveryReady } from './_chatTestPrerequisites.mjs'
 import { waitForChatShell } from './_chatSession.mjs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
@@ -11,6 +11,7 @@ attachCleanup()
 test('Archive, Archived, open-chat Restore and Undo keep the same transcript and tab', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   await mockDeliveryReady(page)
+  await hideAppExtras(page)
   await page.goto(BASE, { waitUntil: 'domcontentloaded' })
   await waitForChatShell(page)
   const token = await page.evaluate(() => localStorage.getItem('token'))
