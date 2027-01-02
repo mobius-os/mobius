@@ -110,6 +110,54 @@ for (const viewport of SIZES) {
     }
   })
 
+  // The helper result is a hidden interruption immediately before the answer.
+  for (const [kind, query] of [['compact', '&compact=1'], ['split', '&by=helper&cut=36']]) {
+    test(`scrolled up into the work, the visible answer holds through every frame of the fold (${viewport.width}px, ${kind})`, { skip }, async () => {
+      const { page, errors } = await openLive(viewport, '&report=1&long=1' + query)
+      try {
+        await page.locator('.chat__reply').last().getByText('End of report.').waitFor()
+        await settled(page)
+        await wheel(page, 4000)
+        const bottom = await measure(page, ANSWER)
+        await wheel(page, bottom.top - 240)
+        const before = await measure(page, ANSWER)
+        assert.equal(before.mode, 'ANCHOR_AT')
+        assert.ok(before.top > 100 && before.top < 350, `the answer starts below the work (${before.top})`)
+        const rows = page.locator('.chat__reply:visible').last().locator('.chat__msg--assistant')
+        if (kind === 'split') {
+          assert.equal(await rows.count(), 2)
+          assert.ok((await rows.first().boundingBox()).height > viewport.height)
+          assert.ok((await rows.last().textContent()).includes(ANSWER))
+        }
+        await page.evaluate(text => {
+          window.positions = []
+          const tick = () => {
+            // Sample after the layout observers, just before paint.
+            new ResizeObserver((_, observer) => {
+              observer.disconnect()
+              const answer = [...document.querySelectorAll('.chat__text')].find(el => el.checkVisibility() && el.textContent.includes(text))
+              window.positions.push(answer ? answer.getBoundingClientRect().top - answer.closest('.chat__scroll').getBoundingClientRect().top : null)
+            }).observe(document.body)
+            window.frame = requestAnimationFrame(tick)
+          }
+          tick()
+        }, ANSWER)
+        await finish(page)
+        const positions = await page.evaluate(() => {
+          cancelAnimationFrame(window.frame)
+          return [...new Set(window.positions)]
+        })
+        const after = await measure(page, ANSWER)
+        assert.equal(after.mode, 'ANCHOR_AT')
+        assert.ok(positions.length && positions.every(y => y != null && Math.abs(y - before.top) <= 1), `answer positions: ${positions}`)
+        holds(before, after, 'the answer')
+        assert.deepEqual(errors, [])
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
   test(`scrolled up, an earlier message holds when the work folds (${viewport.width}px)`, { skip }, async () => {
     const { page, errors } = await openLive(viewport, '&long=1')
     try {

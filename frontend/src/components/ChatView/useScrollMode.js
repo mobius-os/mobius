@@ -99,6 +99,7 @@ import {
   conversationPlaceFromScroll,
   readPlaceFromScroll,
   readPlaceTop,
+  replyHoldAfterFold,
   answerRecordPending,
   entryHoldAfterRemoval,
   entryHoldOnWork,
@@ -703,7 +704,7 @@ export default function useScrollMode({
     const held = readPlaceTop(scrollEl, readPlaceRef.current)
     const past = held == null ? -1 : scrollEl.scrollTop - held
     readPlaceRef.current = readPlaceFromScroll(
-      scrollEl, listEl, past >= 0 && past < 2 ? held : scrollEl.scrollTop,
+      scrollEl, listEl, past >= 0 && past < 2 ? held : scrollEl.scrollTop, modeRef.current,
     )
   }, [])
 
@@ -1650,6 +1651,13 @@ export default function useScrollMode({
       if (!explicitSemantic && !layoutOwnsScroll(authorityVersion)) {
         deferLayoutUntilReaderYields(authorityVersion)
         return
+      }
+      // Transfer before any layout write can measure the emptied slot as
+      // the new reading position. Both full sync and resize come through here.
+      const hold = replyHoldAfterFold(scrollEl, modeRef.current, readPlaceRef.current)
+      if (hold !== modeRef.current) {
+        transitionMode(hold, 'layout:reply-fold')
+        lastAnchorTopRef.current = null
       }
       const composerHeight = footRef.current ? restingFootHeight(footRef.current) : undefined
       if (chatRef.current && Number.isFinite(composerHeight)) {
