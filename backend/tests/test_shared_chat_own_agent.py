@@ -337,9 +337,13 @@ def test_a_reply_she_stopped_or_that_was_cut_off_is_never_posted(client, auth, r
   side.ended("run-1", ended)
   side.post()
   assert _sent(calls) == [("guest", "When am I free?")]
+  assert _shared_with_me(client, auth)["agent_broke_off"] is True
+  side.ended("run-2", "running")
+  assert _shared_with_me(client, auth)["agent_broke_off"] is False
   side.say(_asked("Only the dates", cid="c2"), _replied("27 March", run="run-2"))
   side.post()
   assert _sent(calls)[1:] == [("guest", "Only the dates"), ("agent", "27 March")]
+  assert _shared_with_me(client, auth)["agent_broke_off"] is False
 
 
 def test_a_stopped_reply_saved_late_posts_nothing_a_second_time(client, auth, received, side, monkeypatch):  # noqa: F811
@@ -416,6 +420,30 @@ def test_the_server_posts_after_a_turn_and_tries_again_by_itself(client, auth, r
 
   asyncio.run(scenario())
   assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+
+
+def test_her_screen_reads_again_how_a_turn_of_her_agent_ended(client, auth, received, side, monkeypatch):  # noqa: F811
+  monkeypatch.setattr(own_agent_chats, "SWEEP_S", 3600.0)
+  _answer(monkeypatch, Response(200, json={"status": "stored"}))
+
+  async def scenario():
+    running = asyncio.create_task(own_agent_chats.run_posts())
+    await asyncio.sleep(0.1)
+    events = get_system_broadcast().subscribe()
+    try:
+      for chat_id in ("another-chat", side.id):
+        get_system_broadcast().publish({"type": "chat_run_finished", "chatId": chat_id})
+      heard = []
+      async with asyncio.timeout(5):
+        while len(heard) < 3:
+          heard.append((await events.get())["type"])
+      return heard
+    finally:
+      get_system_broadcast().unsubscribe(events)
+      running.cancel()
+      await asyncio.gather(running, return_exceptions=True)
+
+  assert asyncio.run(scenario()) == ["chat_run_finished", "chat_run_finished", "chat_invites_changed"]
 
 
 def test_a_lookup_that_fails_once_does_not_end_the_posting(client, auth, received, side, monkeypatch):  # noqa: F811

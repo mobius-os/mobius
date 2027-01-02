@@ -8066,7 +8066,6 @@ export default function ChatView({
         {!readOnly && (composerTop || sharedTop)?.({
           working: turnActive,
           waiting: hasPendingQuestion || shownOwnerRequests.length > 0 || !!pendingResumeBlock,
-          brokeOff: !hasUnloadedNewer && !!endingError(recoveryMessages),
           started: messages.length > 0,
           rows: messages.length,
           takeText: takeComposerText,

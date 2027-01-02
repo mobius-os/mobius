@@ -10,7 +10,8 @@ approval there; nobody else does, and none of it is sent anywhere.
 What she and her agent say in it, and only that, is posted to the shared chat
 in order, by this Möbius (``post_owed``): what she asked, and each reply once
 its turn completed. A reply she stopped, or that failed or was cut off, stays
-here: she sees what it says, and it can't be taken back once posted. While it
+here, and her screen says so (``broke_off``): she sees what it says, and it
+can't be taken back once posted. While it
 works, that agent can show everyone a short note (``routes/chat_invites``,
 ``notes``): a line it writes for them, never one of its steps.
 ``ReceivedChatInvite.agent_posted_seq`` counts the rows of her agent's chat
@@ -40,7 +41,7 @@ from app.chat_message_identity import assistant_message_run_id
 from app.chat_visibility import coerce_agent_settings
 from app.database import SessionLocal
 from app.prompt_blocks import as_block_data
-from app.run_state import run_is_latest
+from app.run_state import latest_run, run_is_latest
 
 log = logging.getLogger("moebius.own_agent_chats")
 
@@ -161,6 +162,13 @@ def _reply_completed(db: Session, reply: dict) -> bool | None:
   if run is None or run.status in models.TERMINAL_RUN_STATUSES:
     return run is not None and run.status == "completed"
   return None if run_is_latest(db, run) else False
+
+
+def broke_off(db: Session, chat_id: str | None) -> bool:
+  """Whether the newest turn in her agent's chat ended without completing, so
+  what it wrote is not in the shared chat."""
+  run = latest_run(db, chat_id) if chat_id else None
+  return run is not None and run.status in models.TERMINAL_RUN_STATUSES and run.status != "completed"
 
 
 def _next_owed(invite_id: str) -> Owed | None:
@@ -329,8 +337,11 @@ async def run_posts() -> None:
         async with asyncio.timeout(RETRY_FIRST_S / 3):
           event = await events.get() or {}
         if event.get("type") in ("chat_run_started", "chat_run_finished"):
-          for invite_id in await asyncio.to_thread(_with_agent_chat, str(event.get("chatId"))):
+          invite_ids = await asyncio.to_thread(_with_agent_chat, str(event.get("chatId")))
+          for invite_id in invite_ids:
             posts.send(invite_id)
+          if invite_ids:  # for ``broke_off``
+            get_system_broadcast().publish({"type": "chat_invites_changed"})
       except TimeoutError:
         continue
       except Exception as exc:

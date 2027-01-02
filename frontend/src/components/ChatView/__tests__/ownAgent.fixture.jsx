@@ -102,7 +102,7 @@ if (inFrame) {
   const mine = detail('mine', 'Your agent: Weekend in Lisbon', [])
   const invite = {
     id: 'i-1', chat_id: 'trip', from_handle: '@alice', chat_title: 'Weekend in Lisbon', activity_at: iso(200000),
-    agent_chat_id: params.has('made') ? 'mine' : null, agent_unposted: false,
+    agent_chat_id: params.has('made') ? 'mine' : null, agent_unposted: false, agent_broke_off: false,
   }
   window.agentChatsAsked = 0
   window.asked = []
@@ -121,7 +121,7 @@ if (inFrame) {
   }
   // As a server ends a turn: its words, its error or open question and the end
   // come over the stream, which by then has reached the page.
-  window.agentDone = async (content, { request = null, error = null } = {}) => {
+  window.agentDone = async (content, { request = null, error = null, stopped = false } = {}) => {
     while (!stream) await new Promise(resolve => setTimeout(resolve, 20))
     window.agentSays({ type: 'text', content, text_item_id: 't-1' })
     const steps = { type: 'tool', tool: 'Bash', tool_use_id: 't1', input: 'Check your calendar for March', output: 'ok', status: 'done' }
@@ -144,6 +144,8 @@ if (inFrame) {
     said = []
     changed('chat_run_finished')
     mine.run_id = null
+    invite.agent_broke_off = !!error || stopped
+    system.send({ type: 'chat_invites_changed' })
   }
   window.posted = on => {
     invite.agent_unposted = !on
@@ -174,9 +176,13 @@ if (inFrame) {
       const message = { role: 'user', id: `m-${window.asked.length}`, cid: body.cid, ts: Date.now(), content: body.content }
       const run = `run-${window.asked.length}`
       mine.messages = [...mine.messages, message]
+      invite.agent_broke_off = false
       Object.assign(mine, { total: mine.messages.length, running: true, run_id: run, run_status: 'running', active_assistant_message_id: run })
       changed('chat_run_started')
       return json({ status: 'started', run_id: run, message, assistant_message_id: run }, 202)
+    }
+    if (path === '/api/chat/stop') {
+      return window.agentDone('You have nothing on', { stopped: true }).then(() => json({ stopped: true }))
     }
     if (path === '/api/chats/mine/stream' && mine.running) {
       return respondStream(() => eventStream(controller => {

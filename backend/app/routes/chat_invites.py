@@ -350,7 +350,7 @@ def _changed() -> None:
     pass  # a screen that missed it reads them at its next look
 
 
-def _view(row: models.ReceivedChatInvite) -> dict:
+def _view(db: Session, row: models.ReceivedChatInvite) -> dict:
   return {
     "id": row.id, "from_handle": row.from_handle, "chat_title": row.chat_title,
     "status": row.status, "received_at": _iso(row.received_at), "expires_at": _iso(row.expires_at),
@@ -359,9 +359,11 @@ def _view(row: models.ReceivedChatInvite) -> dict:
     # host's, so her chat list only moves for what she did.
     **({
       "chat_id": row.remote_chat_id, "activity_at": _iso(row.last_wrote_at or row.responded_at or row.received_at),
-      # Her own agent's side of it (``own_agent_chats``), and whether something
-      # she or it said has not reached the chat yet.
+      # Her own agent's side of it (``own_agent_chats``), whether something she
+      # or it said has not reached the chat yet, and whether its last answer
+      # never will.
       "agent_chat_id": row.agent_chat_id, "agent_unposted": bool(row.agent_unposted),
+      "agent_broke_off": own_agent_chats.broke_off(db, row.agent_chat_id),
     } if row.status == "accepted" and row.remote_chat_id else {}),
   }
 
@@ -390,8 +392,8 @@ def list_received(_: Principal = Depends(get_told_owner), db: Session = Depends(
     models.ReceivedChatInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedChatInvite.received_at.desc()).all()
   return {
-    "invitations": [_view(r) for r in rows if r.status == "pending" and r.expires_at > now],
-    "shared_with_me": [_view(r) for r in rows if r.status == "accepted"],
+    "invitations": [_view(db, r) for r in rows if r.status == "pending" and r.expires_at > now],
+    "shared_with_me": [_view(db, r) for r in rows if r.status == "accepted"],
   }
 
 
@@ -408,7 +410,7 @@ def _accept_target(invite_id: str) -> tuple[dict | None, str | None, str, str, s
   with SessionLocal() as db:
     row = _received(db, invite_id)
     if row.status == "accepted":
-      return _view(row), None, "", "", ""
+      return _view(db, row), None, "", "", ""
     if row.status != "pending" or row.expires_at <= now_naive_utc():
       raise HTTPException(410, "That invitation has expired.")
     secret = sealed_secrets.unseal(SEALED, row.invite_secret_sealed)
@@ -444,7 +446,7 @@ def _mark_accepted(invite_id: str, chat_id: str, guest_pass: str) -> dict:
           row.agent_chat_id, row.agent_posted_seq = ended.agent_chat_id, ended.agent_posted_seq
         db.delete(ended)
       db.commit()
-    view = _view(row)
+    view = _view(db, row)
   _changed()
   return view
 
@@ -475,7 +477,7 @@ def _mark_declined(invite_id: str) -> tuple[dict, str | None, str]:
     row.responded_at = now_naive_utc()
     row.invite_secret_sealed = None
     db.commit()
-    view, host = _view(row), row.from_host
+    view, host = _view(db, row), row.from_host
   _changed()
   return view, secret, host
 

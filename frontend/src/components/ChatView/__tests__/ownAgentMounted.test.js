@@ -154,7 +154,7 @@ test('a question of her agent’s gets more room and stays until she answers', {
 })
 
 for (const width of [360, 1280]) {
-  test(`an answer that breaks off stays where she sees why, until she asks again (${width}px)`, { skip }, async t => {
+  test(`an answer that breaks off or that she stops stays where she sees it, until she asks again (${width}px)`, { skip }, async t => {
     const { page, errors, shared, own, shot, openShared } = await open(t, 'chat=notes&made=1', { width })
     await openShared()
     await shared.getByRole('radio', { name: 'Your agent' }).click()
@@ -181,6 +181,15 @@ for (const width of [360, 1280]) {
     await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
     await ask('And now?', 2)
     await page.locator('.received-chat--steps').waitFor()
+    await own.getByText('Everyone here reads what you ask, its notes and its answer.').waitFor()
+    await own.getByRole('button', { name: /^Stop/ }).first().click()
+    await line.waitFor()
+    await page.waitForTimeout(2500)
+    await settled(page)
+    assert.equal(await page.locator('.received-chat--steps').count(), 1, 'nor does one she stopped')
+    assert.ok((await own.getByText('You have nothing on').last().boundingBox()).y > covered, 'what it wrote is in sight')
+    await shot('stopped')
+    await ask('Only the dates', 3)
     await own.getByText('Everyone here reads what you ask, its notes and its answer.').waitFor()
     await page.evaluate(() => window.agentDone('You’re free **27–29 March**.'))
     await page.locator('.received-chat--steps').waitFor({ state: 'detached' })

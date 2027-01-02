@@ -126,10 +126,11 @@ export function useOwnAgent(invite, frame) {
   }, [frame, pick, tell])
 
   // Her agent's steps show by themselves while it works or needs her, and fold
-  // once its answer is in the chat; one that broke off with an error never gets
-  // there, so they stay and say why. Her own press wins until that changes.
+  // once its answer is in the chat; one that failed or that she stopped never
+  // gets there, so they stay. Her own press wins until that changes.
   const unposted = !!invite?.agent_unposted
-  const [{ working, waiting, brokeOff }, setActivity] = useState({})
+  const [{ working, waiting }, setActivity] = useState({})
+  const brokeOff = !!invite?.agent_broke_off && !working
   const [open, setOpen] = useState(false)
   const wasBusy = useRef(false)
   const busy = working || waiting || brokeOff || unposted
@@ -151,7 +152,7 @@ export function useOwnAgent(invite, frame) {
   const draftTaken = useCallback(() => setDraft(''), [])
   return {
     chatId, shown, kept: kept && !!chatId, switches, draft, draftTaken, pick, drop, taskMoved,
-    open, waiting, unposted, toggle, setActivity,
+    open, waiting, unposted, brokeOff, toggle, setActivity,
   }
 }
 
@@ -164,10 +165,10 @@ export function ownAgentClass({ shown, open, waiting }) {
 /** The row above her agent's message box. It follows what the chat below is
  * doing (`state`, from ChatView's `composerTop`) and tells its host. */
 function OwnComposerTop({ state, own, shared, paneRef, sharer }) {
-  const { switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
-  const { working, waiting, brokeOff, started, takeText, addText, focus } = state
+  const { switches, draft, draftTaken, drop, open, unposted, brokeOff, toggle, setActivity } = own
+  const { working, waiting, started, takeText, addText, focus } = state
   const rowRef = useRef(null)
-  useEffect(() => { setActivity({ working, waiting, brokeOff }) }, [setActivity, working, waiting, brokeOff])
+  useEffect(() => { setActivity({ working, waiting }) }, [setActivity, working, waiting])
   // The space this chat's foot takes at the pane's bottom, which grows with a
   // long draft, waiting messages or a wait card: the frame above ends there.
   useLayoutEffect(() => {
@@ -222,16 +223,16 @@ function OwnComposerTop({ state, own, shared, paneRef, sharer }) {
  * `shared` the task there and `stop` (ReceivedChatPane.jsx). */
 export default function OwnAgent({ own, shared, active, sharer, paneRef, renderChat }) {
   // The chat view keeps its drawing until one of these changes.
-  const { chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
+  const { chatId, switches, draft, draftTaken, drop, open, unposted, brokeOff, toggle, setActivity } = own
   const composerTop = useCallback(state => (
     <OwnComposerTop
       state={state}
-      own={{ chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity }}
+      own={{ chatId, switches, draft, draftTaken, drop, open, unposted, brokeOff, toggle, setActivity }}
       shared={shared}
       paneRef={paneRef}
       sharer={sharer}
     />
-  ), [chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity, shared, paneRef, sharer])
+  ), [chatId, switches, draft, draftTaken, drop, open, unposted, brokeOff, toggle, setActivity, shared, paneRef, sharer])
   return (
     <div className="own-agent" inert={!own.shown || undefined} aria-hidden={!own.shown || undefined}>
       {renderChat(chatId, { active: active && own.shown, composerTop })}
