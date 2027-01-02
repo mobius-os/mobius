@@ -523,10 +523,10 @@ def test_provider_success_receipts_exact_dependency_and_kept_side_question_toget
   get_writer().submit(AppendSideQuestion(chat_id=chat.id, cid="side-1",
     question="Which checks?", answer="The focused checks.", provider="claude")).result(timeout=5)
   get_writer().submit(AcknowledgeProviderSuccess(chat_id=chat.id, run_token=run.id,
-    dependency_results=(row.id,), side_question_cids=("side-1",))).result(timeout=5)
+    dependency_results=(row.id,), context_cids=("side-1",))).result(timeout=5)
   db.expire_all()
   assert row.result_disposition == "delivered" and row.received_run_id == run.id
-  assert transcript_rows.owed_side_questions(db, db.get(models.Chat, chat.id)) == []
+  assert transcript_rows.owed_context(db, db.get(models.Chat, chat.id)) == []
 
 
 @pytest.mark.asyncio

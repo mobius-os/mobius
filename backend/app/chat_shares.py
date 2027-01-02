@@ -5,7 +5,9 @@ subscription. A guest (``models.ChatShareMember``) writes in it through a
 chat-only embedded session (``routes/chat_embed``, operations
 ``GUEST_OPERATIONS``) that names them; nothing else of the owner's Möbius is
 reachable with it. Who wrote each message is stamped by the chat writer
-(``chat_authors``).
+(``chat_authors``). A guest's own agent, on their own Möbius, can answer in it
+too: its messages come with the guest's pass, under their name, and never
+start the owner's agent (``routes/chat_shares``, ``agent-messages``).
 
 - Inviting makes a member and a one-use invitation (``invite``). The secret
   goes to the invitee's Möbius by handle, or, when that cannot take it, to
@@ -44,6 +46,8 @@ INVITE_TTL = timedelta(days=7)
 # People one chat may have at once (joined or invited), so one chat cannot
 # become a broadcast list. Not a security boundary.
 MAX_PEOPLE = 20
+# One message of a guest's own agent, as long as a kept side answer may be.
+MAX_AGENT_MESSAGE_CHARS = 20_000
 GONE = "This invitation is invalid or has expired."
 ACCESS_ENDED = "Your access to this chat has ended."
 

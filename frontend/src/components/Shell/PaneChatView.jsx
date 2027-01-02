@@ -45,6 +45,7 @@ function PaneChatView({
   externalRunSignal,
   composerRequest,
   onComposerRequestHandled,
+  composerTop = null,
   onSystemEvent,
   markStreamingStart,
   markStreamingEnd,
@@ -186,6 +187,7 @@ function PaneChatView({
         onOwnerActivity={handleOwnerActivity}
         composerRequest={composerRequest}
         onComposerRequestHandled={onComposerRequestHandled}
+        composerTop={composerTop}
         onDisplayReady={onDisplayReady ? handleDisplayReady : null}
         archived={archived}
         onRestoreArchived={setChatArchived ? handleRestoreArchived : undefined}

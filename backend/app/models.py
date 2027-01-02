@@ -1976,6 +1976,12 @@ class ReceivedChatInvite(Base):
   pass_sealed = Column(Text, nullable=True)
   # When this owner last wrote in the chat, which places it among her chats.
   last_wrote_at = Column(DateTime, nullable=True)
+  # Where her own agent works for her in this chat: a hidden chat of this
+  # Möbius (``own_agent_chats``), and how many of its rows were dealt with when
+  # posting what they said there; ``agent_unposted`` after a post failed.
+  agent_chat_id = Column(String(64), nullable=True, index=True)
+  agent_posted_seq = Column(Integer, nullable=False, default=0, server_default="0")
+  agent_unposted = Column(Boolean, nullable=False, default=False, server_default="0")
 
 
 class AgentRelayGrant(Base):

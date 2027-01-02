@@ -6,7 +6,7 @@ answer, and the provider never saves it. Asking never joins the chat's queue
 or interrupts a running turn. Nothing reaches the transcript unless the owner
 adds the answer (``chat_writer.AppendSideQuestion``); an added answer is a
 ``side_question`` row that the agent receives once, at the start of its next
-successful turn (``owed_side_questions`` and the provider-success ack).
+successful turn (``transcript_rows.owed_context`` and the provider-success ack).
 """
 
 from __future__ import annotations

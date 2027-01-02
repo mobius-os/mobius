@@ -122,13 +122,15 @@ test('the public page keeps only allow-listed fields', () => {
       { cid: 'c2', role: 'assistant', ts: 2, author: null, text: 'Hello', tool_calls: [{}] },
       { cid: 'c3', role: 'tool', text: 'output' },
       { cid: 'c4', role: 'assistant', text: '' },
+      { cid: 'c5', role: 'user', author: { handle: null, role: 'guest_agent', label: '@alice’s agent' }, text: 'Booked' },
     ],
   })
   assert.deepEqual(view, {
     title: 'Trip plan',
     messages: [
-      { cid: 'c1', role: 'user', author: '@alice', text: 'Hi' },
-      { cid: 'c2', role: 'assistant', author: '', text: 'Hello' },
+      { cid: 'c1', role: 'user', author: '@alice', markdown: false, text: 'Hi' },
+      { cid: 'c2', role: 'assistant', author: '', markdown: true, text: 'Hello' },
+      { cid: 'c5', role: 'user', author: '@alice’s agent', markdown: true, text: 'Booked' },
     ],
   })
 })

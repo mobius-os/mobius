@@ -580,6 +580,89 @@ test('a guest watches a reply arrive with one plain line while the agent works',
   } finally { await context.close() }
 })
 
+// Who reads a guest's own agent, and what they call it.
+for (const [who, query, label, width] of [
+  ['the owner', 'chat=trip&agent=1', '@alice’s agent', 426],
+  ['the owner on a desktop', 'chat=trip&agent=1', '@alice’s agent', 1280],
+  ['its own person', 'as=guest&agent=1', 'Your agent', 426],
+  ['the public page', 'page=public&agent=1', '@alice’s agent', 426],
+]) {
+  test(`${who} sees another Möbius’s agent as neither a person nor the chat’s agent`, { skip }, async () => {
+    const { context, page, errors } = await open(query, { width })
+    const row = page.locator('.chat__msg--user', { hasText: 'I checked Alice’s calendar' })
+    try {
+      await row.waitFor({ timeout: 60000 })
+      await settled(page)
+      assert.equal(await row.locator('.chat__author').textContent(), label)
+      assert.match(await row.getAttribute('class'), /chat__msg--others/, 'on the reply side, outlined')
+      assert.equal(await row.locator('strong').textContent(), '27–29 March', 'it writes Markdown')
+      assert.equal(await row.locator('li').count(), 2)
+      const box = await row.locator('.chat__text--user').boundingBox()
+      assert.ok(box.x >= 0 && box.x + box.width <= width, 'the bubble fits the screen')
+      await row.scrollIntoViewIfNeeded()
+      await shot(page, `agent-${width}-${who.replace(/\W+/g, '-')}`)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  })
+}
+
+test('what a guest’s agent says appears without a reload, also while a reply is being written', { skip }, async () => {
+  const idle = await open('chat=trip')
+  try {
+    await idle.page.getByText('Two nights in a guesthouse', { exact: false }).waitFor({ timeout: 60000 })
+    await settled(idle.page)
+    // What looks like a tag or a runnable block is shown as text, never applied.
+    await idle.page.evaluate(() => window.agentSays('Her card <b>works</b> there.\n\n```mobius-live Card\n<p>hello</p>\n```'))
+    await idle.page.getByText('Her card <b>works</b> there.').waitFor()
+    await idle.page.getByText('<p>hello</p>').waitFor()
+    assert.equal(await idle.page.locator('[data-chat-id="trip"] iframe').count(), 0)
+    assert.deepEqual(idle.errors, [])
+  } finally { await idle.context.close() }
+  for (const query of ['chat=trip&live=1', 'as=guest&live=1']) {
+    const { context, page, errors } = await open(query)
+    const send = event => page.evaluate(sent => window.chatEvent(sent), event)
+    try {
+      await page.getByText('Which train back on Sunday?').waitFor({ timeout: 60000 })
+      await page.waitForFunction(() => { try { window.chatEvent({ type: 'catch_up_done' }); return true } catch { return false } })
+      await send({ type: 'text', content: 'The 18:41 from Sintra' })
+      await page.getByText('The 18:41 from Sintra').waitFor()
+      await page.evaluate(() => window.agentSays('Alice’s pass covers that train.'))
+      await page.getByText('Alice’s pass covers that train.').waitFor()
+      // The reply goes on where it was, once, below what arrived.
+      await send({ type: 'text', content: ' gets you back for dinner.' })
+      const reply = page.getByText('The 18:41 from Sintra gets you back for dinner.')
+      await reply.waitFor()
+      assert.equal(await reply.count(), 1)
+      const top = async locator => (await locator.boundingBox()).y
+      assert.ok(await top(page.getByText('Alice’s pass covers that train.')) < await top(reply), query)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  }
+})
+
+for (const width of [390, 1280]) {
+  test(`what a guest and their agent say below a paused reply leaves the owner’s Resume working (${width}px)`, { skip }, async () => {
+    const { context, page, errors } = await open('chat=trip&paused=1', { width })
+    try {
+      await page.getByText('You’re free 27–29 March.').waitFor({ timeout: 60000 })
+      await settled(page)
+      const resume = page.locator('.chat__msg--assistant').getByRole('button', { name: 'Resume' })
+      assert.equal(await resume.count(), 1)
+      await resume.scrollIntoViewIfNeeded()
+      await shot(page, `paused-${width}`)
+      await resume.click()
+      await page.getByText('Booked: two nights near Graça.').waitFor()
+      await settled(page)
+      // The pause stays where it happened, as a record nobody can press.
+      assert.equal(await resume.count(), 0)
+      const top = async text => (await page.getByText(text, { exact: false }).first().boundingBox()).y
+      assert.ok(await top('Paused') < await top('Which weekend am I free?'))
+      await shot(page, `resumed-${width}`)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  })
+}
+
 test('a guest’s message names them for the owner even when only theirs are loaded', { skip }, async () => {
   const { context, page, errors } = await open('chat=trip&sheet=people&alone=1')
   try {

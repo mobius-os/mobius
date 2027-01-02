@@ -2,7 +2,8 @@
    any chat (Shell.jsx). Its grant comes from this Möbius
    (`/api/chat-invites/{id}/open`), which asks the other person's Möbius with
    the guest pass it keeps; the frame then sends its calls through this
-   Möbius's relay. The pass never reaches the page. */
+   Möbius's relay. The pass never reaches the page. Her own agent can be asked
+   here too, from her own Möbius (OwnAgent.jsx). */
 import { useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
@@ -14,6 +15,7 @@ import { RECEIVED_CHATS_KEY } from '../../lib/receivedChats.js'
 import { SurfaceLoading } from '../ErrorBoundary/LazySurface.jsx'
 import Button from '../ui/Button.jsx'
 import { shareEnded } from './chatGuestPass.js'
+import OwnAgent, { ownAgentClass, useOwnAgent } from './OwnAgent.jsx'
 import '../Projects/ProjectShare.css'
 import './ReceivedChats.css'
 
@@ -21,7 +23,7 @@ import './ReceivedChats.css'
 // refusals, some four seconds in, the pane says what it is waiting for.
 const SAY_AFTER_FAILURES = 4
 
-function ReceivedFrame({ inviteId, chatId, onReady, onEnded, onFailure, onProblem }) {
+function ReceivedFrame({ inviteId, chatId, handleRef, onReady, onEnded, onFailure, onProblem }) {
   const mountRef = useRef(null)
   const told = useRef(null)
   told.current = { onReady, onEnded, onFailure, onProblem }
@@ -48,7 +50,7 @@ function ReceivedFrame({ inviteId, chatId, onReady, onEnded, onFailure, onProble
         else told.current.onFailure()
       },
     })
-      .then(opened => { if (gone) opened.destroy(); else handle = opened })
+      .then(opened => { if (gone) opened.destroy(); else { handle = opened; handleRef.current = opened } })
       .catch(cause => {
         if (gone) return
         if (shareEnded(cause?.message)) told.current.onEnded()
@@ -56,16 +58,22 @@ function ReceivedFrame({ inviteId, chatId, onReady, onEnded, onFailure, onProble
       })
     return () => {
       gone = true
+      handleRef.current = null
       handle?.destroy()
     }
-  }, [inviteId, chatId])
+  }, [inviteId, chatId, handleRef])
   return <div className="received-chat__frame" ref={mountRef} />
 }
 
 // `invite` is the chat's row in the owner's list: null while that loads, when
 // it could not (`listFailed`), and for the moment between leaving and closing.
-export default function ReceivedChatPane({ invite, listFailed = false }) {
+// `active` is whether the pane is on screen, `renderChat` draws one of the
+// owner's own chats (OwnAgent).
+export default function ReceivedChatPane({ invite, listFailed = false, active = true, renderChat }) {
   const queryClient = useQueryClient()
+  const paneRef = useRef(null)
+  const frameRef = useRef(null)
+  const own = useOwnAgent(invite, frameRef)
   // 'opening' | 'open' | 'ended' | 'problem'
   const [opened, setState] = useState('opening')
   const [failures, setFailures] = useState(0)
@@ -92,7 +100,10 @@ export default function ReceivedChatPane({ invite, listFailed = false }) {
     )
   }
   return (
-    <div className="received-chat">
+    <div ref={paneRef} className={`received-chat${ownAgentClass(own)}`}>
+      {own.kept && state === 'open' && (
+        <OwnAgent own={own} active={active} sharer={sharer} paneRef={paneRef} renderChat={renderChat} />
+      )}
       {state === 'opening' && (failures < SAY_AFTER_FAILURES ? <SurfaceLoading label="Opening chat" /> : (
         <p className="received-chat__waiting" role="status">{sharer}’s Möbius isn’t answering. Still trying…</p>
       ))}
@@ -100,6 +111,7 @@ export default function ReceivedChatPane({ invite, listFailed = false }) {
         <ReceivedFrame
           inviteId={invite.id}
           chatId={invite.chat_id}
+          handleRef={frameRef}
           onReady={() => {
             setState('open')
             setFailures(0)

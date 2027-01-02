@@ -1,3 +1,18 @@
+/** What a shared chat's guest and their own agent say to each other in it: what
+ * they asked (`guest_ask`) and what it wrote (`guest_agent`). Neither is said
+ * to this chat's agent. */
+export function isGuestSideMessage(message) {
+  return message?.kind === 'guest_ask' || message?.kind === 'guest_agent'
+}
+
+/** A user-slot row's words as the screen shows them. Only a person's message
+ * to this chat's agent carries hidden augmentation: in what a guest and their
+ * own agent say, text that looks like it is shown, so nobody is told less than
+ * the chat's agent is. */
+export function shownUserText(message, text = message.content) {
+  return isGuestSideMessage(message) ? (text || '') : stripAugmentation(text || '')
+}
+
 export function stripAugmentation(text) {
   let cleaned = text.replace(/\s*<agent_experience>[\s\S]*?<\/agent_experience>\s*/g, '\n\n')
   // An embedded app (window.mobius.chat getContext) appends a compact

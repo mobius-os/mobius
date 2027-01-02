@@ -803,6 +803,8 @@ class RuntimeSupervisors:
     self._spawn("wedged-marker-sweep", wedged_marker_loop())
     self._spawn("reset-park-sweep", reset_park_loop())
     self._spawn("chat-wait-sweep", chat_wait_loop())
+    from app.own_agent_chats import run_posts
+    self._spawn("own-agent-posts", run_posts())
     self._spawn(
       "delegation-startup-recovery", delegation_startup_recovery_loop(),
     )

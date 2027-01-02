@@ -79,6 +79,7 @@ import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '..
 import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat } from '../../lib/projectChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
+import { ownAgentPicks } from '../../lib/ownAgentPicks.js'
 import { RECEIVED_CHATS_KEY, receivedChatRows, receivedChatsQuery, receivedChatTitle } from '../../lib/receivedChats.js'
 import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectRefresh.js'
 import {
@@ -402,6 +403,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const beforeRestoreRouteRef = useRef(null)
   const openEmptyChatHomeRef = useRef(null)
   const showInProjectRef = useRef(null)
+  const showInReceivedRef = useRef(null)
   const homeProjectRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
@@ -434,6 +436,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     dragActiveRef,
     openEmptyChatHomeRef,
     showInProjectRef,
+    showInReceivedRef,
     homeProjectRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
@@ -1860,6 +1863,35 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // closeRemoteChat reads nothing that changes; listing it would re-run on every render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [receivedLiveFetched, receivedRowByRef, renderedRemoteChatIds])
+
+  // Her own agent works on such a chat in a chat that only shows inside it
+  // (ChatShare/OwnAgent.jsx). A notification or link to that one opens the
+  // shared chat instead, with her agent picked: at once, as leaving the shared
+  // chat even for a moment would lose what she was typing there.
+  showInReceivedRef.current = chatId => {
+    const row = receivedRows.find(({ invite }) => String(invite.agent_chat_id) === chatId)
+    if (!row) return null
+    ownAgentPicks.set(row.invite.id, true)
+    return row.invite.id
+  }
+  // One that opened before this list was read moves there now.
+  useEffect(() => {
+    const slot = workspace.singleScreen
+    for (const { invite } of receivedRows) {
+      const tab = invite.agent_chat_id && tabModel.makeTab('chat', invite.agent_chat_id)
+      if (!tab) continue
+      const inFront = activeView === 'chat' && String(activeChatId) === tab.id
+      const shown = inFront || (slot?.kind === 'chat' && String(slot.id) === tab.id)
+        || openTabs.some(open => open.kind === 'chat' && String(open.id) === tab.id)
+      if (!shown) continue
+      ownAgentPicks.set(invite.id, true)
+      if (inFront) navTo('remote-chat', { inviteId: invite.id })
+      tombstoneRoute(tab.kind, tab.id)
+      dispatchWorkspace({ type: 'CLOSE_TAB', tabKey: tabModel.tabKey(tab), reason: 'deleted' })
+    }
+  // As above: navTo and the rest read only refs.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [receivedRows, openTabs, workspace.singleScreen, activeView, activeChatId])
 
   // Make a chat one of its project's own: label it for the project, list it
   // there if its list is from before it joined, and take it off this Möbius's
@@ -5301,11 +5333,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     startUserNewChatPresentation({ forceNew: true, fromHistory: true })
   }
 
-  // A project's chat tab hosts the same chat view a shell pane would, wired to
-  // the same shell services (keep its props in step with the pane's
-  // PaneChatView below). The project keeps the tab mounted while hidden, so
-  // `active` pauses its runtime instead of unmounting it.
-  function renderProjectChat(chatId, { projectId, active, newChat, paneId }) {
+  // A project's chat tab, and the owner's own agent in a chat shared with her,
+  // host the same chat view a shell pane would, wired to the same shell
+  // services (keep its props in step with the pane's PaneChatView below). They
+  // keep it mounted while hidden, so `active` pauses its runtime instead of
+  // unmounting it.
+  function renderHostedChat(chatId, { projectId = null, active, newChat = null, paneId, composerTop = null }) {
     // As in a pane: a settings overlay or a modal drawer owns focus, so the
     // composer request waits until the chat is interactive again.
     const interactive = active && !settingsOverlay && !modalDrawerOpen
@@ -5332,6 +5365,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           externalRunSignal={chatRunSignalFor(chatId)}
           composerRequest={interactive ? composerRequest : null}
           onComposerRequestHandled={interactive ? handleComposerRequestHandled : null}
+          composerTop={composerTop}
           onSystemEvent={handleSystemEvent}
           markStreamingStart={markStreamingStart}
           markStreamingEnd={markStreamingEnd}
@@ -6168,7 +6202,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     ownerInputChatIds={ownerInputChatIds}
                     chatActions={projectChatActions(project)}
                     allowOpenInNewTab={!sharedBrowserAccess}
-                    renderChat={(chatId, { active, newChat }) => renderProjectChat(chatId, {
+                    renderChat={(chatId, { active, newChat }) => renderHostedChat(chatId, {
                       projectId: project.id,
                       active: active && visible,
                       newChat,
@@ -6349,7 +6383,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 recoveryKey={key}
                 onPending={visible ? holdLaunchCover : undefined}
               >
-                <ReceivedChatPane invite={receivedRowByRef.get(ref)?.invite || null} listFailed={receivedChats.isError} />
+                <ReceivedChatPane
+                  invite={receivedRowByRef.get(ref)?.invite || null}
+                  listFailed={receivedChats.isError}
+                  active={visible}
+                  renderChat={(chatId, { active, composerTop }) => renderHostedChat(chatId, {
+                    active, composerTop, paneId: paned?.paneId ?? null,
+                  })}
+                />
               </LazySurface>
               </PaneHostProvider>
             </div>

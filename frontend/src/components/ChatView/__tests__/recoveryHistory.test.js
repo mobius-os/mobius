@@ -31,6 +31,23 @@ test('a recompute over the same rows reuses the combined resume row', () => {
   assert.equal(display(rows)[1], display(rows)[1])
 })
 
+test('a pause resumed below context added after it becomes a record in its place', () => {
+  const said = ['side_question', 'guest_ask', 'guest_agent'].map(kind => ({ role: 'user', kind, content: 'Is Saturday free?' }))
+  const shown = display([pause(), ...said, resume()])
+  assert.deepEqual(shown[0].blocks.map(block => block.type), ['pause_record'])
+  assert.equal(shown[0].hidden, undefined)
+  assert.deepEqual(shown.slice(1, 4), said)
+  assert.equal(shown[4].recovery_events, undefined)
+  // Also while the resumed run has no row yet.
+  const running = supersedeResumedPauseBlocks([{ ...pause(), id: 'r1' }, ...said], {
+    running: true, activeAssistantMessageId: 'r2', streamAssistantMessageId: 'r2',
+  })
+  assert.equal(running[0].blocks[0].type, 'pause_record')
+  // A person's message in between took the turn: that pause was never resumed.
+  const asked = [pause(), { role: 'user', content: 'Something else.' }, resume()]
+  assert.equal(supersedeResumedPauseBlocks(asked), asked)
+})
+
 test('peer notes and helper results between pause and resume stay between them', () => {
   const note = [{ id: 'n', type: 'peer_message' }]
   const carrier = { role: 'user', hidden: true, kind: 'delegation_result', blocks: [] }

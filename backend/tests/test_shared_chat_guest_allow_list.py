@@ -284,13 +284,15 @@ def test_a_guest_session_reaches_no_route_outside_the_table(client, chat, guest)
       if anonymous.status_code not in (401, 403):
         continue  # open to anyone (public link, health, invitations by secret)
       reached.append((method, path, res.status_code))
-  # The guest pass's own route reads its body before the pass: with a valid
+  # The guest pass's own routes read their body before the pass: with a valid
   # body, a session token is refused there too.
-  pass_route = ("POST", "/api/chat-guests/embed-capability")
-  if any(item[:2] == pass_route for item in reached):
-    res = client.post(pass_route[1], headers=guest["headers"], json={"instance_id": "guest-instance-0009"})
+  for path, body in (
+    ("/api/chat-guests/embed-capability", {"instance_id": "guest-instance-0009"}),
+    ("/api/chat-guests/agent-messages", {"cid": "0c9d5f0e-6a43-4a0f-9d8e-2f6f3f0b7a11", "content": "Hello"}),
+  ):
+    res = client.post(path, headers=guest["headers"], json=body)
     assert res.status_code in (401, 403), res.text
-    reached = [item for item in reached if item[:2] != pass_route]
+    reached = [item for item in reached if item[:2] != ("POST", path)]
   assert reached == []
 
 

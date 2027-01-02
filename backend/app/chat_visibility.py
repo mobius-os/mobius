@@ -71,12 +71,16 @@ def provider_switch_allowed(chat: models.Chat) -> bool:
   only from the owner, it is a conversation its author drives, so its provider
   is theirs to choose, among the models of whoever pays for it (their own
   subscription for a member by @handle, ``project_guest_chats.pays_own_way``;
-  the owner's for a member by link).
+  the owner's for a member by link). So is the owner's own agent in a chat
+  shared with her: its chat shows inside that one (``own_agent_chats``).
   Keeping this predicate beside drawer visibility gives every route and the
   writer's final commit gate one answer.
   """
   if visible_in_owner_drawer(chat):
     return True
-  from app import project_guest_chats
+  from app import own_agent_chats, project_guest_chats
   db = object_session(chat)
-  return db is not None and project_guest_chats.member_of(db, chat.id) is not None
+  return db is not None and (
+    project_guest_chats.member_of(db, chat.id) is not None
+    or own_agent_chats.shared_chat_of(db, chat.id) is not None
+  )

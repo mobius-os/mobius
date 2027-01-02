@@ -22,6 +22,14 @@ On the invitee's Möbius:
 - ``POST /api/chat-invites/{id}/open {instance_id}``: a one-use embed grant
   for the chat, minted on the host with the guest pass (which never leaves
   this server), and the relay root the frame uses in place of ``/api``.
+- ``POST /api/chat-invites/{id}/agent-messages {cid, content}``: this
+  owner's agent says something in the chat, under this owner's name as
+  "@handle's agent". The host stores it without starting its own agent.
+- ``GET /api/chat-invites/{id}/messages``: what was said in the chat, as
+  words, for this owner's agent (the host's ``chat_words``).
+- ``POST /api/chat-invites/{id}/agent-chat``: where this owner's own agent
+  works for her in the chat (``own_agent_chats``), which also posts there what
+  they say to each other.
 - ``/api/chat-invites/{id}/{key}/<path>``: the relay (``frame_relay``); the
   host decides everything, so a person the host removed loses the relayed
   view on their next call.
@@ -39,7 +47,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from slowapi import Limiter
 from sqlalchemy import text
@@ -47,11 +55,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import (
-  chat_authors, chat_shares, federation_transport, frame_relay, handle_delivery, models, people_pictures,
-  sealed_secrets, settled,
+  chat_authors, chat_shares, federation_transport, frame_relay, handle_delivery, models, own_agent_chats,
+  people_pictures, sealed_secrets, settled,
 )
 from app.database import SessionLocal, get_db
 from app.deps import Principal, acts_for_guest, get_current_owner, get_principal, reject_cross_site
+from app.guest_requests import BAD_ID, SHELL_CID
 from app.net_utils import rate_limit_client
 from app.owner_input import continue_without_answer
 from app.request_body_limits import LARGEST_BODY_BYTES
@@ -139,6 +148,36 @@ class InstanceBody(StrictBody):
   instance_id: str = Field(min_length=16, max_length=160)
 
 
+class AgentMessageBody(StrictBody):
+  # Sending again with the same id and text adds nothing (guest_requests.SHELL_CID).
+  cid: str = Field(max_length=64)
+  content: str = Field(min_length=1, max_length=chat_shares.MAX_AGENT_MESSAGE_CHARS)
+
+
+class Said(BaseModel):
+  model_config = ConfigDict(extra="ignore")
+  at: str | None = Field(default=None, max_length=64)
+  from_: str = Field(alias="from", max_length=80)
+  text: str
+
+
+class OpenQuestion(BaseModel):
+  model_config = ConfigDict(extra="ignore")
+  question: str
+  for_: str = Field(alias="for", max_length=80)
+  options: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ReadBack(BaseModel):
+  """What the host's ``chat_words.read_back`` answers, and nothing else."""
+  model_config = ConfigDict(extra="ignore")
+  title: str
+  messages: list[Said] = Field(max_length=1000)
+  before: int | None = Field(default=None, ge=0)
+  open_questions: list[OpenQuestion] | None = Field(default=None, max_length=200)
+  agent_is_writing: bool | None = None
+
+
 TITLE_MAX = 120
 # Control, format (bidi overrides, zero-width) and line/paragraph separators:
 # a host's title is shown and spoken here, so none of them pass.
@@ -160,7 +199,7 @@ def _iso(value: datetime | None) -> str | None:
   return value.replace(tzinfo=UTC).isoformat() if value is not None else None
 
 
-async def _peer(host: str, path: str, body: dict | None = None, *, guest_pass: str | None = None) -> httpx.Response:
+async def peer(host: str, path: str, body: dict | None = None, *, guest_pass: str | None = None) -> httpx.Response:
   """POST to another Möbius, bounded per wait and as a whole."""
   async with asyncio.timeout(PEER_TOTAL_S):
     return await federation_transport.federation_request(
@@ -232,7 +271,7 @@ async def receive_invitation(request: Request, body: InboxEnvelope, db: Session 
   if not hosts or host not in {h.lower() for h in hosts}:
     raise HTTPException(403, "That invitation didn't come from the sender's Möbius.")
   try:
-    checked = await _peer(host, "/api/chat-invites/check", {"secret": secret})
+    checked = await peer(host, "/api/chat-invites/check", {"secret": secret})
   except PEER_ERRORS as exc:
     raise HTTPException(422, f"Couldn't confirm the invitation with {sender}'s Möbius.") from exc
   if checked.status_code != 200:
@@ -312,6 +351,9 @@ def _view(row: models.ReceivedChatInvite) -> dict:
     # host's, so her chat list only moves for what she did.
     **({
       "chat_id": row.remote_chat_id, "activity_at": _iso(row.last_wrote_at or row.responded_at or row.received_at),
+      # Her own agent's side of it (``own_agent_chats``), and whether something
+      # she or it said has not reached the chat yet.
+      "agent_chat_id": row.agent_chat_id, "agent_unposted": bool(row.agent_unposted),
     } if row.status == "accepted" and row.remote_chat_id else {}),
   }
 
@@ -324,13 +366,17 @@ def get_receiving_owner(principal: Principal = Depends(get_principal)) -> Princi
   return principal
 
 
-@router.get("")
-def list_received(
+def get_told_owner(
   _: models.Owner = Depends(get_current_owner), principal: Principal = Depends(get_principal),
-  db: Session = Depends(get_db),
-):
+) -> Principal:
+  """The owner or her agent, never a shared-browser guest or work one started."""
   if acts_for_guest(principal):
     raise HTTPException(403, "Only the owner sees the chats shared with them.")
+  return principal
+
+
+@router.get("")
+def list_received(_: Principal = Depends(get_told_owner), db: Session = Depends(get_db)):
   now = now_naive_utc()
   rows = db.query(models.ReceivedChatInvite).filter(
     models.ReceivedChatInvite.status.in_(("pending", "accepted")),
@@ -378,14 +424,17 @@ def _mark_accepted(invite_id: str, chat_id: str, guest_pass: str) -> dict:
       row.pass_sealed = sealed_secrets.seal(SEALED, guest_pass)
       row.invite_secret_sealed = None
       # Invited again after being removed: this pass replaces the ended one,
-      # so the same chat is listed once.
-      db.query(models.ReceivedChatInvite).filter(
+      # so the same chat is listed once, and keeps the owner's own agent's chat.
+      for ended in db.query(models.ReceivedChatInvite).filter(
         models.ReceivedChatInvite.id != row.id,
         models.ReceivedChatInvite.status == "accepted",
         models.ReceivedChatInvite.from_host == row.from_host,
         models.ReceivedChatInvite.from_handle == row.from_handle,
         models.ReceivedChatInvite.remote_chat_id == chat_id,
-      ).delete(synchronize_session=False)
+      ).order_by(models.ReceivedChatInvite.responded_at):
+        if ended.agent_chat_id is not None:
+          row.agent_chat_id, row.agent_posted_seq = ended.agent_chat_id, ended.agent_posted_seq
+        db.delete(ended)
       db.commit()
     view = _view(row)
   _changed()
@@ -398,7 +447,7 @@ async def accept_received(invite_id: str, _: Principal = Depends(get_receiving_o
   if view is not None:
     return view
   try:
-    joined = await _peer(host, "/api/chat-guests/join", {"secret": secret, "key": key})
+    joined = await peer(host, "/api/chat-guests/join", {"secret": secret, "key": key})
   except PEER_ERRORS as exc:
     raise HTTPException(502, f"Couldn't reach {sender}'s Möbius. Try again soon.") from exc
   if joined.status_code != 200:
@@ -428,30 +477,39 @@ async def decline_received(invite_id: str, _: Principal = Depends(get_receiving_
   view, secret, host = await settled.run_settled(_mark_declined, invite_id)
   if secret:
     try:
-      await _peer(host, "/api/chat-invites/decline", {"secret": secret})
+      await peer(host, "/api/chat-invites/decline", {"secret": secret})
     except PEER_ERRORS:
       pass  # Best effort: the sender's invitation expires on its own.
   return view
 
 
 @router.delete("/{invite_id}", status_code=204, dependencies=[Depends(reject_cross_site)])
-def leave_received(invite_id: str, background: BackgroundTasks, _: Principal = Depends(get_receiving_owner),
-                   db: Session = Depends(get_db)):
+async def leave_received(invite_id: str, background: BackgroundTasks, _: Principal = Depends(get_receiving_owner),
+                         db: Session = Depends(get_db)):
   """Leave or forget the chat here at once; then, after answering, tell the
-  sender's Möbius (best effort) so it ends this pass and shows that we left."""
-  row = _received(db, invite_id)
-  guest_pass = sealed_secrets.unseal(SEALED, row.pass_sealed) if row.status == "accepted" and row.pass_sealed else None
-  host = row.from_host
-  db.delete(row)
-  db.commit()
+  sender's Möbius (best effort) so it ends this pass and shows that we left.
+  Her own agent's side of it goes with it, stopped if it was working."""
+  await own_agent_chats.close_chat(db, _received(db, invite_id).agent_chat_id)
+  host, guest_pass = await settled.run_settled(_forget, db, invite_id)
   _changed()
   if guest_pass:
     background.add_task(_tell_host_we_left, host, guest_pass)
 
 
+def _forget(db: Session, invite_id: str) -> tuple[str, str | None]:
+  """Take the chat off her list; its host and, when it was open to her, the
+  pass that ends there."""
+  row = _received(db, invite_id)
+  guest_pass = sealed_secrets.unseal(SEALED, row.pass_sealed) if row.status == "accepted" and row.pass_sealed else None
+  host = row.from_host
+  db.delete(row)
+  db.commit()
+  return host, guest_pass
+
+
 async def _tell_host_we_left(host: str, guest_pass: str) -> None:
   try:
-    await _peer(host, "/api/chat-guests/leave", guest_pass=guest_pass)
+    await peer(host, "/api/chat-guests/leave", guest_pass=guest_pass)
   except Exception as exc:  # Best effort: leaving here already happened.
     log.info("telling %s we left failed: %s", host, type(exc).__name__)
 
@@ -464,6 +522,17 @@ def _keep_pass(invite_id: str, guest_pass: str) -> None:
       db.commit()
 
 
+def _guest_pass(row: models.ReceivedChatInvite) -> str:
+  guest_pass = sealed_secrets.unseal(SEALED, row.pass_sealed)
+  if guest_pass is None:
+    raise HTTPException(410, "This chat can't be opened any more.")
+  return guest_pass
+
+
+def _ended(sender: str) -> HTTPException:
+  return HTTPException(410, f"Your access to this chat has ended. Ask {sender} to invite you again.")
+
+
 @router.post("/{invite_id}/open", dependencies=[Depends(reject_cross_site)])
 async def open_received(invite_id: str, body: InstanceBody, _: Principal = Depends(get_receiving_owner),
                         db: Session = Depends(get_db)):
@@ -471,17 +540,15 @@ async def open_received(invite_id: str, body: InstanceBody, _: Principal = Depen
   guest pass stays here: only the grant (60 seconds, one use, this frame)
   reaches the page."""
   row = _received(db, invite_id, "accepted")
-  guest_pass = sealed_secrets.unseal(SEALED, row.pass_sealed)
-  if guest_pass is None:
-    raise HTTPException(410, "This chat can't be opened any more.")
+  guest_pass = _guest_pass(row)
   try:
-    minted = await _peer(
+    minted = await peer(
       row.from_host, "/api/chat-guests/embed-capability", {"instance_id": body.instance_id}, guest_pass=guest_pass,
     )
   except PEER_ERRORS as exc:
     raise HTTPException(502, f"Couldn't reach {row.from_handle}'s Möbius. Try again soon.") from exc
   if minted.status_code in (401, 403, 404, 410):
-    raise HTTPException(410, f"Your access to this chat has ended. Ask {row.from_handle} to invite you again.")
+    raise _ended(row.from_handle)
   if minted.status_code != 200:
     raise HTTPException(502, f"{row.from_handle}'s Möbius couldn't open it right now.")
   try:
@@ -495,6 +562,66 @@ async def open_received(invite_id: str, body: InstanceBody, _: Principal = Depen
     "root": f"/api/chat-invites/{invite_id}/{key}", "expires_at": expires,
     "from_handle": row.from_handle, "chat_title": row.chat_title,
   }
+
+
+@router.post("/{invite_id}/agent-chat", dependencies=[Depends(reject_cross_site)])
+def open_agent_chat(invite_id: str, _: Principal = Depends(get_receiving_owner), db: Session = Depends(get_db)):
+  chat_id = own_agent_chats.open_chat(db, invite_id)
+  _changed()
+  return {"chat_id": chat_id}
+
+
+@router.get("/{invite_id}/messages")
+async def read_messages(invite_id: str, before: int | None = Query(default=None, ge=0),
+                        _: Principal = Depends(get_told_owner), db: Session = Depends(get_db)):
+  row = _received(db, invite_id, "accepted")
+  host, sender, guest_pass = row.from_host, row.from_handle, _guest_pass(row)
+  db.close()
+  try:
+    answer = await peer(host, "/api/chat-guests/messages", {"before": before}, guest_pass=guest_pass)
+  except PEER_ERRORS as exc:
+    raise HTTPException(502, f"Couldn't reach {sender}'s Möbius. Try again soon.") from exc
+  if answer.status_code != 200:
+    raise _refused(answer.status_code, sender, "read the chat")
+  try:
+    return ReadBack.model_validate_json(answer.content).model_dump(by_alias=True, exclude_none=True)
+  except ValidationError as exc:
+    raise HTTPException(502, "The answer could not be read.") from exc
+
+
+def _refused(status: int, sender: str, what: str) -> HTTPException:
+  """Why the host refused this owner's agent, said here and never repeated
+  from the host: its text is another Möbius's."""
+  if status in (401, 403, 410):
+    return _ended(sender)
+  return HTTPException(*{
+    404: (409, f"{sender}'s Möbius needs an update before your agent can {what}."),
+    405: (409, f"{sender}'s Möbius needs an update before your agent can {what}."),
+    409: (409, "Another message there has that id. Use a new one."),
+    423: (409, f"{sender} has a card to answer in that chat first. Try again after that."),
+    429: (429, "Too many calls at once. Try again in a minute."),
+  }.get(status, (502, f"{sender}'s Möbius couldn't do that right now.")))
+
+
+@router.post("/{invite_id}/agent-messages", dependencies=[Depends(reject_cross_site)])
+async def post_agent_message(invite_id: str, body: AgentMessageBody,
+                             _: Principal = Depends(get_told_owner), db: Session = Depends(get_db)):
+  """What this owner's agent says in a chat shared with them. The guest pass
+  stays here; the host names the agent from it, never from this call."""
+  row = _received(db, invite_id, "accepted")
+  host, sender, title, guest_pass = row.from_host, row.from_handle, row.chat_title, _guest_pass(row)
+  if not SHELL_CID.fullmatch(body.cid):
+    raise HTTPException(422, f"{BAD_ID} Use a random UUID.")
+  db.close()
+  try:
+    posted = await peer(host, "/api/chat-guests/agent-messages", body.model_dump(), guest_pass=guest_pass)
+  except PEER_ERRORS as exc:
+    raise HTTPException(
+      502, f"Couldn't confirm this with {sender}'s Möbius. Send it again with the same id; it won't post twice.",
+    ) from exc
+  if posted.status_code != 200:
+    raise _refused(posted.status_code, sender, "write there")
+  return {"status": "posted", "from_handle": sender, "chat_title": title}
 
 
 @router.post("/{invite_id}/relay", dependencies=[Depends(reject_cross_site)])

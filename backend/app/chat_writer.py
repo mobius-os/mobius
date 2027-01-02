@@ -67,7 +67,8 @@ from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
 from app.goals import admit_goal
 from app.chat_titles import apply_generated_title, first_message_title
 from app.continuations import (
-  DEPENDENCY_RESULT_MESSAGE_KIND, SIDE_QUESTION_MESSAGE_KIND, has_runnable_pending,
+  ADDED_CONTEXT_KINDS, DEPENDENCY_RESULT_MESSAGE_KIND, GUEST_AGENT_MESSAGE_KIND, GUEST_SIDE_KINDS,
+  SIDE_QUESTION_MESSAGE_KIND, has_runnable_pending,
   is_owner_typed, release_holds, releases_holds,
 )
 from app.json_safety import json_safe
@@ -103,16 +104,16 @@ def _replace_pending(chat: models.Chat, pending: list) -> int:
   """
   chat.pending_messages = pending
   chat.pending_revision += 1
-  _announce_queue_change_on_commit(chat)
+  _announce_shared_change_on_commit(chat)
   return chat.pending_revision
 
 
-def _announce_queue_change_on_commit(chat: models.Chat) -> None:
-  """In a chat shared with other people, each person's open view learns that
-  the queue changed once the change commits: someone else's waiting message
-  shows, and an edited or removed one changes for everyone. A chat nobody
-  else is in announces nothing; its one person's own view already shows its
-  own writes."""
+def _announce_shared_change_on_commit(chat: models.Chat) -> None:
+  """In a chat shared with other people, each person's open view learns of a
+  change to the queue, or of a message added without a turn, once it commits:
+  someone else's waiting message shows, and an edited or removed one changes
+  for everyone. A chat nobody else is in announces nothing; its one person's
+  own view already shows its own writes."""
   from sqlalchemy import event
   from sqlalchemy.orm import object_session
   from app import chat_shares
@@ -133,7 +134,7 @@ def _announce_queue_change_on_commit(chat: models.Chat) -> None:
       try:
         from app.broadcast import get_system_broadcast
         # The event every view of a chat (shell, embedded, relayed) already
-        # answers by re-reading the runtime, which carries the queue.
+        # answers by re-reading the runtime, and the messages when they moved.
         get_system_broadcast().publish({
           "type": "chat_wait_changed", "chatId": chat_id, "chat_id": chat_id,
           "source": "queue",
@@ -586,8 +587,8 @@ class AcknowledgeProviderSuccess(_Command):
   peer_message_through_id: str | None = None
   wait_results: tuple[str, ...] = ()
   dependency_results: tuple[str, ...] = ()
-  # cids of the added /btw side questions this turn's prompt carried.
-  side_question_cids: tuple[str, ...] = ()
+  # cids of the added rows this turn's prompt carried (transcript_rows.owed_context).
+  context_cids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1174,7 +1175,7 @@ class AppendSideQuestion(_Command):
   owner question card is open, because that card must stay the transcript's
   tail to remain answerable. ``cid`` makes a retried add return the stored
   row. The agent receives the row once, on its next successful turn
-  (``transcript_rows.owed_side_questions`` and AcknowledgeProviderSuccess).
+  (``transcript_rows.owed_context`` and AcknowledgeProviderSuccess).
   Returns ``{"status": "stored", "stored": row}`` or a ``conflict``.
   """
 
@@ -1183,6 +1184,29 @@ class AppendSideQuestion(_Command):
   question: str = ""
   answer: str = ""
   provider: str = ""
+
+
+@dataclass
+class AppendGuestAgentMessage(_Command):
+  """Add what a guest's own agent said to the shared chat, or what the guest
+  asked it (``kind``, one of ``GUEST_SIDE_KINDS``), without a turn.
+
+  The guest's Möbius posts it with their pass (routes/chat_shares), and
+  ``author`` is that guest, resolved from the pass. Like a kept side question
+  it is context: it never queues, starts or steers the chat's own agent, which
+  receives it once, on its next successful turn. ``cid`` makes a retry return
+  the stored row. Refused while the owner's open card must stay the
+  transcript's tail, for an id another message has, and once the guest's
+  access ended (``AccessEnded``).
+  Returns ``{"status": "stored", "stored": row}`` or a ``conflict`` with its
+  ``reason`` (``question_open`` or ``cid_taken``).
+  """
+
+  chat_id: str = ""
+  cid: str = ""
+  content: str = ""
+  author: dict = field(default_factory=dict)
+  kind: str = GUEST_AGENT_MESSAGE_KIND
 
 
 @dataclass
@@ -2545,6 +2569,8 @@ class ChatWriterActor:
       return self._append_steered_user_message(db, cmd)
     if isinstance(cmd, AppendSideQuestion):
       return self._append_side_question(db, cmd)
+    if isinstance(cmd, AppendGuestAgentMessage):
+      return self._append_guest_agent_message(db, cmd)
     if isinstance(cmd, BeginNoteRecovery):
       return self._begin_note_recovery(db, cmd)
     if isinstance(cmd, PersistCompaction):
@@ -3213,14 +3239,14 @@ class ChatWriterActor:
     # not only the result ids snapshotted before provider entry.
     stage_dependency_results_delivered(db, cmd.chat_id,
       run.admitted_dependency_results_json or (), run_id=run.id)
-    self._stage_side_questions_delivered(db, cmd.chat_id, cmd.side_question_cids)
+    self._stage_context_delivered(db, cmd.chat_id, cmd.context_cids)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AcknowledgeProviderSuccess did not persist")
 
-  def _stage_side_questions_delivered(
+  def _stage_context_delivered(
     self, db, chat_id: str, cids: tuple[str, ...],
   ) -> None:
-    """Record, in the ack's transaction, that the agent got these answers."""
+    """Record, in the ack's transaction, that the agent got these added rows."""
     if not cids:
       return
     chat = _active_chat(db, chat_id)
@@ -3233,7 +3259,7 @@ class ChatWriterActor:
       body = transcript_rows.at(db, chat, seq)
       if (
         isinstance(body, dict)
-        and body.get("kind") == SIDE_QUESTION_MESSAGE_KIND
+        and body.get("kind") in ADDED_CONTEXT_KINDS
         and body.get("delivered_to_agent") is not True
       ):
         transcript_rows.update_at(
@@ -3242,8 +3268,6 @@ class ChatWriterActor:
 
   def _append_side_question(self, db, cmd: AppendSideQuestion) -> dict:
     """Append one kept side question; see AppendSideQuestion."""
-    from datetime import UTC, datetime
-
     if not cmd.cid or not cmd.question.strip() or not cmd.answer.strip():
       raise _PersistFailed("AppendSideQuestion needs a cid, question and answer")
     chat = _active_chat(db, cmd.chat_id)
@@ -3257,23 +3281,61 @@ class ChatWriterActor:
       db.rollback()
       return {"status": "conflict", "reason": "question_open"}
     from app.side_questions import side_question_row_content
-    row = {
-      "role": "user",
-      "kind": SIDE_QUESTION_MESSAGE_KIND,
-      "content": side_question_row_content(cmd.question, cmd.answer),
-      "side_question": {
+    row = self._stage_context_row(
+      db, chat, cid=cmd.cid, kind=SIDE_QUESTION_MESSAGE_KIND,
+      content=side_question_row_content(cmd.question, cmd.answer),
+      side_question={
         "question": cmd.question,
         "answer": cmd.answer,
         "provider": cmd.provider,
       },
-      "delivered_to_agent": False,
-      "cid": cmd.cid,
+    )
+    if not _commit_or_rollback(db):
+      raise _PersistFailed("AppendSideQuestion did not persist")
+    return {"status": "stored", "stored": row}
+
+  def _stage_context_row(self, db, chat, *, cid: str, kind: str, content: str, **more) -> dict:
+    """Append a row the agent is told of at its next turn (ADDED_CONTEXT_KINDS)."""
+    from datetime import UTC, datetime
+
+    row = {
+      "role": "user", "kind": kind, "content": content, **more,
+      "delivered_to_agent": False, "cid": cid,
       "ts": _next_row_ts(db, chat, list(chat.pending_messages or [])),
     }
     transcript_rows.append(db, chat, row)
     chat.updated_at = datetime.now(UTC)
+    return row
+
+  def _append_guest_agent_message(self, db, cmd: AppendGuestAgentMessage) -> dict:
+    """Append one message of a guest's own agent; see AppendGuestAgentMessage."""
+    if (not cmd.cid or not cmd.content.strip() or not chat_authors.is_guest_author(cmd.author)
+        or cmd.kind not in GUEST_SIDE_KINDS):
+      raise _PersistFailed("AppendGuestAgentMessage needs a cid, content, its guest and its kind")
+    chat = _active_chat(db, cmd.chat_id)
+    if chat is None:
+      raise _PersistFailed("AppendGuestAgentMessage: chat not found or deleted")
+    seq = transcript_rows.client_message_seq(db, chat, cmd.cid)
+    held = transcript_rows.at(db, chat, seq) if seq is not None else next(
+      (row for row in chat.pending_messages or [] if cid_of(row) == cmd.cid), None,
+    )
+    if held is not None:
+      db.rollback()
+      if (held.get("kind") == cmd.kind and held.get("content") == cmd.content
+          and chat_authors.retry_of(held, cmd.author)):
+        return {"status": "stored", "stored": held}
+      return {"status": "conflict", "reason": "cid_taken"}
+    if chat.pending_question_id is not None:
+      db.rollback()
+      return {"status": "conflict", "reason": "question_open"}
+    row = self._stage_context_row(
+      db, chat, cid=cmd.cid, kind=cmd.kind, content=cmd.content,
+      **{chat_authors.STAMP: dict(cmd.author)},
+    )
+    _announce_shared_change_on_commit(chat)
+    _require_guest_access(db, chat, cmd.author)
     if not _commit_or_rollback(db):
-      raise _PersistFailed("AppendSideQuestion did not persist")
+      raise _PersistFailed("AppendGuestAgentMessage did not persist")
     return {"status": "stored", "stored": row}
 
   def _stage_activity_delivery_consumption(
@@ -7305,8 +7367,8 @@ class ChatWriterActor:
     from app.chat_message_identity import assistant_message_run_id
 
     chat = _active_chat(db, cmd.chat_id)
-    tail = transcript_rows.count(db, chat) - 1 if chat is not None else -1
-    message = copy.deepcopy(transcript_rows.at(db, chat, tail)) if tail >= 0 else None
+    # The chat's newest reply, not its last row: added context can follow it.
+    message = copy.deepcopy(transcript_rows.last_assistant(db, chat)) if chat is not None else None
     if (
       not isinstance(message, dict)
       or assistant_message_run_id(message.get("id")) != cmd.run_token
@@ -7323,7 +7385,7 @@ class ChatWriterActor:
     card["pause"].pop("can_continue", None)
     if not cmd.can_continue:
       card["pause"]["can_continue"] = False
-    transcript_rows.update_at(db, chat, tail, message)
+    transcript_rows.update_at(db, chat, transcript_rows.assistant_index(db, chat, message), message)
     return True
 
   def _prepare_auto_resume(self, db, cmd: PrepareAutoResume):

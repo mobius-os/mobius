@@ -14,9 +14,11 @@ import {
   INIT, GUIDANCE, DESKTOP, READY, MESSAGE_SENT, TURN_DONE, ERROR, AUTH_EXPIRING,
   BOOTSTRAP_READY,
   CONTEXT_REQUEST, CONTEXT_RESPONSE, CONTEXT_RESPONSE_TIMEOUT_MS,
-  isEmbedMessage, isProjectChatInstance, isShellChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
+  PICK_OWN_AGENT, OWN_AGENT, OWN_AGENT_DRAFT,
+  isEmbedMessage, isProjectChatInstance, isReceivedChatInstance, isShellChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
   whenFrameHasFocus,
 } from '../../lib/chatEmbed.js'
+import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
 import { followDesktopBreakpoint } from '../../lib/followDesktopBreakpoint.js'
 import {
@@ -24,6 +26,7 @@ import {
   advanceTurnDoneGate,
 } from '../../lib/chatRunSignal.js'
 import { OWNER_VIEWER } from '../ChatView/chatPeople.js'
+import AgentChoice from '../ChatShare/AgentChoice.jsx'
 import './ChatEmbed.css'
 
 // A handle as the directory writes it (@ and up to 40 letters, digits, dots,
@@ -31,6 +34,36 @@ import './ChatEmbed.css'
 function guestHandle(value) {
   return typeof value === 'string' && /^@[A-Za-z0-9._-]{1,40}$/.test(value) ? value : ''
 }
+
+// In a chat shared with the owner, above the message box: whom she writes to.
+// `own` is the shell's last word on her own agent (lib/chatEmbed.js OWN_AGENT);
+// once she writes to it, this composer steps aside and hands over its draft.
+function ReceivedComposerTop({ state, theirs, own, onPick, onDraft, draftTaken }) {
+  const { takeText, addText, focus } = state
+  const takeTextRef = useRef(takeText)
+  takeTextRef.current = takeText
+  useEffect(() => {
+    if (own.picked) onDraft(takeTextRef.current())
+  }, [own.picked, onDraft])
+  // Back here, the cursor comes along as the shell hands this frame focus.
+  const steppedAside = useRef(false)
+  useEffect(() => {
+    if (steppedAside.current && !own.picked && !isTouchPrimary()) whenFrameHasFocus(focus)
+    steppedAside.current = own.picked
+  }, [own.picked, focus])
+  useEffect(() => {
+    if (!own.draft) return
+    addText(own.draft)
+    draftTaken()
+  }, [own.draft, addText, draftTaken])
+  return (
+    <AgentChoice theirs={theirs} own={own.picked} busy={own.opening} onPick={onPick}>
+      {own.failed && <span className="agent-choice__note" role="status">Couldn’t open it</span>}
+    </AgentChoice>
+  )
+}
+
+const NOT_OWN_AGENT = Object.freeze({ picked: false, opening: false, failed: false, draft: '' })
 
 // This document is intentionally inert after navigation. The opaque outer app
 // sandbox propagates inward, so it cannot read owner localStorage and does not
@@ -49,6 +82,9 @@ export default function ChatEmbed() {
   // A chat the shell shows as its own (`isShellChatInstance`) reads at the
   // desktop density and sizes of the shell around it.
   const [shellChat, setShellChat] = useState(false)
+  // A chat shared with the owner, in the shell: she may also ask her own agent.
+  const [receivedChat, setReceivedChat] = useState(false)
+  const [ownAgent, setOwnAgent] = useState(NOT_OWN_AGENT)
   // The window around such a chat decides desktop, not this frame's own
   // width (INIT's `desktop`, then DESKTOP); null until the page has said.
   const [parentDesktop, setParentDesktop] = useState(null)
@@ -210,6 +246,7 @@ export default function ChatEmbed() {
         setPicker(typeof msg.picker === 'boolean' ? msg.picker : true)
         setProjectChat(isProjectChatInstance(msg.instanceId))
         setShellChat(isShellChatInstance(msg.instanceId))
+        setReceivedChat(isReceivedChatInstance(msg.instanceId))
         if (typeof msg.desktop === 'boolean') setParentDesktop(msg.desktop)
         setQuickActions(Array.isArray(msg.quickActions) ? msg.quickActions : null)
         // INIT seeds guidance for a new document. A later session refresh must
@@ -268,6 +305,17 @@ export default function ChatEmbed() {
         }
         return
       }
+      if (msg.type === OWN_AGENT) {
+        if (msg.instanceId === instanceIdRef.current) {
+          setOwnAgent(current => ({
+            picked: msg.picked === true,
+            opening: msg.opening === true,
+            failed: msg.failed === true,
+            draft: typeof msg.draft === 'string' ? msg.draft : current.draft,
+          }))
+        }
+        return
+      }
       if (msg.type === GUIDANCE) {
         if (
           authorizedRef.current
@@ -313,6 +361,10 @@ export default function ChatEmbed() {
     }
   }, []) // authorization state is held in refs after the one inert mount
 
+  const pickOwnAgent = useCallback(() => postToParent(PICK_OWN_AGENT), [])
+  const handOverDraft = useCallback(draft => postToParent(OWN_AGENT_DRAFT, { draft }), [])
+  const ownDraftTaken = useCallback(() => setOwnAgent(current => ({ ...current, draft: '' })), [])
+
   // The shell reads at desktop density, and at its desktop reading sizes, when
   // its WINDOW is at least 1024px wide (lib/desktopDensity.js); its own
   // chats in frames do too. This frame sits beside a sidebar and can be
@@ -343,7 +395,7 @@ export default function ChatEmbed() {
       canAskAgent={false}
       onReset={() => postToParent(ERROR, { error: 'render-crash' })}
     >
-      <div className={`chat-embed${shellChat ? ' chat-embed--project' : ''}`}>
+      <div className={`chat-embed${shellChat ? ' chat-embed--project' : ''}${ownAgent.picked ? ' chat-embed--own-agent' : ''}`}>
         <ChatView
           key={chatId}
           chatId={chatId}
@@ -358,6 +410,16 @@ export default function ChatEmbed() {
           getContext={getContext}
           composerRequest={composerRequest}
           onComposerRequestHandled={() => setComposerRequest(null)}
+          composerTop={receivedChat ? state => (
+            <ReceivedComposerTop
+              state={state}
+              theirs={viewer.ownerHandle}
+              own={ownAgent}
+              onPick={pickOwnAgent}
+              onDraft={handOverDraft}
+              draftTaken={ownDraftTaken}
+            />
+          ) : null}
           onMessageStart={() => {
             armTurnDone()
             postToParent(MESSAGE_SENT)

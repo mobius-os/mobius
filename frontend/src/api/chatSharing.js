@@ -30,5 +30,7 @@ export const chatInvites = {
   accept: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/accept`, { method: 'POST' }),
   decline: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/decline`, { method: 'POST' }),
   leave: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' }),
+  // Where her own agent works for her in this chat (OwnAgent.jsx).
+  agentChat: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/agent-chat`, { method: 'POST' }),
   relay: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/relay`, { method: 'POST' }),
 }

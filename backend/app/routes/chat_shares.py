@@ -20,11 +20,20 @@ Guest (``chat_shares``):
 - ``POST /api/chat-guests/embed-capability``: with the pass, a one-use grant
   for that chat's embedded session (``routes/chat_embed``) and a fresh pass,
   so access lasts while the person keeps coming back.
+- ``POST /api/chat-guests/agent-messages``: with the pass, what the guest's
+  own agent says in the chat, or what the guest asked it (``by``), sent by the
+  guest's Möbius (``routes/chat_invites``). It is stored under that guest and
+  shown to everyone; the chat's own agent is never started, queued or steered
+  by it (``chat_writer.AppendGuestAgentMessage``). Rate limited.
+- ``POST /api/chat-guests/messages {before}``: with the pass, what was said in
+  the chat as words (``chat_words``), for the guest's own agent. Rate limited.
 - ``GET /api/chats/{chat_id}/people/{handle}/picture``: the picture of
   someone in the chat (``people_pictures``), for the owner and a guest alike.
   A guest's own Möbius answers it itself (``routes/chat_invites``).
 """
 from __future__ import annotations
+
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,8 +41,10 @@ from slowapi import Limiter
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-from app import auth, chat_authors, chat_shares, models, people_pictures, settled
+from app import auth, chat_authors, chat_shares, chat_words, models, people_pictures, settled
 from app.database import SessionLocal, get_db
+from app.continuations import GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND
+from app.guest_requests import BAD_ID, SHELL_CID
 from app.net_utils import rate_limit_client
 from app.owner_input import continue_without_answer
 from app.deps import (
@@ -56,6 +67,9 @@ guest_router = APIRouter(prefix="/api/chat-guests")
 # takes nothing from everybody's allowance.
 join_limiter = Limiter(key_func=rate_limit_client)
 
+# Per guest's Möbius, which is where a guest's agent posts from.
+agent_limiter = Limiter(key_func=rate_limit_client)
+
 
 def _join_everyone(request) -> str:
   return "chat-guest-join"
@@ -77,6 +91,19 @@ class JoinBody(StrictBody):
   secret: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
   # Saved by the invitee's Möbius before its first try (``chat_shares.redeem``).
   key: str | None = Field(default=None, min_length=16, max_length=128)
+
+
+class AgentMessageBody(StrictBody):
+  # Minted by the guest's Möbius, so sending again after a lost answer adds nothing.
+  cid: str = Field(max_length=64)
+  content: str = Field(min_length=1, max_length=chat_shares.MAX_AGENT_MESSAGE_CHARS)
+  # What the guest asked their agent, or what it says.
+  by: Literal["agent", "guest"] = "agent"
+
+
+class ReadBody(StrictBody):
+  # Where an earlier read stopped; the newest messages without it.
+  before: int | None = Field(default=None, ge=0)
 
 
 def get_sharing_owner(principal: Principal = Depends(get_principal)) -> Principal:
@@ -240,6 +267,47 @@ def guest_embed_capability(body: EmbedInstanceBody, token: str = Depends(_oauth2
     "chat_id": chat.id,
     "handle": member.handle,
   }
+
+
+@guest_router.post("/agent-messages")
+@agent_limiter.limit("20/minute")
+async def guest_agent_message(
+  request: Request, body: AgentMessageBody, token: str = Depends(_oauth2), db: Session = Depends(get_db),
+):
+  from app.chat_writer import AppendGuestAgentMessage, await_ack, get_writer
+
+  _, member, chat = _guest_member(token, db)
+  content = body.content.strip()
+  if not content:
+    raise HTTPException(422, "The message is empty.")
+  if not SHELL_CID.fullmatch(body.cid):
+    raise HTTPException(422, BAD_ID)
+  command = AppendGuestAgentMessage(
+    chat_id=chat.id, cid=body.cid, content=content,
+    author=chat_authors.author("guest", member.handle, member.id),
+    kind=GUEST_ASK_MESSAGE_KIND if body.by == "guest" else GUEST_AGENT_MESSAGE_KIND,
+  )
+  db.close()
+  try:
+    result = await await_ack(get_writer().submit(command))
+  except chat_shares.AccessEnded as exc:
+    raise HTTPException(401, chat_shares.ACCESS_ENDED) from exc
+  except Exception as exc:
+    raise HTTPException(503, "Could not save the message; try again.") from exc
+  if result.get("reason") == "question_open":
+    raise HTTPException(423, "The owner has a card to answer first.")
+  if result["status"] == "conflict":
+    raise HTTPException(409, "That message id is already in use.")
+  return {"status": "stored", "chat_id": command.chat_id, "ts": result["stored"]["ts"]}
+
+
+@guest_router.post("/messages")
+@agent_limiter.limit("60/minute")
+def guest_read_messages(
+  request: Request, body: ReadBody, token: str = Depends(_oauth2), db: Session = Depends(get_db),
+):
+  _, _, chat = _guest_member(token, db)
+  return chat_words.read_back(db, chat, before=body.before)
 
 
 @guest_router.post("/leave", status_code=204)

@@ -359,7 +359,7 @@ test('a /goal draft renders the composer goal chip', () => {
 })
 
 // Exercise the mounted view's actual signal-drain callback with its I/O owners stubbed.
-function invalidationHarness({ running = false } = {}) {
+function invalidationHarness({ running = false, shared = false } = {}) {
   const callback = chatView.match(/const reconcileExternalActivity = useCallback\((async \(\) => \{[\s\S]*?\n  \}), \[/)[1]
   const state = {
     hiddenRef: { current: false }, activationSettledRef: { current: true },
@@ -373,7 +373,7 @@ function invalidationHarness({ running = false } = {}) {
     retireReads: () => retire(),
     turnActiveNow: () => state.turnPhaseRef.current !== 'idle' || state.isStreamingRef.current,
     localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, transcriptReadRef: { current: null }, chatId: 'owner',
-    handlingStopRef: { current: false },
+    handlingStopRef: { current: false }, sharedQueueRef: { current: shared },
     chatRunSignalDelta, invalidateSharedRuntimeRead: () => {},
     readRuntime: async () => {}, readDetail: async () => {},
     refreshRuntimeState: (...args) => state.readRuntime(...args),
@@ -451,6 +451,16 @@ test('an invalidation that retires a transcript read in flight issues that read 
   owner.invalidate()
   await owner.drain()
   assert.equal(reads.length, 1, 'with nothing retired, a streaming chat still skips the page')
+})
+
+test('in a shared chat an invalidation mid-reply reads the page, for a row a guest’s agent added', async () => {
+  const owner = invalidationHarness({ running: true, shared: true })
+  const reads = []
+  owner.state.readDetail = async ({ isCurrent, ...options }) => { reads.push(options) }
+  owner.state.readRuntime = async () => ({ running: true, transcriptCurrent: false })
+  owner.invalidate()
+  await owner.drain()
+  assert.deepEqual(reads, [{ force: true }], 'and not as the authority over the reply being drawn')
 })
 
 test('news that a turn started or ended retires every read sent before it', async () => {

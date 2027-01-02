@@ -264,13 +264,13 @@ def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
 
 def _with_author(db: Session, hit: dict) -> dict:
   """Name the author of a matching message in a shared chat, so an agent
-  reading search never takes a guest's words for the owner's
+  reading search never takes a guest's words, or their agent's, for the owner's
   (``chat_authors``). Other hits are unchanged."""
   from app import transcript_rows
   seq = hit.pop("_author_at", None)
   if seq is None:
     return hit
-  mark = chat_authors.of(transcript_rows.at(db, hit["id"], seq))
+  mark = chat_authors.speaker(transcript_rows.at(db, hit["id"], seq))
   if mark is not None:
     hit["author"] = {"role": mark["role"], "handle": mark["handle"]}
   return hit

@@ -4,7 +4,7 @@
  */
 
 import { groupActivityRuns } from './activityGrouping.js'
-import { stripAugmentation } from './msgText.js'
+import { isGuestSideMessage, stripAugmentation } from './msgText.js'
 import { samePerson } from './chatPeople.js'
 import { hasPendingQuestionMessage } from '../../lib/chatDetailCache.js'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
@@ -17,6 +17,25 @@ export function isContinuationMessage(message) {
 /** An added `/btw` answer: kept context for the agent, never an owner message. */
 export function isSideQuestionMessage(message) {
   return message?.kind === 'side_question'
+}
+
+/** A row that is added to the chat and starts nothing: the agent gets it as
+ * context at its next turn (backend ADDED_CONTEXT_KINDS). The reply before it
+ * is still the last one the chat can resume or act on. */
+export function isAddedContextMessage(message) {
+  return isSideQuestionMessage(message) || isGuestSideMessage(message)
+}
+
+/** Index of the last visible row that is not such an addition, or -1. */
+export function lastTurnRowIndex(messages) {
+  return messages.findLastIndex(message => !message.hidden && !isAddedContextMessage(message))
+}
+
+/** What a shared chat's guest had their own agent say here (`_author` names
+ * the guest): shown like a person's message, but no person typed it and it
+ * starts nothing. */
+export function isGuestAgentMessage(message) {
+  return message?.kind === 'guest_agent'
 }
 
 /** True when a failed chat activation never reached a working server: the
@@ -210,7 +229,7 @@ export function supersedeResumedPauseBlocks(messages, {
     if (message?.role === 'assistant' && message.id === activeAssistantMessageId) {
       activeAssistantInTranscript = true
     }
-    if (message?.hidden) continue
+    if (message?.hidden || isAddedContextMessage(message)) continue
 
     if (resumesPreviousRow(message) && previousVisibleIndex >= 0) {
       const settled = supersedePause(previousVisibleIndex)
@@ -366,15 +385,16 @@ export function combineRecoveryHistory(timeline) {
 
 /** A visible transcript row authored by the owner, excluding product events
  * that retain role=user only because the provider receives `continue`, and
- * added side questions, which the agent receives as context, not a request.
- * So neither is resent from ↑ history, copied as the owner's words, or read
- * as the start of a turn. */
+ * added side questions and what guests and their own agents say to each other,
+ * which the agent receives as context, not a request. So none of them is
+ * resent from ↑ history, copied as the owner's words, or read as the start of
+ * a turn. */
 export function isOwnerUserMessage(message) {
   return !!message
     && message.role === 'user'
     && !message.hidden
     && !isContinuationMessage(message)
-    && !isSideQuestionMessage(message)
+    && !isAddedContextMessage(message)
 }
 
 /** The complete, contiguous batch of one person's rows that reached the

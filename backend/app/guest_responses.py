@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 from app import reply_view
 from app.chat_transcript import QUESTION_TOOLS
+from app.continuations import GUEST_SIDE_KINDS
 
 CHAT_FIELDS = frozenset({
   "id", "title", "updated_at",
@@ -103,10 +104,10 @@ SYSTEM_EVENTS = {
 def questions_only(projection: dict[str, Any]) -> dict[str, Any]:
   """``owner_projection`` for a guest: approvals, secret requests and restarts
   are the owner's to see and settle."""
-  return {**projection, "requests": _questions(projection["requests"])}
+  return {**projection, "requests": questions(projection["requests"])}
 
 
-def _questions(entries: Iterable[Any]) -> list[dict]:
+def questions(entries: Iterable[Any]) -> list[dict]:
   """Of open or answered requests, the questions. An answered one says what it
   was in ``asked``."""
   return [
@@ -115,27 +116,30 @@ def _questions(entries: Iterable[Any]) -> list[dict]:
   ]
 
 
-def _person_wrote(message: dict) -> bool:
+def _said_here(message: dict) -> bool:
+  """Whether a person, or a guest's own agent, said this row before the others."""
+  kind = message.get("kind")
   return (
-    message.get("role") == "user" and message.get("kind") is None and not message.get("hidden")
-    and not message.get("_agent_input")
+    message.get("role") == "user" and (kind is None or kind in GUEST_SIDE_KINDS)
+    and not message.get("hidden") and not message.get("_agent_input")
   )
 
 
 def row(message: Any) -> Any:
-  """One message row. Only what a person wrote and what the agent replied keep
-  their words. A row the platform or another agent wrote for the agent keeps
-  its place, for what is drawn from it, without them."""
+  """One message row. Only what a person wrote, what a guest's own agent said
+  and what the agent replied keep their words. A row the platform or another
+  agent wrote for the agent keeps its place, for what is drawn from it,
+  without them."""
   if not isinstance(message, dict):
     return message
   shown = {key: value for key, value in message.items() if key in ROW_FIELDS}
   for key in ("owner_answers", "owner_unanswered"):
     if isinstance(shown.get(key), list):
-      shown[key] = _questions(shown[key])
+      shown[key] = questions(shown[key])
   if reply_view.is_reply(message):
     if isinstance(shown.get("blocks"), list):
       shown["blocks"] = reply_view.blocks(shown["blocks"])
-  elif _person_wrote(message):
+  elif _said_here(message):
     # Typed text could name a picture only the agent looked at.
     if isinstance(shown.get("media_dimensions"), dict):
       shown["media_dimensions"] = {

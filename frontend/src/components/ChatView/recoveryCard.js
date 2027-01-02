@@ -1,4 +1,12 @@
 /* Pure ownership policy for the one actionable recovery card at transcript tail. */
+import { isAddedContextMessage, lastTurnRowIndex } from './chatRuntimeState.js'
+
+/** The error the chat's last reply ended with, or null. */
+export function endingError(messages) {
+  const last = messages[lastTurnRowIndex(messages)]
+  const tail = last?.role === 'assistant' ? last.blocks?.at(-1) : null
+  return tail?.type === 'error' ? tail : null
+}
 
 export function ownsRecoveryAction({
   block,
@@ -38,13 +46,13 @@ export function ownsSwitchResume({
   )
 }
 
-// The visible row a switch card at `index` follows. Earlier switch cards
-// directly before it are passed over, so the paused turn is still found when
-// the chat was switched twice in a row.
+// The visible row a switch card at `index` follows. Earlier switch cards and
+// added context before it are passed over, so the paused turn is still found
+// when the chat was switched twice in a row.
 export function previousVisibleMessage(messages, index) {
   for (let i = index - 1; i >= 0; i -= 1) {
     const row = messages[i]
-    if (row.hidden || isDirectSwitchRow(row)) continue
+    if (row.hidden || isDirectSwitchRow(row) || isAddedContextMessage(row)) continue
     return row
   }
   return null

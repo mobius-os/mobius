@@ -106,7 +106,7 @@ import {
 import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import usePendingQueue from './hooks/usePendingQueue.js'
 import useResume from './hooks/useResume.js'
-import { previousVisibleMessage } from './recoveryCard.js'
+import { endingError, previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
 import useBridgePartial from './hooks/useBridgePartial.js'
 import useTranscriptState from './hooks/useTranscriptState.js'
@@ -269,6 +269,7 @@ import {
   continuationRowsFromPromotedMessage,
   isContinuationMessage,
   isSideQuestionMessage,
+  lastTurnRowIndex,
   isOwnerUserMessage,
   combineOwnerMessagesForDisplay,
   ownerMessageBatch,
@@ -297,6 +298,7 @@ import {
   systemEventForChat,
 } from './chatRuntimeState.js'
 import { cidOf } from './messageIdentity.js'
+import { isGuestSideMessage } from './msgText.js'
 import {
   cidForSendAttempt,
   mintSendCid,
@@ -435,14 +437,8 @@ function findUserIndexByCid(messages, cid) {
 }
 
 function tailResumableBlock(messages) {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].hidden) continue
-    const message = messages[i]
-    if (message.role !== 'assistant' || !message.blocks?.length) return null
-    const tail = message.blocks[message.blocks.length - 1]
-    return tail.type === 'error' && tail.resumable ? tail : null
-  }
-  return null
+  const error = endingError(messages)
+  return error?.resumable ? error : null
 }
 
 // Stable empty default so callers that pass no built apps (the embedded
@@ -499,6 +495,9 @@ export default function ChatView({
   getContext = null,
   composerRequest = null,
   onComposerRequestHandled = null,
+  // What the screen around this chat draws right above the message box, from
+  // `{ working, waiting, started, takeText, addText, focus }` (AgentChoice.jsx).
+  composerTop = null,
   externalRunSignal = EMPTY_CHAT_RUN_SIGNAL,
   onExternalRunEvent = null,
   // Multi-pane workspace (design §2): when this chat renders inside a tiled
@@ -837,6 +836,14 @@ export default function ChatView({
     handleComposerInputChange(current.trim() ? `${current.trimEnd()}\n${text}` : text)
   }, [handleComposerInputChange, inputValueRef])
   const [queuedInComposer, setQueuedInComposer] = useState(null)
+  const focusComposer = useCallback(() => focusComposerElement(inputRef.current), [])
+  // The draft, moving to another composer (`composerTop`). A waiting message
+  // being edited here is not the draft and stays.
+  const takeComposerText = useCallback(() => {
+    const text = queuedInComposer ? '' : inputValueRef.current || ''
+    if (text) handleComposerInputChange('')
+    return text
+  }, [handleComposerInputChange, inputValueRef, queuedInComposer])
   const composerDraftAside = useMemo(
     () => ({ set: setDraftAside, take: takeDraftBack }),
     [setDraftAside, takeDraftBack],
@@ -2631,6 +2638,10 @@ export default function ChatView({
             // Skip the detail page only when the runtime read proved the retained
             // transcript current: every reconnect raises this signal per visible chat.
             await read({ force: true, authoritative: true })
+          } else if (runtime?.running && sharedQueueRef.current) {
+            // A guest's own agent can write here while a reply is going on; this
+            // read adds its row and leaves the reply being drawn alone.
+            await read({ force: true })
           }
           continue
         }
@@ -7196,6 +7207,9 @@ export default function ChatView({
   const lastVisibleMessageIndex = hasUnloadedNewer
     ? -1
     : displayedMessages.findLastIndex(message => !message.hidden)
+  // The last reply keeps its own actions (Resume, its card's answer) while only
+  // added context follows it.
+  const lastTurnIndex = hasUnloadedNewer ? -1 : lastTurnRowIndex(displayedMessages)
 
   // The Thinking row a turn shows before its next reply exists.
   const turnStarting = tailTurnActive || questionPending
@@ -7324,8 +7338,7 @@ export default function ChatView({
     const running = continuingRun || (active && activeAssistantIsStreaming)
     const tail = group.rows.at(-1)
     const groupFooter = footers.byGroup.get(group)
-    const last = active || (lastVisibleMessageIndex >= 0
-      && group.lastVisibleIndex === lastVisibleMessageIndex)
+    const last = active || (lastTurnIndex >= 0 && group.lastVisibleIndex === lastTurnIndex)
     // The running reply carries the turn's live state until its next segment
     // has content (runningReplyPending).
     const liveTail = runningReplyPending && !active && last
@@ -7705,11 +7718,13 @@ export default function ChatView({
             // pin target mid-swap). data-ts stays for the revealed metadata row.
             const ownerUserMessage = isOwnerUserMessage(renderedMsg)
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
-            const copyText = ownerUserMessage ? messageCopyText(renderedMsg) : ''
+            const guestSideMessage = isGuestSideMessage(renderedMsg)
+            const copyText = ownerUserMessage || guestSideMessage ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
             // A guest always shares the chat with its owner, so the owner's
             // rows sit on the left for them even before the guest writes.
-            const authorship = (people.several || viewer?.role === 'guest') && ownerUserMessage
+            const authorship = guestSideMessage
+              || ((people.several || viewer?.role === 'guest') && ownerUserMessage)
               ? messageAuthorship(renderedMsg, viewer, people.ownerHandle || viewer?.ownerHandle || '')
               : null
             return [...dividers, (
@@ -7735,7 +7750,7 @@ export default function ChatView({
               />
               <MessageMetaRow
                 name={authorship?.handle}
-                timestamp={ownerUserMessage ? renderedMsg.ts : null}
+                timestamp={ownerUserMessage || guestSideMessage ? renderedMsg.ts : null}
                 copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}
               />
@@ -8036,6 +8051,15 @@ export default function ChatView({
             </div>
           </section>
         )}
+        {!readOnly && composerTop?.({
+          working: turnActive,
+          waiting: hasPendingQuestion || shownOwnerRequests.length > 0 || !!pendingResumeBlock,
+          brokeOff: !hasUnloadedNewer && !!endingError(recoveryMessages),
+          started: messages.length > 0,
+          takeText: takeComposerText,
+          addText: appendToComposer,
+          focus: focusComposer,
+        })}
         {!readOnly && <ChatInputBar
           chatId={chatId}
           hidden={hidden}

@@ -259,6 +259,29 @@ def _add_received_chat_last_wrote(eng) -> None:
       conn.execute(text("ALTER TABLE received_chat_invites ADD COLUMN last_wrote_at DATETIME"))
 
 
+def _add_received_chat_agent_chat(eng) -> None:
+  """Link a chat someone shared with the owner to her own agent's chat, with
+  how much of it was posted there."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "received_chat_invites" not in set(inspector.get_table_names()):
+    return
+  held = {c["name"] for c in inspector.get_columns("received_chat_invites")}
+  with eng.begin() as conn:
+    for name, kind in (
+      ("agent_chat_id", "VARCHAR(64)"),
+      ("agent_posted_seq", "INTEGER NOT NULL DEFAULT 0"),
+      ("agent_unposted", "BOOLEAN NOT NULL DEFAULT 0"),
+    ):
+      if name not in held:
+        conn.execute(text(f"ALTER TABLE received_chat_invites ADD COLUMN {name} {kind}"))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_received_chat_invites_agent_chat_id "
+      "ON received_chat_invites (agent_chat_id)"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -271,6 +294,7 @@ _SCHEMA_MIGRATIONS = (
   ("0148_chat_share_member_pass", _add_chat_share_member_pass),
   ("0148_end_shares_of_left_projects", _end_shares_of_left_projects),
   ("0151_received_chat_last_wrote", _add_received_chat_last_wrote),
+  ("0152_received_chat_agent_chat", _add_received_chat_agent_chat),
 )
 
 
