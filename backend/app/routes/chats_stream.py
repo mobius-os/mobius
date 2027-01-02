@@ -15,7 +15,7 @@ from starlette.responses import Response
 from sqlalchemy.orm import Session, object_session
 
 from app import guest_requests, guest_responses, transcript_rows
-from app import activity, chat_archive, chat_authors, chat_shares, models, questions, schemas
+from app import activity, chat_archive, chat_authors, chat_shares, models, questions, schemas, shared_task_seats
 from app.broadcast import create_broadcast, get_broadcast, get_system_broadcast
 from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_event_sink import active_sink_stream_snapshot
@@ -1117,15 +1117,32 @@ async def send_message(
     helper = _core_helper_row(db, chat_id)
     if helper is not None:
       return await send_owner_message_to_helper(db, helper, body, principal)
+  begun = await _begin_together(body, chat_id, principal, db) if body.together else None
   try:
     response = await _send_message_impl(body, chat_id, principal, db, restore)
     return guest_responses.sent(response) if is_chat_guest(principal) else response
+  except BaseException:
+    if begun is not None:
+      await shared_task_seats.undo(chat_id, begun)
+    raise
   finally:
     if was_archived:
       db.rollback()  # See the writer's committed row, including on a later 410.
       chat = get_active_chat_for_principal(db, chat_id, principal)
       if chat.archived_at is None:
         chat_archive.publish_archive_changed(chat)
+
+
+async def _begin_together(
+  body: schemas.SendMessage, chat_id: str, principal: Principal, db: Session,
+) -> str | None:
+  """The owner gives this message to every agent in a shared chat
+  (``shared_task_seats``). It is known before her own agent starts on it."""
+  if not is_owner_typed_principal(principal) or body.answers or body.continuation or body.force_steer:
+    raise HTTPException(403, "Only a message of the owner's own can start working together.")
+  await run_settled(get_active_chat_for_principal, db, chat_id, principal)
+  db.rollback()
+  return await shared_task_seats.begin(chat_id, body.content, body.cid)
 
 
 async def _send_message_impl(

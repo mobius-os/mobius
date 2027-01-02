@@ -21,6 +21,15 @@ export const chatShares = {
   setLink: (chatId, on) => apiFetch(`/chat-shares/${encodeURIComponent(chatId)}/link`, {
     method: 'PUT', body: JSON.stringify({ on: !!on }),
   }),
+  // The task its agents work on together (routes/shared_tasks). Guests may
+  // read and stop it; only the owner answers for her agent.
+  task: chatId => apiFetch(`/chats/${encodeURIComponent(chatId)}/shared-task`),
+  stopTask: (chatId, id) => apiFetch(`/chats/${encodeURIComponent(chatId)}/shared-task/stop`, {
+    method: 'POST', body: JSON.stringify({ id }),
+  }),
+  answerTask: (chatId, answer) => apiFetch(`/chats/${encodeURIComponent(chatId)}/shared-task/answer`, {
+    method: 'POST', body: JSON.stringify(answer),
+  }),
 }
 
 // Chats other people shared with the owner, received on this Möbius
@@ -32,5 +41,9 @@ export const chatInvites = {
   leave: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}`, { method: 'DELETE' }),
   // Where her own agent works for her in this chat (OwnAgent.jsx).
   agentChat: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/agent-chat`, { method: 'POST' }),
+  // The task the agents there work on together: `op` look, answer or stop.
+  sharedTask: (inviteId, op, more = {}) => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/shared-task`, {
+    method: 'POST', body: JSON.stringify({ op, ...more }),
+  }),
   relay: inviteId => apiFetch(`/chat-invites/${encodeURIComponent(inviteId)}/relay`, { method: 'POST' }),
 }

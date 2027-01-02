@@ -1,29 +1,35 @@
-/* Who a message in a chat shared with the owner is for: that chat's agent or
-   her own. It sits right above the message box, in the frame that shows the
-   chat and in her own agent's composer that takes that one's place
-   (OwnAgent.jsx). `theirs` is the @handle of the person who shared the chat;
-   `children` follows on the right. */
+/* Who a message in a shared chat is for: the chat's agent, the owner's own, or
+   every agent there together. It sits right above the message box. `options`
+   lists `[key, label]`; `children` follows on the right. */
 import './AgentChoice.css'
 
-export default function AgentChoice({ theirs = '', own, onPick, busy = false, children }) {
-  const option = (label, isOwn) => (
-    <button
-      type="button"
-      role="radio"
-      className="agent-choice__option"
-      aria-checked={own === isOwn}
-      disabled={busy}
-      onClick={own === isOwn ? undefined : () => onPick(isOwn)}
-    >{label}</button>
-  )
+export const THEIRS = 'theirs'
+export const OWN = 'own'
+export const TOGETHER = 'together'
+
+export default function AgentChoice({ options, picked, onPick, busy = false, children }) {
   return (
     <div className="agent-choice">
       <div className="agent-choice__options" role="radiogroup" aria-label="Who to ask">
-        {option(theirs ? `${theirs}’s agent` : 'Their agent', false)}
-        <span className="agent-choice__separator" aria-hidden="true">/</span>
-        {option('Your agent', true)}
+        {options.map(([key, label], index) => [
+          index > 0 && <span key={`${key}-separator`} className="agent-choice__separator" aria-hidden="true">/</span>,
+          <button
+            key={key}
+            type="button"
+            role="radio"
+            className="agent-choice__option"
+            aria-checked={picked === key}
+            disabled={busy}
+            onClick={picked === key ? undefined : () => onPick(key)}
+          >{label}</button>,
+        ])}
       </div>
       {children}
     </div>
   )
 }
+
+/** The choices in a chat `sharer` shared with the owner. */
+export const receivedOptions = (sharer, together) => [
+  [THEIRS, sharer ? `${sharer}’s agent` : 'Their agent'], [OWN, 'Your agent'], ...(together ? [[TOGETHER, 'Together']] : []),
+]

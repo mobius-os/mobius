@@ -44,6 +44,10 @@ PRODUCT_RESULT_MESSAGE_KINDS = frozenset({
 # Goal travels the same slot and resumes under that Goal's identity.
 PEER_MESSAGE_WAKE_KIND = "peer_message"
 
+# Möbius gives the chat's agent its turn in a task it works on with other
+# people's agents (shared_task_seats). Hidden, and never owner speech.
+SHARED_TASK_TURN_KIND = "shared_task_turn"
+
 # A /btw answer the owner chose to keep (side_questions.py). It sits in the
 # visible user slot so the owner and search see it, but a temporary copy of
 # the chat wrote its answer: recalled data, never the owner's own words.

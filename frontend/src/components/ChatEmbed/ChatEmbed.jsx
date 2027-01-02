@@ -14,7 +14,7 @@ import {
   INIT, GUIDANCE, DESKTOP, READY, MESSAGE_SENT, TURN_DONE, ERROR, AUTH_EXPIRING,
   BOOTSTRAP_READY,
   CONTEXT_REQUEST, CONTEXT_RESPONSE, CONTEXT_RESPONSE_TIMEOUT_MS,
-  PICK_OWN_AGENT, OWN_AGENT, OWN_AGENT_DRAFT,
+  PICK_OWN_AGENT, OWN_AGENT, OWN_AGENT_DRAFT, SHARED_TASK,
   isEmbedMessage, isProjectChatInstance, isReceivedChatInstance, isShellChatInstance, retainEmbedSessionAfterExchangeFailure, sanitizeEmbedGuidance,
   whenFrameHasFocus,
 } from '../../lib/chatEmbed.js'
@@ -26,7 +26,8 @@ import {
   advanceTurnDoneGate,
 } from '../../lib/chatRunSignal.js'
 import { OWNER_VIEWER } from '../ChatView/chatPeople.js'
-import AgentChoice from '../ChatShare/AgentChoice.jsx'
+import AgentChoice, { OWN, receivedOptions, THEIRS, TOGETHER } from '../ChatShare/AgentChoice.jsx'
+import SharedChatTop, { SharedTaskLine, useChatTask } from '../ChatShare/SharedTask.jsx'
 import './ChatEmbed.css'
 
 // A handle as the directory writes it (@ and up to 40 letters, digits, dots,
@@ -38,8 +39,17 @@ function guestHandle(value) {
 // In a chat shared with the owner, above the message box: whom she writes to.
 // `own` is the shell's last word on her own agent (lib/chatEmbed.js OWN_AGENT);
 // once she writes to it, this composer steps aside and hands over its draft.
-function ReceivedComposerTop({ state, theirs, own, onPick, onDraft, draftTaken }) {
+// The agents' task there it shows like the chat, and tells the shell of it.
+function ReceivedComposerTop({ chatId, state, theirs, own, onPick, onDraft, onTaskMoved, draftTaken }) {
   const { takeText, addText, focus } = state
+  const { task, can, busy, failed, act } = useChatTask(chatId, state)
+  const moved = task ? `${task.id}:${task.number}:${task.turn?.doing}:${task.you}:${task.ending}` : ''
+  const lastMoved = useRef('')
+  useEffect(() => {
+    if (lastMoved.current === moved) return
+    lastMoved.current = moved
+    onTaskMoved()
+  }, [moved, onTaskMoved])
   const takeTextRef = useRef(takeText)
   takeTextRef.current = takeText
   useEffect(() => {
@@ -56,11 +66,17 @@ function ReceivedComposerTop({ state, theirs, own, onPick, onDraft, draftTaken }
     addText(own.draft)
     draftTaken()
   }, [own.draft, addText, draftTaken])
-  return (
-    <AgentChoice theirs={theirs} own={own.picked} busy={own.opening} onPick={onPick}>
+  return <>
+    {task && <SharedTaskLine task={task} busy={busy} failed={failed} onStop={id => act('stop', id)} />}
+    <AgentChoice
+      options={receivedOptions(theirs, can)}
+      picked={own.picked ? OWN : THEIRS}
+      busy={own.opening}
+      onPick={key => onPick(key === TOGETHER)}
+    >
       {own.failed && <span className="agent-choice__note" role="status">Couldn’t open it</span>}
     </AgentChoice>
-  )
+  </>
 }
 
 const NOT_OWN_AGENT = Object.freeze({ picked: false, opening: false, failed: false, draft: '' })
@@ -361,7 +377,8 @@ export default function ChatEmbed() {
     }
   }, []) // authorization state is held in refs after the one inert mount
 
-  const pickOwnAgent = useCallback(() => postToParent(PICK_OWN_AGENT), [])
+  const pickOwnAgent = useCallback(together => postToParent(PICK_OWN_AGENT, { together }), [])
+  const taskMoved = useCallback(() => postToParent(SHARED_TASK), [])
   const handOverDraft = useCallback(draft => postToParent(OWN_AGENT_DRAFT, { draft }), [])
   const ownDraftTaken = useCallback(() => setOwnAgent(current => ({ ...current, draft: '' })), [])
 
@@ -412,14 +429,16 @@ export default function ChatEmbed() {
           onComposerRequestHandled={() => setComposerRequest(null)}
           composerTop={receivedChat ? state => (
             <ReceivedComposerTop
+              chatId={chatId}
               state={state}
               theirs={viewer.ownerHandle}
               own={ownAgent}
               onPick={pickOwnAgent}
               onDraft={handOverDraft}
+              onTaskMoved={taskMoved}
               draftTaken={ownDraftTaken}
             />
-          ) : null}
+          ) : viewer.role === 'guest' ? state => <SharedChatTop chatId={chatId} state={state} /> : null}
           onMessageStart={() => {
             armTurnDone()
             postToParent(MESSAGE_SENT)

@@ -6,18 +6,20 @@
    and its steps, questions and approvals in the lower part while there are
    any to see. What she asks and each reply that completed reach the shared
    chat through her server; one she stops stays here. The frame only ever asks
-   to switch (lib/chatEmbed.js): it cannot start her agent, and nothing of this
-   is sent to it. */
+   to switch, or to look at the task the agents there work on together
+   (lib/chatEmbed.js, SharedTask.jsx): it cannot start her agent, and nothing of
+   this is sent to it. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import { jsonOrThrow } from '../../api/client.js'
 import { chatInvites } from '../../api/chatSharing.js'
-import { isEmbedMessage, OWN_AGENT, OWN_AGENT_DRAFT, PICK_OWN_AGENT, READY } from '../../lib/chatEmbed.js'
+import { isEmbedMessage, OWN_AGENT, OWN_AGENT_DRAFT, PICK_OWN_AGENT, READY, SHARED_TASK } from '../../lib/chatEmbed.js'
 import { RECEIVED_CHATS_KEY } from '../../lib/receivedChats.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
-import { ownAgentPicks } from '../../lib/ownAgentPicks.js'
-import AgentChoice from './AgentChoice.jsx'
+import { ownAgentPicks, togetherPicks } from '../../lib/ownAgentPicks.js'
+import AgentChoice, { OWN, receivedOptions, THEIRS, TOGETHER } from './AgentChoice.jsx'
+import { SharedTaskLine, useTogetherPick } from './SharedTask.jsx'
 
 // How long a finished answer stays in the steps before they fold: by then it
 // is in the shared chat above.
@@ -50,6 +52,8 @@ export function useOwnAgent(invite, frame) {
   const [switches, setSwitches] = useState(0)
   const chosen = useRef(false)
   const picking = useRef(false)
+  // Counts the times the frame said the task there moved.
+  const [taskMoved, setTaskMoved] = useState(0)
   const state = useRef(null)
   state.current = { picked: shown, opening, failed }
 
@@ -59,14 +63,17 @@ export function useOwnAgent(invite, frame) {
   }, [frame])
   useEffect(() => { tell() }, [tell, shown, opening, failed])
 
-  const pick = useCallback(async () => {
+  // With `together`, the next message to her agent is a task for all of them.
+  const pick = useCallback(async ({ together = false } = {}) => {
     if (picking.current || (chatId && ownAgentPicks.has(inviteId))) return
     setFailed(false)
+    let agentChat = chatId
     if (!chatId) {
       picking.current = true
       setOpening(true)
       try {
         const made = await jsonOrThrow(await chatInvites.agentChat(inviteId), 'Your agent:')
+        agentChat = made.chat_id
         queryClient.setQueryData(RECEIVED_CHATS_KEY, data => (data ? {
           ...data, shared_with_me: (data.shared_with_me || []).map(row => (
             row.id === inviteId ? { ...row, agent_chat_id: made.chat_id } : row
@@ -82,6 +89,7 @@ export function useOwnAgent(invite, frame) {
       if (ownAgentPicks.has(inviteId)) return
     }
     chosen.current = true
+    togetherPicks.set(agentChat, together)
     ownAgentPicks.set(inviteId, true)
   }, [chatId, inviteId, queryClient])
 
@@ -101,7 +109,8 @@ export function useOwnAgent(invite, frame) {
       })) return
       const { type, draft: text } = event.data
       if (type === READY) tell()
-      else if (type === PICK_OWN_AGENT) void pick()
+      else if (type === PICK_OWN_AGENT) void pick({ together: event.data.together === true })
+      else if (type === SHARED_TASK) setTaskMoved(count => count + 1)
       else if (type === OWN_AGENT_DRAFT && takesDraft.current) {
         const byChoice = chosen.current
         takesDraft.current = chosen.current = false
@@ -141,7 +150,7 @@ export function useOwnAgent(invite, frame) {
 
   const draftTaken = useCallback(() => setDraft(''), [])
   return {
-    chatId, shown, kept: kept && !!chatId, switches, draft, draftTaken, drop,
+    chatId, shown, kept: kept && !!chatId, switches, draft, draftTaken, pick, drop, taskMoved,
     open, waiting, unposted, toggle, setActivity,
   }
 }
@@ -154,7 +163,7 @@ export function ownAgentClass({ shown, open, waiting }) {
 
 /** The row above her agent's message box. It follows what the chat below is
  * doing (`state`, from ChatView's `composerTop`) and tells its host. */
-function OwnComposerTop({ state, own, paneRef, sharer }) {
+function OwnComposerTop({ state, own, shared, paneRef, sharer }) {
   const { switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
   const { working, waiting, brokeOff, started, takeText, addText, focus } = state
   const rowRef = useRef(null)
@@ -178,14 +187,25 @@ function OwnComposerTop({ state, own, paneRef, sharer }) {
     addText(draft)
     draftTaken()
   }, [draft, addText, draftTaken])
+  const { task, can, busy, failed, stop } = shared
+  const together = useTogetherPick(own.chatId, can)
   return (
     <div ref={rowRef} className="own-agent__top">
+      {task && <SharedTaskLine task={task} busy={busy} failed={failed} onStop={stop} />}
       <p className="own-agent__note" role="status">
         {unposted ? 'Not in the chat yet. Trying again.'
           : brokeOff ? 'It didn’t finish, so its answer isn’t in the chat.'
             : 'Everyone here reads what you ask and its answer.'}
       </p>
-      <AgentChoice theirs={sharer} own onPick={() => drop(takeText())}>
+      <AgentChoice
+        options={receivedOptions(sharer, can)}
+        picked={together ? TOGETHER : OWN}
+        onPick={key => {
+          togetherPicks.set(own.chatId, key === TOGETHER)
+          if (key === THEIRS) drop(takeText())
+          else focus()
+        }}
+      >
         {started && (
           <button type="button" className="agent-choice__steps" aria-expanded={open} title="Only you see them" onClick={toggle}>
             Steps<ChevronDown size={14} aria-hidden="true" />
@@ -198,21 +218,23 @@ function OwnComposerTop({ state, own, paneRef, sharer }) {
 
 /** Her agent's chat, drawn by `renderChat(chatId, { active, composerTop })`
  * (Shell.jsx). It fills the pane `paneRef` behind the frame, which leaves it
- * the room below (`ownAgentClass`, `--own-foot`). `own` is `useOwnAgent`'s. */
-export default function OwnAgent({ own, active, sharer, paneRef, renderChat }) {
+ * the room below (`ownAgentClass`, `--own-foot`). `own` is `useOwnAgent`'s,
+ * `shared` the task there and `stop` (ReceivedChatPane.jsx). */
+export default function OwnAgent({ own, shared, active, sharer, paneRef, renderChat }) {
   // The chat view keeps its drawing until one of these changes.
-  const { switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
+  const { chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity } = own
   const composerTop = useCallback(state => (
     <OwnComposerTop
       state={state}
-      own={{ switches, draft, draftTaken, drop, open, unposted, toggle, setActivity }}
+      own={{ chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity }}
+      shared={shared}
       paneRef={paneRef}
       sharer={sharer}
     />
-  ), [switches, draft, draftTaken, drop, open, unposted, toggle, setActivity, paneRef, sharer])
+  ), [chatId, switches, draft, draftTaken, drop, open, unposted, toggle, setActivity, shared, paneRef, sharer])
   return (
     <div className="own-agent" inert={!own.shown || undefined} aria-hidden={!own.shown || undefined}>
-      {renderChat(own.chatId, { active: active && own.shown, composerTop })}
+      {renderChat(chatId, { active: active && own.shown, composerTop })}
       {open && <p className="own-agent__label">Only you see the steps and what it asks you</p>}
     </div>
   )

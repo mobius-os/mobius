@@ -132,7 +132,7 @@ from app.routes import (
   private_invites_router,
   contribution_relay_router,
   contribution_reviews_router, owner_grants_router, pull_snapshot_router,
-  chat_waits_router,
+  chat_waits_router, shared_tasks_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
   identity_router,
@@ -1420,6 +1420,7 @@ app.include_router(agent_relay_router)
 app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
+app.include_router(shared_tasks_router)
 app.include_router(goal_plans_router)
 app.include_router(turn_end_router)
 app.include_router(key_requests_router)

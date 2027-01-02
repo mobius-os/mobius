@@ -195,6 +195,11 @@ def _next_owed(invite_id: str) -> Owed | None:
     return None
 
 
+def owes(invite_id: str) -> bool:
+  """Whether something said in her agent's chat has not reached the shared one."""
+  return _next_owed(invite_id) is not None
+
+
 def _settle(invite_id: str, *, posted: int | None) -> None:
   """Record that row ``posted`` was dealt with, or that posting failed. Her
   screen says when something has not reached the chat."""

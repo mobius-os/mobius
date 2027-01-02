@@ -33,7 +33,8 @@
   cursor: pointer;
 }
 .agent-choice__option { overflow: hidden; text-overflow: ellipsis; }
-.agent-choice__option:last-child { flex-shrink: 0; }
+/* The other person's name is what gives way. */
+.agent-choice__option:not(:first-child) { flex-shrink: 0; }
 .agent-choice__option[aria-checked="true"] { color: var(--text); font-weight: 500; cursor: default; }
 .agent-choice__separator { flex-shrink: 0; opacity: 0.6; }
 .agent-choice__steps { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }

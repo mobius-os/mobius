@@ -7494,11 +7494,13 @@ async def _run_chat_impl_with_db(
 
   # A shared chat names its people every turn (chat_authors), so the agent
   # knows who may write here after any resume, compaction or switch. The
-  # owner's own agent in a chat shared with her is told of that one.
+  # owner's own agent in a chat shared with her is told of that one, and an
+  # agent working with others' of their task.
   if run_policy is None and chat_id:
     from app.chat_authors import people_note
     from app.own_agent_chats import note as own_agent_note
-    for standing in (people_note(db, chat_id), own_agent_note(db, chat_id)):
+    from app.shared_task_seats import note as shared_task_note
+    for standing in (shared_task_note(db, chat_id), people_note(db, chat_id), own_agent_note(db, chat_id)):
       if standing:
         user_message = f"{standing}\n\n{user_message}"
 

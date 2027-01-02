@@ -3,8 +3,9 @@
    (`/api/chat-invites/{id}/open`), which asks the other person's Möbius with
    the guest pass it keeps; the frame then sends its calls through this
    Möbius's relay. The pass never reaches the page. Her own agent can be asked
-   here too, from her own Möbius (OwnAgent.jsx). */
-import { useEffect, useRef, useState } from 'react'
+   here too, from her own Möbius (OwnAgent.jsx), and joins a task the agents
+   there work on together only after her yes, given here, outside the frame. */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import { BASE, getToken, jsonOrThrow } from '../../api/client.js'
@@ -16,6 +17,7 @@ import { SurfaceLoading } from '../ErrorBoundary/LazySurface.jsx'
 import Button from '../ui/Button.jsx'
 import { shareEnded } from './chatGuestPass.js'
 import OwnAgent, { ownAgentClass, useOwnAgent } from './OwnAgent.jsx'
+import { SharedTaskAsk, useSharedTask } from './SharedTask.jsx'
 import '../Projects/ProjectShare.css'
 import './ReceivedChats.css'
 
@@ -79,6 +81,20 @@ export default function ReceivedChatPane({ invite, listFailed = false, active = 
   const [failures, setFailures] = useState(0)
   const state = opened === 'opening' && !invite && listFailed ? 'problem' : opened
   const sharer = invite?.from_handle || 'the person who shared it'
+  const inviteId = invite?.id || null
+  const { task, can, busy, failed, act } = useSharedTask(inviteId, {
+    look: () => chatInvites.sharedTask(inviteId, 'look'),
+    stop: id => chatInvites.sharedTask(inviteId, 'stop', { id }),
+    answer: given => chatInvites.sharedTask(inviteId, 'answer', given),
+  }, { moved: own.taskMoved, poll: false, enabled: !!inviteId && state === 'open' })
+  const stop = useCallback(id => act('stop', id), [act])
+  const shared = useMemo(() => ({ task, can, busy, failed, stop }), [task, can, busy, failed, stop])
+  const { pick } = own
+  // Once it joins, she writes to her own agent and sees what it does and asks.
+  const answer = async given => {
+    const joined = await act('answer', given)
+    if (given.yes && joined?.you === 'in' && !joined.ending) void pick()
+  }
   if (state === 'ended' || state === 'problem') {
     return (
       <div className="project-share project-share--center received-chat__ended">
@@ -99,10 +115,11 @@ export default function ReceivedChatPane({ invite, listFailed = false, active = 
       </div>
     )
   }
-  return (
+  return <div className="received-chat-pane">
+    {task?.you === 'asked' && !task.ending && <SharedTaskAsk task={task} busy={busy} failed={failed} onAnswer={answer} />}
     <div ref={paneRef} className={`received-chat${ownAgentClass(own)}`}>
       {own.kept && state === 'open' && (
-        <OwnAgent own={own} active={active} sharer={sharer} paneRef={paneRef} renderChat={renderChat} />
+        <OwnAgent own={own} shared={shared} active={active} sharer={sharer} paneRef={paneRef} renderChat={renderChat} />
       )}
       {state === 'opening' && (failures < SAY_AFTER_FAILURES ? <SurfaceLoading label="Opening chat" /> : (
         <p className="received-chat__waiting" role="status">{sharer}’s Möbius isn’t answering. Still trying…</p>
@@ -125,5 +142,5 @@ export default function ReceivedChatPane({ invite, listFailed = false, active = 
         />
       )}
     </div>
-  )
+  </div>
 }

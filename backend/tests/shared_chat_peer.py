@@ -12,8 +12,9 @@ process:
                    unreachable
   PEER_NO_RUNS     "1" to queue every send instead of starting an agent run
   PEER_SAYS        what this owner's agent answers every turn with, after one
-                   step, instead of a provider. The server's job that posts it
-                   to a chat shared with them (own_agent_chats) then runs too.
+                   step, instead of a provider. The server's jobs that post it
+                   to a chat shared with them (own_agent_chats) and take its
+                   turns in a shared task (shared_task_seats) then run too.
 
 On start it makes its owner and writes a sign-in token to
 ``$DATA_DIR/owner-token`` before it serves.
@@ -130,16 +131,16 @@ def main() -> None:
   from app.main import app
 
   async def serve() -> None:
-    posts = None
+    jobs = []
     if says:
-      from app import own_agent_chats
-      posts = asyncio.create_task(own_agent_chats.run_posts())
+      from app import own_agent_chats, shared_task_seats
+      jobs = [asyncio.create_task(job()) for job in (own_agent_chats.run_posts, shared_task_seats.run_seats)]
     await uvicorn.Server(uvicorn.Config(
       app, host="127.0.0.1", port=int(os.environ["PEER_PORT"]), lifespan="off",
       log_level="error", access_log=False,
     )).serve()
-    if posts is not None:
-      posts.cancel()
+    for job in jobs:
+      job.cancel()
 
   asyncio.run(serve())
 

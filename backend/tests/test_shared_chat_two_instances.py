@@ -27,7 +27,7 @@ import httpx
 import pytest
 import uvicorn
 
-from app import federation_transport, models, transcript_rows
+from app import federation_transport, models, shared_tasks, transcript_rows
 from app.auth import create_access_token
 from app.config import get_settings
 from app.main import app
@@ -284,6 +284,37 @@ def test_bob_asks_his_own_agent_and_anas_chat_shows_only_what_was_said(client, a
   assert "the peer's own step" not in str(said())
   assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
   assert _bob_invitations(bob)["shared_with_me"][0]["agent_unposted"] is False
+
+
+@pytest.mark.parametrize("bob", ["On 27 March."], indirect=True)
+def test_bobs_agent_takes_its_turns_in_a_task_ana_gave_and_only_after_his_yes(client, auth, chat, db, ana, bob):
+  _share(client, auth, chat.id, "bob")
+  invitation, _accepted, _opened = _accept_and_open(bob)
+  shared_tasks.start(db, chat.id, task_id="t1", key=shared_tasks.OWNER, task="Find a weekend")
+
+  def bobs(**body):
+    return httpx.post(f"{bob['base']}/api/chat-invites/{invitation['id']}/shared-task", headers=bob["auth"],
+                      json=body, timeout=20)
+
+  def standing():
+    db.expire_all()
+    return shared_tasks.look(db, chat.id, shared_tasks.OWNER)["task"]
+
+  assert bobs(op="look").json()["task"]["you"] == "asked"
+  shared_tasks.over(db, chat.id, "t1", shared_tasks.OWNER, 1, False)
+  assert standing()["turn"] is None
+  assert bobs(op="answer", id="t1", yes=True, task="Find a weekend").json()["task"]["your_turn"] is True
+  _until(lambda: standing()["number"] == 3)
+  assert standing()["turn"]["handle"] == "@ana"
+  said = [(m["kind"], m["content"]) for m in transcript_rows.read_all(db, db.get(models.Chat, chat.id)) if m.get("kind")]
+  assert said == [("guest_agent", "On 27 March.")]
+  # Either of them ends it, and bob's Möbius lets go of it.
+  assert bobs(op="stop", id="t1").json()["task"]["ended_by"] == "@bob"
+
+  def seats():
+    with sqlite3.connect(Path(bob["data"]) / "peer.db") as peer:
+      return peer.execute("SELECT count(*) FROM shared_task_seats").fetchone()[0]
+  _until(lambda: seats() == 0)
 
 
 def test_removing_bob_ends_the_relayed_view_at_once(client, auth, chat, db, ana, bob):

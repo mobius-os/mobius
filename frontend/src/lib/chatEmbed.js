@@ -45,8 +45,11 @@ export const DESKTOP = NS + 'desktop'
 // (ChatShare/OwnAgent.jsx). The frame shows another Möbius's content, so it can
 // ask to switch and hand over one draft when the shell did; it never starts her
 // agent or learns what it does. OWN_AGENT carries { picked, opening, failed }
-// and, switching back, the `draft` she had typed.
-export const PICK_OWN_AGENT = NS + 'pick-own-agent' // child → parent
+// and, switching back, the `draft` she had typed. `together` asks to switch for
+// a task for every agent there (ChatShare/SharedTask.jsx); SHARED_TASK says that
+// something about such a task moved, so the shell asks its own server about it.
+export const PICK_OWN_AGENT = NS + 'pick-own-agent' // child → parent: { together }
+export const SHARED_TASK = NS + 'shared-task' // child → parent
 export const OWN_AGENT_DRAFT = NS + 'own-agent-draft' // child → parent: { draft }, '' for none
 export const OWN_AGENT = NS + 'own-agent' // parent → child
 

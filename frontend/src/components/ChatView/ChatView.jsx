@@ -185,6 +185,7 @@ import {
 } from './questionAnswerHandoff.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
+import { togetherPicks } from '../../lib/ownAgentPicks.js'
 import { noteChatOpening } from '../../lib/chatOpenNotes.js'
 import {
   focusComposerElement,
@@ -344,6 +345,7 @@ import './ChatView.css'
 const SideQuestionCard = lazy(() => import('./SideQuestionCard.jsx'))
 const SharedFolderUploadPrompt = lazy(() => import('./SharedFolderUploadPrompt.jsx'))
 const SharedChatPeopleLine = lazy(() => import('./SharedChatPeopleLine.jsx'))
+const SharedChatTop = lazy(() => import('../ChatShare/SharedTask.jsx'))
 
 
 const STOP_RETRY_DELAYS_MS = [0, 250, 700, 1200]
@@ -496,7 +498,8 @@ export default function ChatView({
   composerRequest = null,
   onComposerRequestHandled = null,
   // What the screen around this chat draws right above the message box, from
-  // `{ working, waiting, started, takeText, addText, focus }` (AgentChoice.jsx).
+  // `{ working, waiting, started, rows, takeText, addText, focus }`
+  // (AgentChoice.jsx). A chat the owner shares draws SharedTask.jsx there.
   composerTop = null,
   externalRunSignal = EMPTY_CHAT_RUN_SIGNAL,
   onExternalRunEvent = null,
@@ -4336,6 +4339,9 @@ export default function ChatView({
       void fetchMessages({ force: true, authoritative: true })
     }
 
+    // A task for every agent in this shared chat (ChatShare/SharedTask.jsx).
+    const together = fromComposer && !directSteer && togetherPicks.has(chatId)
+
     // Mint the message's stable identity ONCE, before the queue-vs-fresh
     // branch, so both paths carry the same `cid` from optimistic render
     // through the wire and into persistence. If a prior POST failed after the
@@ -4404,7 +4410,7 @@ export default function ChatView({
           attachments.length > 0 ? attachments : undefined,
           directSteer
             ? { directSteer: true, cid }
-            : { queueOnly: true, cid, deferDelivery: queuesBehindLocalAnswer, stagedFiles },
+            : { queueOnly: true, cid, together, deferDelivery: queuesBehindLocalAnswer, stagedFiles },
         )
         if (!directSteer) queuedSendRequestsRef.current.set(cid, queueRequest)
         const result = await queueRequest
@@ -4653,7 +4659,7 @@ export default function ChatView({
         // identity the optimistic row (and its pin) already use — without it
         // the server row derives legacy-<ts> and the strict data-cid pin
         // selector goes blind after the ack re-render.
-        { cid },
+        { cid, together },
       )
       if (result?.status === 'locally_queued' || result?.status === 'locally_settled') {
         // Readiness can change while a pending settings write settles. That
@@ -7164,6 +7170,9 @@ export default function ChatView({
   // title, from the sidebar's list; an embedded session has no such list.
   const listFacts = useChatListRowFacts(embedded ? null : chatId)
   sharedQueueRef.current = guestViewer || !!listFacts?.shared
+  const sharedTop = listFacts?.shared
+    ? state => <Suspense fallback={null}><SharedChatTop chatId={chatId} state={state} owner /></Suspense>
+    : null
   const peerTimeline = usePeerTimeline(
     chatId,
     displayedMessages,
@@ -8051,11 +8060,12 @@ export default function ChatView({
             </div>
           </section>
         )}
-        {!readOnly && composerTop?.({
+        {!readOnly && (composerTop || sharedTop)?.({
           working: turnActive,
           waiting: hasPendingQuestion || shownOwnerRequests.length > 0 || !!pendingResumeBlock,
           brokeOff: !hasUnloadedNewer && !!endingError(recoveryMessages),
           started: messages.length > 0,
+          rows: messages.length,
           takeText: takeComposerText,
           addText: appendToComposer,
           focus: focusComposer,

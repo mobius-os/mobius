@@ -805,6 +805,8 @@ class RuntimeSupervisors:
     self._spawn("chat-wait-sweep", chat_wait_loop())
     from app.own_agent_chats import run_posts
     self._spawn("own-agent-posts", run_posts())
+    from app.shared_task_seats import run_seats
+    self._spawn("shared-task-turns", run_seats())
     self._spawn(
       "delegation-startup-recovery", delegation_startup_recovery_loop(),
     )

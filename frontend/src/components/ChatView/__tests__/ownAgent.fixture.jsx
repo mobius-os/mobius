@@ -7,11 +7,14 @@
 // `window.asked` and starts a turn, which `window.agentSays(event)` streams and
 // `window.agentDone(text, { request, error })` ends, leaving `request` open or
 // breaking off with `error`. `window.posted(on)` says whether everything said
-// reached the shared chat. In the frame,
-// `window.shared(row)` adds a row to it. All content is invented.
+// reached the shared chat. In the frame, `window.shared(row)` adds a row to it.
+// With `?task=1` the agents can work on a task together (sharedTaskFake.js, in
+// each of the two pages for itself); `window.sent` lists the whole messages sent
+// to her agent. All content is invented.
 import '../../ui/Button.css'
 import '../../../index.css'
 import { encode, eventStream, json, respond, respondStream, shellRead, systemStream } from './ownerFakeServer.js'
+import { fakeTask } from './sharedTaskFake.js'
 
 const inFrame = window !== window.top
 const params = new URLSearchParams(location.search)
@@ -58,7 +61,10 @@ if (inFrame) {
     trip.runtime_revision += 1
     system.send({ type: 'chat_wait_changed', chatId: 'trip', chat_id: 'trip' })
   }
-  serving(path => {
+  const taskFor = fakeTask({ me: '@sam', moved: () => window.shared({ _author: alice, content: 'Let’s see.' }) })
+  serving((path, _method, body) => {
+    const [taskPath, op] = path.match(/^\/api\/chats\/trip\/shared-task(?:\/(\w+))?$/) || []
+    if (taskPath) return window.noTasks ? json({ detail: 'Not Found' }, 404) : taskFor(op || 'look', body)
     if (path === '/api/app-chat-embeds/session') {
       return json({
         chat_id: 'trip', instance_id: window.instanceId, token: 'guest-session-token', role: 'guest', handle: '@sam', owner_handle: '@alice',
@@ -100,6 +106,8 @@ if (inFrame) {
   }
   window.agentChatsAsked = 0
   window.asked = []
+  window.sent = []
+  const taskFor = params.has('task') && fakeTask({ me: '@sam' })
   // What the running turn has said: a view that connects again reads it all.
   let said = []
   let stream = null
@@ -149,6 +157,11 @@ if (inFrame) {
     if (path === '/api/chat-invites/i-1/open') {
       return json({ capability: 'g'.repeat(40), chat_id: 'trip', root: '/api/chat-invites/i-1/key', from_handle: '@alice', chat_title: 'Weekend in Lisbon' })
     }
+    if (path === '/api/chat-invites/i-1/shared-task') {
+      const { op, ...rest } = body
+      if (rest.yes) invite.agent_chat_id = 'mine'
+      return taskFor ? taskFor(op, rest) : json({ can: false, task: null })
+    }
     if (path === '/api/chat-invites/i-1/agent-chat') {
       window.agentChatsAsked += 1
       if (params.has('down')) return json({ detail: 'Off' }, 500)
@@ -157,6 +170,7 @@ if (inFrame) {
     }
     if (path === '/api/chats/mine/messages') {
       window.asked.push(body.content)
+      window.sent.push(body)
       const message = { role: 'user', id: `m-${window.asked.length}`, cid: body.cid, ts: Date.now(), content: body.content }
       const run = `run-${window.asked.length}`
       mine.messages = [...mine.messages, message]
