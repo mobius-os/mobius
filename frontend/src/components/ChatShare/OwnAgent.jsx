@@ -195,7 +195,7 @@ function OwnComposerTop({ state, own, shared, paneRef, sharer }) {
       <p className="own-agent__note" role="status">
         {unposted ? 'Not in the chat yet. Trying again.'
           : brokeOff ? 'It didn’t finish, so its answer isn’t in the chat.'
-            : 'Everyone here reads what you ask and its answer.'}
+            : 'Everyone here reads what you ask, its notes and its answer.'}
       </p>
       <AgentChoice
         options={receivedOptions(sharer, can)}

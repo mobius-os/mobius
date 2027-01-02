@@ -147,7 +147,7 @@ import GoalDraftChip from './GoalDraftChip.jsx'
 import WaitingChip from './WaitingChip.jsx'
 import HelperPanelHost from './HelperPanelHost.jsx'
 import { useChatListRowFacts } from '../../hooks/chatListQuery.js'
-import { authorMark, chatPeople, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
+import { authorMark, chatPeople, continuesNotes, mayAnswer, messageAuthorship, OWNER_VIEWER } from './chatPeople.js'
 import { embeddedSystemStreamWanted, runtimeReadMergesQueue } from './embeddedSystemStream.js'
 import { currentChatAnnouncement, currentProgressGoal, goalAwaitsChanges, goalContinuationHandoff } from './chatHandoffPresentation.js'
 import AssistantReply, { ReplyFooter } from './AssistantReply.jsx'
@@ -299,7 +299,7 @@ import {
   systemEventForChat,
 } from './chatRuntimeState.js'
 import { cidOf } from './messageIdentity.js'
-import { isGuestSideMessage } from './msgText.js'
+import { isGuestAgentNote, isGuestSideMessage } from './msgText.js'
 import {
   cidForSendAttempt,
   mintSendCid,
@@ -7728,7 +7728,10 @@ export default function ChatView({
             const ownerUserMessage = isOwnerUserMessage(renderedMsg)
             const userCid = ownerUserMessage ? cidOf(renderedMsg) : null
             const guestSideMessage = isGuestSideMessage(renderedMsg)
-            const copyText = ownerUserMessage || guestSideMessage ? messageCopyText(renderedMsg) : ''
+            const note = isGuestAgentNote(renderedMsg)
+            const moreNotes = note && continuesNotes(displayedMessages, i)
+            const bubble = ownerUserMessage || (guestSideMessage && !note)
+            const copyText = bubble ? messageCopyText(renderedMsg) : ''
             const hasMessageMeta = Boolean(copyText || (ownerUserMessage && renderedMsg.ts))
             // A guest always shares the chat with its owner, so the owner's
             // rows sit on the left for them even before the guest writes.
@@ -7739,7 +7742,7 @@ export default function ChatView({
             return [...dividers, (
             <li
               key={userCid || msg.id || msg.ts || `${msg.role}-${i}`}
-              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}${authorship?.handle ? ' chat__msg--pictured' : ''}`}
+              className={`chat__msg chat__msg--${markerRow ? 'marker' : msg.role}${authorship && !authorship.own ? ' chat__msg--others' : ''}${authorship?.handle ? ' chat__msg--pictured' : ''}${note ? ' chat__msg--note' : ''}${moreNotes ? ' chat__msg--more' : ''}`}
               tabIndex={-1}
               ref={renderedEndIndex === lastUserIdx ? setLastUserMsgRef : null}
               data-key={dataKey}
@@ -7749,7 +7752,7 @@ export default function ChatView({
                 ? (event) => showMessageMeta(event, dataKey)
                 : undefined}
             >
-              {authorship?.label && <span className="chat__author">{authorship.label}</span>}
+              {authorship?.label && !moreNotes && <span className="chat__author">{authorship.label}</span>}
               {authorship?.handle && <PersonPicture className="chat__author-picture" handle={authorship.handle} chatId={chatId} />}
               <MsgContent
                 msg={renderedMsg}
@@ -7759,7 +7762,7 @@ export default function ChatView({
               />
               <MessageMetaRow
                 name={authorship?.handle}
-                timestamp={ownerUserMessage || guestSideMessage ? renderedMsg.ts : null}
+                timestamp={bubble ? renderedMsg.ts : null}
                 copyText={copyText}
                 visible={visibleMessageMetaKey === dataKey}
               />

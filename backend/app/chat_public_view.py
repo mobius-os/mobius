@@ -12,7 +12,8 @@ follows too), and the images that prose displays from the chat's own media.
 
 Never shown, by construction: thinking, tool calls and output, errors,
 files and paths, queued messages, owner requests and their answers, hidden
-or product rows, continuations, helper and agent rows, usage, model,
+or product rows, continuations, helper and agent rows, what a guest's own
+agent notes while it works (its answer says it again), usage, model,
 provider, settings, other chats, and the owner's app additions.
 
 The link's token is ``HMAC(secret key, link id)``: unguessable, shown to the
@@ -32,6 +33,7 @@ from urllib.parse import unquote
 from sqlalchemy.orm import Session
 
 from app import chat_authors, chat_words, models, reply_view, transcript_rows
+from app.continuations import GUEST_NOTE_MESSAGE_KIND
 from app.timeutil import now_naive_utc
 
 
@@ -103,7 +105,7 @@ def project(db: Session, share: models.ChatShare, token: str) -> dict:
   messages = []
   for row in transcript_rows.iterate(db, chat):
     spoken = chat_words.said(row, owner)
-    if spoken is None:
+    if spoken is None or row.get("kind") == GUEST_NOTE_MESSAGE_KIND:
       continue
     author, text = spoken
     # Media links are taken from the agent's own prose only: a person's typed

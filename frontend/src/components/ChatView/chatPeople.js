@@ -8,7 +8,7 @@
    `viewer` is who is looking: `{ role: 'owner' }` in the owner's own Möbius,
    `{ role: 'guest', handle }` in a guest's chat-only session. */
 
-import { isGuestSideMessage } from './msgText.js'
+import { isGuestAgentNote, isGuestSideMessage } from './msgText.js'
 
 export const OWNER_VIEWER = Object.freeze({ role: 'owner', handle: '' })
 
@@ -82,8 +82,11 @@ export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = 
   const sender = senderOf(message)
   if (sender) return { own: false, handle: '', label: sender }
   const stamp = stampOf(message)
-  if (message?.kind === 'guest_agent') {
-    const label = isViewer(stamp?.handle, viewer) ? 'Your agent' : `${stamp?.handle || 'A guest'}’s agent`
+  if (message?.kind === 'guest_agent' || isGuestAgentNote(message)) {
+    const yours = isViewer(stamp?.handle, viewer)
+    const label = isGuestAgentNote(message)
+      ? `Notes from ${yours ? 'your' : `${stamp?.handle || 'a guest'}’s`} agent`
+      : `${yours ? 'Your' : `${stamp?.handle || 'A guest'}’s`} agent`
     return { own: false, handle: '', label }
   }
   const ask = message?.kind === 'guest_ask'
@@ -92,6 +95,14 @@ export function messageAuthorship(message, viewer = OWNER_VIEWER, ownerHandle = 
   const own = role === 'owner' ? viewer?.role !== 'guest' : isViewer(handle, viewer)
   if (ask) return { own, handle: '', label: own ? 'To your agent' : `${handle || 'A guest'} to their agent` }
   return { own, handle: own ? '' : handle, label: '' }
+}
+
+/** Whether the note at `index` goes on right after another by the same guest's
+ * agent: they read as one list under one name. */
+export function continuesNotes(messages, index) {
+  const before = messages.slice(0, index).findLast(message => !message.hidden)
+  return isGuestAgentNote(messages[index]) && isGuestAgentNote(before)
+    && stampOf(before)?.handle === stampOf(messages[index])?.handle
 }
 
 const isViewer = (handle, viewer) => viewer?.role === 'guest' && !!handle

@@ -12,7 +12,7 @@
 // person)` has the agent give one to someone else; `&goal=1` adds a Goal that
 // waits on @alice's), `?asks=answered` has @alice's and @sam's answers instead,
 // `?agent=1` has @alice's own agent answer her after @sam's last message, and
-// `window.agentSays(text)` has it write again, `?paused=1` has the chat's own
+// `window.agentSays(text, kind)` has it write again, `?paused=1` has the chat's own
 // agent's last reply paused, to be resumed once, before @alice asks hers,
 // `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
 // note and steps on the way, which @alice is sent as bare markers, `?task=1`
@@ -274,8 +274,8 @@ window.publicChanged = () => {
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
 window.systemEvent = event => system.send(event)
-window.agentSays = content => {
-  transcripts.trip.push(agentRow(`agent-${transcripts.trip.length}`, Date.now(), content))
+window.agentSays = (content, kind = 'guest_agent') => {
+  transcripts.trip.push({ ...agentRow(`agent-${transcripts.trip.length}`, Date.now(), content), kind })
   chats.find(entry => entry.id === 'trip').updated_at = new Date().toISOString()
   system.send({ type: 'chat_wait_changed', chatId: 'trip', chat_id: 'trip' })
 }

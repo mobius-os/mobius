@@ -11,8 +11,9 @@ process:
   PEER_ROUTES      JSON {host: "http://127.0.0.1:<port>"}; any other host is
                    unreachable
   PEER_NO_RUNS     "1" to queue every send instead of starting an agent run
-  PEER_SAYS        what this owner's agent answers every turn with, after one
-                   step, instead of a provider. The server's jobs that post it
+  PEER_NOTE        what this owner's agent first tells everyone in a shared chat
+  PEER_SAYS        and what it then answers every turn with, after one step,
+                   instead of a provider. The server's jobs that post it
                    to a chat shared with them (own_agent_chats) and take its
                    turns in a shared task (shared_task_seats) then run too.
 
@@ -25,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -79,10 +81,16 @@ async def owner_handle(_db, _owner):
 
 
 def answer_with(text: str) -> None:
-  """Every turn takes one step and says ``text``, reaching no provider."""
+  """Every turn writes its note where it is offered, takes one step and says
+  ``text``, reaching no provider."""
   from app import claude_sdk_runner, providers
 
-  async def turn(*, bc, **_):
+  async def turn(*, bc, user_message, base_env, **_):
+    if offered := re.search(r"/api/chat-invites/[^/\s]+/notes", user_message):
+      async with httpx.AsyncClient(timeout=10) as client:
+        posted = await client.post(f"http://127.0.0.1:{os.environ['PEER_PORT']}{offered[0]}", json={"note": os.environ["PEER_NOTE"]},
+                                   headers={"Authorization": f"Bearer {base_env['AGENT_TOKEN']}"})
+      posted.raise_for_status()
     bc.publish({"type": "tool_start", "tool": "Bash", "input": "the peer's own step", "tool_use_id": "step-1"})
     bc.publish({"type": "tool_end", "tool_use_id": "step-1"})
     bc.publish({"type": "text", "content": text})

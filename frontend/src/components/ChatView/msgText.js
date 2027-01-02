@@ -1,8 +1,13 @@
+/** One line a guest's own agent shows everyone while it works. */
+export function isGuestAgentNote(message) {
+  return message?.kind === 'guest_agent_note'
+}
+
 /** What a shared chat's guest and their own agent say to each other in it: what
- * they asked (`guest_ask`) and what it wrote (`guest_agent`). Neither is said
- * to this chat's agent. */
+ * they asked (`guest_ask`) and what it wrote (`guest_agent`, and its notes).
+ * None of it is said to this chat's agent. */
 export function isGuestSideMessage(message) {
-  return message?.kind === 'guest_ask' || message?.kind === 'guest_agent'
+  return message?.kind === 'guest_ask' || message?.kind === 'guest_agent' || isGuestAgentNote(message)
 }
 
 /** A user-slot row's words as the screen shows them. Only a person's message

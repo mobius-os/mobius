@@ -36,6 +36,7 @@ from app.timeutil import now_naive_utc
 
 HOST, PEER = "ana.example", "bob.example"
 INSTANCE = "bob-frame-instance-0001"
+NOTE = "Looking at two calendars"
 
 
 def _free_port() -> int:
@@ -82,7 +83,7 @@ def bob(host_server, request):
     "FRONTEND_ORIGIN": f"https://{PEER}", "MOBIUS_APP_BASE": f"{data}/apps",
     "MOBIUS_IDENTITY_BROKER_SOCKET": f"{data}/no-broker.sock", "MOBIUS_BAKED_BACKEND": f"{data}/no-baked",
     "PEER_PORT": str(port), "PEER_OWN_HANDLE": "bob",
-    **({"PEER_SAYS": says} if says else {"PEER_NO_RUNS": "1"}),
+    **({"PEER_SAYS": says, "PEER_NOTE": NOTE} if says else {"PEER_NO_RUNS": "1"}),
     "PEER_DIRECTORY": json.dumps({"ana": [HOST], "bob": [PEER]}),
     "PEER_ROUTES": json.dumps({HOST: host_server}),
   }
@@ -279,8 +280,9 @@ def test_bob_asks_his_own_agent_and_anas_chat_shows_only_what_was_said(client, a
     db.expire_all()
     return [m for m in transcript_rows.read_all(db, db.get(models.Chat, chat.id)) if m.get("kind")]
 
-  _until(lambda: len(said()) == 2)
-  assert [(m["kind"], m["content"]) for m in said()] == [("guest_ask", "When am I free?"), ("guest_agent", "On 27 March.")]
+  _until(lambda: len(said()) == 3)
+  assert [(m["kind"], m["content"]) for m in said()] == [
+    ("guest_ask", "When am I free?"), ("guest_agent_note", NOTE), ("guest_agent", "On 27 March.")]
   assert "the peer's own step" not in str(said())
   assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
   assert _bob_invitations(bob)["shared_with_me"][0]["agent_unposted"] is False
@@ -307,7 +309,7 @@ def test_bobs_agent_takes_its_turns_in_a_task_ana_gave_and_only_after_his_yes(cl
   _until(lambda: standing()["number"] == 3)
   assert standing()["turn"]["handle"] == "@ana"
   said = [(m["kind"], m["content"]) for m in transcript_rows.read_all(db, db.get(models.Chat, chat.id)) if m.get("kind")]
-  assert said == [("guest_agent", "On 27 March.")]
+  assert said == [("guest_agent_note", NOTE), ("guest_agent", "On 27 March.")]
   # Either of them ends it, and bob's Möbius lets go of it.
   assert bobs(op="stop", id="t1").json()["task"]["ended_by"] == "@bob"
 

@@ -63,7 +63,9 @@ GUEST_AGENT_MESSAGE_KIND = "guest_agent"
 # What the guest asked that agent, posted the same way: the guest's own words,
 # but to their agent and never to this chat's, so it starts nothing here.
 GUEST_ASK_MESSAGE_KIND = "guest_ask"
-GUEST_SIDE_KINDS = frozenset({GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND})
+# One line that agent wrote for everyone in the chat while it still works.
+GUEST_NOTE_MESSAGE_KIND = "guest_agent_note"
+GUEST_SIDE_KINDS = frozenset({GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND, GUEST_NOTE_MESSAGE_KIND})
 
 # Rows added beside the conversation without starting a turn. The chat's agent
 # receives each once, on its next successful turn (transcript_rows.owed_context).

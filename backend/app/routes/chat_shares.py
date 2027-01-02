@@ -43,7 +43,7 @@ from sqlalchemy.orm import Session
 
 from app import auth, chat_authors, chat_shares, chat_words, models, people_pictures, settled
 from app.database import SessionLocal, get_db
-from app.continuations import GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND
+from app.continuations import GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND, GUEST_NOTE_MESSAGE_KIND
 from app.guest_requests import BAD_ID, SHELL_CID
 from app.net_utils import rate_limit_client
 from app.owner_input import continue_without_answer
@@ -97,8 +97,8 @@ class AgentMessageBody(StrictBody):
   # Minted by the guest's Möbius, so sending again after a lost answer adds nothing.
   cid: str = Field(max_length=64)
   content: str = Field(min_length=1, max_length=chat_shares.MAX_AGENT_MESSAGE_CHARS)
-  # What the guest asked their agent, or what it says.
-  by: Literal["agent", "guest"] = "agent"
+  # What the guest asked their agent, what it says, or a note while it works.
+  by: Literal["agent", "guest", "note"] = "agent"
 
 
 class ReadBody(StrictBody):
@@ -280,12 +280,16 @@ async def guest_agent_message(
   content = body.content.strip()
   if not content:
     raise HTTPException(422, "The message is empty.")
+  if body.by == "note" and len(content) > chat_shares.MAX_AGENT_NOTE_CHARS:
+    raise HTTPException(422, "The note is too long.")
   if not SHELL_CID.fullmatch(body.cid):
     raise HTTPException(422, BAD_ID)
   command = AppendGuestAgentMessage(
     chat_id=chat.id, cid=body.cid, content=content,
     author=chat_authors.author("guest", member.handle, member.id),
-    kind=GUEST_ASK_MESSAGE_KIND if body.by == "guest" else GUEST_AGENT_MESSAGE_KIND,
+    kind={
+      "agent": GUEST_AGENT_MESSAGE_KIND, "guest": GUEST_ASK_MESSAGE_KIND, "note": GUEST_NOTE_MESSAGE_KIND,
+    }[body.by],
   )
   db.close()
   try:
