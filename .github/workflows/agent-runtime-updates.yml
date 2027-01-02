@@ -45,7 +45,7 @@ jobs:
           fi
       - name: Open or refresh the single review proposal
         id: pr
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8
         with:
           branch: automation/agent-runtimes
           base: main
