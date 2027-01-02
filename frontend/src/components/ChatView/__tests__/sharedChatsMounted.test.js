@@ -606,6 +606,41 @@ for (const [who, query, label, width] of [
   })
 }
 
+for (const [who, query, label, width] of [
+  ['the owner', 'chat=trip', 'Notes from @alice’s agent', 360],
+  ['the owner on a desktop', 'chat=trip', 'Notes from @alice’s agent', 1280],
+  ['its own person', 'as=guest', 'Notes from your agent', 390],
+]) {
+  test(`${who} follows what a guest’s agent notes while it works, as quiet lines under its name`, { skip }, async () => {
+    const { context, page, errors } = await open(query, { width })
+    const notes = ['Checked the calendar: free 27–29 March', 'Compared 4 hotels near the station: 2 fit the budget and can still be cancelled for free a week before']
+    try {
+      await page.getByText('Two nights in a guesthouse', { exact: false }).waitFor({ timeout: 60000 })
+      await settled(page)
+      for (const note of notes) {
+        await page.evaluate(text => window.agentSays(text, 'guest_agent_note'), note)
+        await page.getByText(note).waitFor()
+      }
+      await page.evaluate(() => window.agentSays('You’re free **27–29 March**, and 2 hotels fit the budget.'))
+      await page.getByText('and 2 hotels fit the budget.').waitFor()
+      await settled(page)
+      assert.deepEqual(await page.locator('.chat__author').allInnerTexts().then(all => all.slice(-2)), [label, label.replace('Notes from ', '').replace('your', 'Your')])
+      const drawn = await page.locator('.chat__note').evaluateAll(all => all.map(note => {
+        const box = note.getBoundingClientRect()
+        return { top: box.top, bottom: box.bottom, left: box.left, right: box.right, size: parseFloat(getComputedStyle(note).fontSize) }
+      }))
+      assert.equal(drawn.length, 2)
+      assert.ok(Math.abs(drawn[1].top - drawn[0].bottom) <= 1 && drawn[0].left === drawn[1].left, 'one list, on one rail')
+      assert.ok(drawn.every(note => note.left >= 0 && note.right <= width))
+      const answer = await page.locator('.chat__msg--others .chat__text--user').last().evaluate(node => parseFloat(getComputedStyle(node).fontSize))
+      assert.ok(drawn[0].size < answer, 'quieter than the answer')
+      await page.getByText('and 2 hotels fit the budget.').scrollIntoViewIfNeeded()
+      await shot(page, `notes-${width}`)
+      assert.deepEqual(errors, [])
+    } finally { await context.close() }
+  })
+}
+
 test('what a guest’s agent says appears without a reload, also while a reply is being written', { skip }, async () => {
   const idle = await open('chat=trip')
   try {

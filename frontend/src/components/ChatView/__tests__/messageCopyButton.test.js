@@ -99,8 +99,10 @@ test('sent rows copy their own text; a reply copies only from its one end row', 
   // Per-row assistant copy (#1290) scattered buttons through every turn and
   // was reverted (#1342). Replies own a single action row instead
   // (replyFooter.test), so the transcript loop never derives assistant copy.
-  // A sent row is a person's message or another person's agent's.
-  assert.match(chatView, /const copyText = ownerUserMessage \|\| guestSideMessage \? messageCopyText\(renderedMsg\) : ''/)
+  // A sent row is a person's message or another person's agent's, not the
+  // short notes that agent writes while it works: its answer says them again.
+  assert.match(chatView, /const bubble = ownerUserMessage \|\| \(guestSideMessage && !note\)/)
+  assert.match(chatView, /const copyText = bubble \? messageCopyText\(renderedMsg\) : ''/)
   const reply = readFileSync(new URL('../AssistantReply.jsx', import.meta.url), 'utf8')
   assert.equal(reply.split('<MessageMetaRow').length - 1, 1)
   assert.doesNotMatch(chatView, /speechText=|speechKey=|speechChatId=/)

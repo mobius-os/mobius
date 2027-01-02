@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 
 from app import chat_authors, guest_responses, models, reply_view, transcript_rows
 from app.chat_message_content import strip_upload_augmentation
-from app.continuations import GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND, GUEST_SIDE_KINDS
+from app.continuations import (
+  GUEST_AGENT_MESSAGE_KIND, GUEST_ASK_MESSAGE_KIND, GUEST_NOTE_MESSAGE_KIND, GUEST_SIDE_KINDS,
+)
 
 # One read of a guest's own agent: the newest messages first, up to either.
 READ_MESSAGES = 40
@@ -48,6 +50,8 @@ def said(row: Any, owner: dict) -> tuple[dict | None, str] | None:
   guest = (mark or {}).get("handle") or "A guest"
   if kind == GUEST_AGENT_MESSAGE_KIND:
     return {"handle": None, "role": chat_authors.GUEST_AGENT_ROLE, "label": f"{guest}’s agent"}, text
+  if kind == GUEST_NOTE_MESSAGE_KIND:
+    return {"handle": None, "role": chat_authors.GUEST_AGENT_ROLE, "label": f"Note from {guest}’s agent"}, text
   if kind == GUEST_ASK_MESSAGE_KIND:
     return {"handle": None, "role": chat_authors.GUEST_ASK_ROLE, "label": f"{guest} to their agent"}, text
   if mark:

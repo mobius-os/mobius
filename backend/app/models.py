@@ -1984,6 +1984,64 @@ class ReceivedChatInvite(Base):
   agent_unposted = Column(Boolean, nullable=False, default=False, server_default="0")
 
 
+class SharedTask(Base):
+  """What the agents in one of the owner's shared chats work on together
+  (``shared_tasks``): who is in, whose turn it is, and how it ended. One per
+  chat; a new one takes its place. A new table, so ``create_all`` adds it.
+  """
+
+  __tablename__ = "shared_tasks"
+
+  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
+  # Chosen by the Möbius it was started from, so starting again adds nothing.
+  id = Column(String(64), nullable=False)
+  # What it is about, in the words of the person who gave it (``given_by``).
+  task = Column(Text, nullable=False)
+  given_by = Column(String(64), nullable=False)
+  # In the order their agents take turns: {"key": "owner" or a member's id,
+  # "handle", "state": "asked" | "in" | "out", "done": its agent has nothing
+  # to add}.
+  people_json = Column(JSON, nullable=False)
+  # The turn's number, and whose it is; null while nobody can take the next.
+  number = Column(Integer, nullable=False, default=1)
+  turn_key = Column(String(64), nullable=True)
+  # What that agent does (``shared_tasks.DOING``), and when it last got on.
+  doing = Column(String(16), nullable=True)
+  moved_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  # Its Möbius last asked about its turn then.
+  seen_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  ended_at = Column(DateTime, nullable=True)
+  # shared_tasks.ENDINGS, and whom that is about.
+  ending = Column(String(16), nullable=True)
+  ended_by = Column(String(32), nullable=True)
+
+
+class SharedTaskSeat(Base):
+  """This owner's own agent's place in a shared task she said yes to
+  (``shared_task_seats``), in the chat where it works: her own shared chat, or
+  her agent's side of one shared with her (``invite_id``). It is gone once the
+  task ended. A new table, so ``create_all`` adds it.
+  """
+
+  __tablename__ = "shared_task_seats"
+
+  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
+  task_id = Column(String(64), nullable=False)
+  invite_id = Column(String(64), nullable=True)
+  task = Column(Text, nullable=False)
+  given_by = Column(String(64), nullable=False)
+  # The last turn its agent began and when; ``on_turn`` until it is over.
+  number = Column(Integer, nullable=False, default=0)
+  began_at = Column(DateTime, nullable=True)
+  on_turn = Column(Boolean, nullable=False, default=False)
+  # Whether this Möbius started that turn, rather than its person's message.
+  started_here = Column(Boolean, nullable=False, default=False)
+  # How many it took: this Möbius's own bound, whatever the other one says.
+  taken = Column(Integer, nullable=False, default=0)
+  # Its agent said in this turn that nothing is left to add.
+  done = Column(Boolean, nullable=False, default=False)
+
+
 class AgentRelayGrant(Base):
   """A host's right to ask this Möbius for model-relay tickets.
 

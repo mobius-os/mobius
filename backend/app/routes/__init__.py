@@ -109,6 +109,7 @@ debug_router = _load("debug")
 memory_router = _load("memory")
 delegations_router = _load("delegations")
 chat_waits_router = _load("chat_waits")
+shared_tasks_router = _load("shared_tasks")
 goal_plans_router = _load("goal_plans")
 turn_end_router = _load("turn_end")
 key_requests_router = _load("key_requests")
@@ -202,6 +203,7 @@ __all__ = [
   "memory_router",
   "delegations_router",
   "chat_waits_router",
+  "shared_tasks_router",
   "goal_plans_router",
   "turn_end_router",
   "key_requests_router",

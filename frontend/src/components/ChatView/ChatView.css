@@ -497,6 +497,18 @@
   white-space: nowrap;
 }
 .chat__msg--user.chat__msg--others { align-items: flex-start; }
+/* What a guest's own agent shows while it works: quiet lines on one rail under
+   its name, never as loud as what it says in the end. */
+.chat__text.chat__note {
+  max-width: min(85%, 75ch);
+  margin: 0 4px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+  font-size: calc(13px * var(--m-chat-text-scale, 1));
+  line-height: 1.5;
+}
+.chat__list > .chat__msg--more { margin-block-start: calc(0px - var(--chat-list-gap)); }
 .chat__msg--pictured { position: relative; padding-left: 36px; }
 .chat__author-picture { --person-size: 28px; position: absolute; left: 0; bottom: 0; }
 .chat__msg--others .chat__text--user {

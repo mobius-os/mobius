@@ -30,6 +30,8 @@ On the invitee's Möbius:
 - ``POST /api/chat-invites/{id}/agent-chat``: where this owner's own agent
   works for her in the chat (``own_agent_chats``), which also posts there what
   they say to each other.
+- ``POST /api/chat-invites/{id}/notes {note}``: one line that agent shows
+  everyone in the chat while it works.
 - ``/api/chat-invites/{id}/{key}/<path>``: the relay (``frame_relay``); the
   host decides everything, so a person the host removed loses the relayed
   view on their next call.
@@ -59,7 +61,9 @@ from app import (
   people_pictures, sealed_secrets, settled,
 )
 from app.database import SessionLocal, get_db
-from app.deps import Principal, acts_for_guest, get_current_owner, get_principal, reject_cross_site
+from app.deps import (
+  Principal, acts_for_guest, get_agent_run_principal, get_current_owner, get_principal, reject_cross_site,
+)
 from app.guest_requests import BAD_ID, SHELL_CID
 from app.net_utils import rate_limit_client
 from app.owner_input import continue_without_answer
@@ -152,6 +156,10 @@ class AgentMessageBody(StrictBody):
   # Sending again with the same id and text adds nothing (guest_requests.SHELL_CID).
   cid: str = Field(max_length=64)
   content: str = Field(min_length=1, max_length=chat_shares.MAX_AGENT_MESSAGE_CHARS)
+
+
+class NoteBody(StrictBody):
+  note: str = Field(min_length=1, max_length=chat_shares.MAX_AGENT_NOTE_CHARS)
 
 
 class Said(BaseModel):
@@ -342,7 +350,7 @@ def _changed() -> None:
     pass  # a screen that missed it reads them at its next look
 
 
-def _view(row: models.ReceivedChatInvite) -> dict:
+def _view(db: Session, row: models.ReceivedChatInvite) -> dict:
   return {
     "id": row.id, "from_handle": row.from_handle, "chat_title": row.chat_title,
     "status": row.status, "received_at": _iso(row.received_at), "expires_at": _iso(row.expires_at),
@@ -351,9 +359,11 @@ def _view(row: models.ReceivedChatInvite) -> dict:
     # host's, so her chat list only moves for what she did.
     **({
       "chat_id": row.remote_chat_id, "activity_at": _iso(row.last_wrote_at or row.responded_at or row.received_at),
-      # Her own agent's side of it (``own_agent_chats``), and whether something
-      # she or it said has not reached the chat yet.
+      # Her own agent's side of it (``own_agent_chats``), whether something she
+      # or it said has not reached the chat yet, and whether its last answer
+      # never will.
       "agent_chat_id": row.agent_chat_id, "agent_unposted": bool(row.agent_unposted),
+      "agent_broke_off": own_agent_chats.broke_off(db, row.agent_chat_id),
     } if row.status == "accepted" and row.remote_chat_id else {}),
   }
 
@@ -382,8 +392,8 @@ def list_received(_: Principal = Depends(get_told_owner), db: Session = Depends(
     models.ReceivedChatInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedChatInvite.received_at.desc()).all()
   return {
-    "invitations": [_view(r) for r in rows if r.status == "pending" and r.expires_at > now],
-    "shared_with_me": [_view(r) for r in rows if r.status == "accepted"],
+    "invitations": [_view(db, r) for r in rows if r.status == "pending" and r.expires_at > now],
+    "shared_with_me": [_view(db, r) for r in rows if r.status == "accepted"],
   }
 
 
@@ -400,7 +410,7 @@ def _accept_target(invite_id: str) -> tuple[dict | None, str | None, str, str, s
   with SessionLocal() as db:
     row = _received(db, invite_id)
     if row.status == "accepted":
-      return _view(row), None, "", "", ""
+      return _view(db, row), None, "", "", ""
     if row.status != "pending" or row.expires_at <= now_naive_utc():
       raise HTTPException(410, "That invitation has expired.")
     secret = sealed_secrets.unseal(SEALED, row.invite_secret_sealed)
@@ -436,7 +446,7 @@ def _mark_accepted(invite_id: str, chat_id: str, guest_pass: str) -> dict:
           row.agent_chat_id, row.agent_posted_seq = ended.agent_chat_id, ended.agent_posted_seq
         db.delete(ended)
       db.commit()
-    view = _view(row)
+    view = _view(db, row)
   _changed()
   return view
 
@@ -467,7 +477,7 @@ def _mark_declined(invite_id: str) -> tuple[dict, str | None, str]:
     row.responded_at = now_naive_utc()
     row.invite_secret_sealed = None
     db.commit()
-    view, host = _view(row), row.from_host
+    view, host = _view(db, row), row.from_host
   _changed()
   return view, secret, host
 
@@ -597,6 +607,7 @@ def _refused(status: int, sender: str, what: str) -> HTTPException:
   return HTTPException(*{
     404: (409, f"{sender}'s Möbius needs an update before your agent can {what}."),
     405: (409, f"{sender}'s Möbius needs an update before your agent can {what}."),
+    422: (409, f"{sender}'s Möbius needs an update before your agent can {what}."),
     409: (409, "Another message there has that id. Use a new one."),
     423: (409, f"{sender} has a card to answer in that chat first. Try again after that."),
     429: (429, "Too many calls at once. Try again in a minute."),
@@ -622,6 +633,34 @@ async def post_agent_message(invite_id: str, body: AgentMessageBody,
   if posted.status_code != 200:
     raise _refused(posted.status_code, sender, "write there")
   return {"status": "posted", "from_handle": sender, "chat_title": title}
+
+
+@router.post("/{invite_id}/notes")
+async def post_note(invite_id: str, body: NoteBody, principal: Principal = Depends(get_agent_run_principal),
+                    db: Session = Depends(get_db)):
+  """One line for everyone in the chat from this owner's agent there, while it
+  works. It is posted now or not at all: her agent's reply says it again."""
+  from app.chat import is_chat_running
+  row = _received(db, invite_id, "accepted")
+  if principal.chat_id != row.agent_chat_id or not is_chat_running(row.agent_chat_id):
+    raise HTTPException(409, "Only your person's agent in that chat writes notes there, while it works.")
+  host, sender, guest_pass = row.from_host, row.from_handle, _guest_pass(row)
+  line = " ".join(body.note.split())
+  db.close()
+  # What she asked comes first there.
+  reached = await own_agent_chats.post_owed(invite_id)
+  try:
+    posted = await peer(
+      host, "/api/chat-guests/agent-messages",
+      {"cid": str(uuid.uuid4()), "content": line, "by": "note"}, guest_pass=guest_pass,
+    ) if reached else None
+  except PEER_ERRORS:
+    posted = None
+  if posted is None:
+    raise HTTPException(502, f"The note didn't reach {sender}'s Möbius. Go on without it.")
+  if posted.status_code != 200:
+    raise _refused(posted.status_code, sender, "write notes there")
+  return {"status": "posted"}
 
 
 @router.post("/{invite_id}/relay", dependencies=[Depends(reject_cross_site)])

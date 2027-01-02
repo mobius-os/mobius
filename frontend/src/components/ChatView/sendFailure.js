@@ -90,6 +90,8 @@ export function sendFailureMessage(error, { online = true } = {}) {
     return 'Choose a model before sending. Your message is safe in the composer.'
   }
   if (isHelperChatSendFailure(error)) return helperChatSendMessage(error)
+  // A task for every agent in a shared chat, refused with its reason.
+  if (error?.code === 'shared_task_refused') return `${error.detail} Your message is safe in the composer.`
   if (retained) {
     return 'Möbius couldn’t confirm the send. Your message is queued and will retry automatically.'
   }

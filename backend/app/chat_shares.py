@@ -48,6 +48,8 @@ INVITE_TTL = timedelta(days=7)
 MAX_PEOPLE = 20
 # One message of a guest's own agent, as long as a kept side answer may be.
 MAX_AGENT_MESSAGE_CHARS = 20_000
+# One line a guest's own agent writes for everyone while it works.
+MAX_AGENT_NOTE_CHARS = 300
 GONE = "This invitation is invalid or has expired."
 ACCESS_ENDED = "Your access to this chat has ended."
 

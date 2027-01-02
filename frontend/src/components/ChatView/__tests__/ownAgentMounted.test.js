@@ -78,7 +78,7 @@ for (const width of [360, 1280]) {
     assert.equal(await cursorIn(own), false, 'she sees the words the frame handed over before she writes on')
     assert.equal(await page.evaluate(() => window.agentChatsAsked), 1)
     // Before she sends anything, it says who reads it.
-    assert.equal(await own.getByText('Everyone here reads what you ask and its answer.').isVisible(), true)
+    assert.equal(await own.getByText('Everyone here reads what you ask, its notes and its answer.').isVisible(), true)
     await shot('picked')
 
     // Its steps show while it works, over less than half the chat.
@@ -89,7 +89,7 @@ for (const width of [360, 1280]) {
     const label = own.getByText('Only you see the steps and what it asks you')
     await label.waitFor()
     assert.ok(await label.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), 'on one line')
-    assert.equal(await own.getByText('Everyone here reads what you ask and its answer.').isVisible(), true)
+    assert.equal(await own.getByText('Everyone here reads what you ask, its notes and its answer.').isVisible(), true)
     await own.getByText(/Check your calendar/).first().waitFor()
     await settled(page)
     const working = await seam(page)
@@ -98,6 +98,8 @@ for (const width of [360, 1280]) {
     assert.deepEqual(await page.evaluate(() => window.asked), ['Which weekend am I free?'])
     await inFrame(() => window.shared({ kind: 'guest_ask', content: 'Which weekend am I free?' }))
     await shared.getByText('To your agent').waitFor()
+    await inFrame(() => window.shared({ kind: 'guest_agent_note', content: 'Checked the calendar: free 27–29 March' }))
+    await shared.getByText('Notes from your agent').waitFor()
     await shot('working')
 
     // Its answer goes to the chat; the steps fold and can be opened again.
@@ -107,7 +109,7 @@ for (const width of [360, 1280]) {
     await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
     await settled(page)
     await shot('answered')
-    assert.doesNotMatch(await shared.locator('body').innerText(), /calendar/i, 'no step reaches the shared chat')
+    assert.doesNotMatch(await shared.locator('body').innerText(), /your calendar/i, 'no step reaches the shared chat')
     const steps = own.getByRole('button', { name: 'Steps' })
     assert.equal(await steps.getAttribute('aria-expanded'), 'false')
     await steps.click()
@@ -152,7 +154,7 @@ test('a question of her agent’s gets more room and stays until she answers', {
 })
 
 for (const width of [360, 1280]) {
-  test(`an answer that breaks off stays where she sees why, until she asks again (${width}px)`, { skip }, async t => {
+  test(`an answer that breaks off or that she stops stays where she sees it, until she asks again (${width}px)`, { skip }, async t => {
     const { page, errors, shared, own, shot, openShared } = await open(t, 'chat=notes&made=1', { width })
     await openShared()
     await shared.getByRole('radio', { name: 'Your agent' }).click()
@@ -179,7 +181,16 @@ for (const width of [360, 1280]) {
     await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
     await ask('And now?', 2)
     await page.locator('.received-chat--steps').waitFor()
-    await own.getByText('Everyone here reads what you ask and its answer.').waitFor()
+    await own.getByText('Everyone here reads what you ask, its notes and its answer.').waitFor()
+    await own.getByRole('button', { name: /^Stop/ }).first().click()
+    await line.waitFor()
+    await page.waitForTimeout(2500)
+    await settled(page)
+    assert.equal(await page.locator('.received-chat--steps').count(), 1, 'nor does one she stopped')
+    assert.ok((await own.getByText('You have nothing on').last().boundingBox()).y > covered, 'what it wrote is in sight')
+    await shot('stopped')
+    await ask('Only the dates', 3)
+    await own.getByText('Everyone here reads what you ask, its notes and its answer.').waitFor()
     await page.evaluate(() => window.agentDone('You’re free **27–29 March**.'))
     await page.locator('.received-chat--steps').waitFor({ state: 'detached' })
     assert.deepEqual(errors, [])

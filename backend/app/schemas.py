@@ -1112,6 +1112,9 @@ class SendMessage(BaseModel):
   # a continuation marker rather than a user bubble. "queue" is an empty send:
   # it starts the next turn from the queued messages a Stop held.
   continuation: Literal["manual", "queue"] | None = None
+  # The owner gives this message to every agent in a shared chat to work on
+  # together (shared_task_seats); her own answers it first.
+  together: bool = False
   # (app_id, scope) when POST /api/app-chats/start sends this first turn. A
   # private attribute, so request JSON can never set it; the send carries it
   # onto the writer command that accepts the message (app_chat_scopes).

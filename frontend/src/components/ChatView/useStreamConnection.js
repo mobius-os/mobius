@@ -41,6 +41,7 @@ import {
 import { mintSendCid } from './sendAttemptIdentity.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { agentViewport } from '../../lib/agentViewport.js'
+import { togetherPicks } from '../../lib/ownAgentPicks.js'
 import { ChatTransportError, chatHttpError } from './sendErrors.js'
 import {
   classifyReplayOutcome,
@@ -1869,6 +1870,7 @@ export default function useStreamConnection(chatId, {
       forceSteer = false,
       directSteer = false,
       cid = undefined,
+      together = false,
       consumePendingCids = undefined,
       steeredMessages = undefined,
       answers = undefined,
@@ -1924,6 +1926,7 @@ export default function useStreamConnection(chatId, {
       const body = { content: text }
       if (hidden) body.hidden = true
       if (cid) body.cid = cid
+      if (together) body.together = true
       if (forceSteer) body.force_steer = true
       if (directSteer) body.direct_steer = true
       if (consumePendingCids && consumePendingCids.length > 0) {
@@ -1994,6 +1997,7 @@ export default function useStreamConnection(chatId, {
         // intent to the drain before it is announced as locally queued.
         releaseDispatchHold()
         if (outboxRetained) {
+          if (together) togetherPicks.set(requestOwner.chatId, false)
           await markIntentLocallyQueued(outboxCid, { chatId: requestOwner.chatId, principalKey: outboxPrincipalKey(getToken()) })
           return { status: 'locally_queued', cid: outboxCid }
         }
@@ -2087,6 +2091,7 @@ export default function useStreamConnection(chatId, {
       }
       const data = await res.json()
       responseData = data
+      if (together) togetherPicks.set(requestOwner.chatId, false)
       if (!hidden && !forceSteer && !answers && !selected_options
         && continuation !== 'manual' && continuation !== 'queue'
         && (data.status === 'started' || data.started === true)) {

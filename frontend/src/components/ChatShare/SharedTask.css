@@ -1,0 +1,52 @@
+/* SharedTask.jsx: the agents in a shared chat working together. Theme tokens
+   only. */
+.shared-chat-top { max-width: var(--chat-footer-width); margin: 0 auto; }
+/* Cards over the conversation behind the message box, like its waiting cards. */
+.shared-task, .shared-task-ask {
+  box-sizing: border-box;
+  margin: 0 auto 6px;
+  max-width: var(--chat-footer-width);
+  border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+  border-radius: 12px;
+  background: var(--composer-panel, var(--surface));
+  font-size: 13px;
+  line-height: 18px;
+  pointer-events: auto;
+}
+.shared-task { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 4px 0 12px; color: var(--muted); }
+.shared-task > svg { flex: none; }
+.shared-task__text { flex: 1 1 auto; min-width: 0; padding: 6px 0; overflow-wrap: anywhere; }
+.shared-task__meta { flex: none; font-variant-numeric: tabular-nums; }
+.shared-task__meta:last-child { padding-right: 8px; }
+.shared-task__stop {
+  flex: none;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.shared-task__stop:disabled { opacity: 0.6; cursor: default; }
+.shared-task__stop:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.shared-task-ask { display: grid; gap: 4px; padding: 10px 12px; color: var(--text); }
+.shared-task-ask p { margin: 0; }
+.shared-task-ask__title { font-weight: 500; }
+.shared-task-ask__task {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow-wrap: anywhere;
+}
+.shared-task-ask__note { color: var(--muted); font-size: 12px; line-height: 16px; }
+.shared-task-ask__problem { color: var(--danger-text); }
+.shared-task-ask__actions { display: flex; gap: 8px; padding-top: 4px; }
+@media (hover: hover) and (pointer: fine) {
+  .shared-task__stop:not(:disabled):hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+}
+@media (pointer: coarse) {
+  .shared-task__stop { min-height: 40px; }
+}

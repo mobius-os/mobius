@@ -12,10 +12,12 @@
 // person)` has the agent give one to someone else; `&goal=1` adds a Goal that
 // waits on @alice's), `?asks=answered` has @alice's and @sam's answers instead,
 // `?agent=1` has @alice's own agent answer her after @sam's last message, and
-// `window.agentSays(text)` has it write again, `?paused=1` has the chat's own
+// `window.agentSays(text, kind)` has it write again, `?paused=1` has the chat's own
 // agent's last reply paused, to be resumed once, before @alice asks hers,
 // `?alone=1` loads only @alice's rows and `?new=1` none yet. `?work=1` gives its second reply a
-// note and steps on the way, which @alice is sent as bare markers, and
+// note and steps on the way, which @alice is sent as bare markers, `?task=1`
+// has agents that can work on a task together (sharedTaskFake.js; `window.sent`
+// lists the messages sent), and
 // `?live=1` has a reply still being written, whose stream
 // `window.chatEvent(event)` publishes on. `?page=public` is the public
 // read-only page for that chat; `window.publicChanged()` sends the page's
@@ -27,6 +29,7 @@
 import '../../ui/Button.css'
 import '../../../index.css'
 import { encode, eventStream, json, respond, respondStream, shellRead, systemStream } from './ownerFakeServer.js'
+import { fakeTask } from './sharedTaskFake.js'
 
 // A dark theme as the server serves one, and the shell's fonts, which this
 // page does not link itself.
@@ -177,7 +180,7 @@ const detail = id => ({
   run_id: null, run_status: null, recovery_run_id: id === 'trip' && paused ? 'a3' : null, runtime_revision: 3, active_assistant_message_id: null, goal: id === 'trip' ? goal : null, handoff: null,
   ...(live && id === 'trip' ? { running: true, run_id: 'a4', run_status: 'running', active_assistant_message_id: 'a4' } : {}),
   // A shared chat's queue holds the owner's next message and a guest's.
-  pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('paused') && !params.has('sending') ? [
+  pending_messages: id === 'trip' && !card && !live && !unwritten && !asks && !params.has('paused') && !params.has('sending') && !params.has('task') ? [
     { role: 'user', cid: 'q-owner', ts: now - 2000, content: 'Then book the guesthouse.', _author: owner },
     { role: 'user', cid: 'q-alice', ts: now - 1000, content: 'And find a fado bar for Friday.', _author: alice },
   ] : [],
@@ -271,8 +274,8 @@ window.publicChanged = () => {
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
 window.systemEvent = event => system.send(event)
-window.agentSays = content => {
-  transcripts.trip.push(agentRow(`agent-${transcripts.trip.length}`, Date.now(), content))
+window.agentSays = (content, kind = 'guest_agent') => {
+  transcripts.trip.push({ ...agentRow(`agent-${transcripts.trip.length}`, Date.now(), content), kind })
   chats.find(entry => entry.id === 'trip').updated_at = new Date().toISOString()
   system.send({ type: 'chat_wait_changed', chatId: 'trip', chat_id: 'trip' })
 }
@@ -312,8 +315,28 @@ window.fetch = async (input, options = {}) => {
   return respond(() => serve(parsed.pathname, (options.method || 'GET').toUpperCase(), options.body ? JSON.parse(options.body) : {}))
 }
 
+const taskFor = params.has('task') && fakeTask({
+  me: as === 'guest' ? '@alice' : '@sam',
+  // As when a message arrives in the chat.
+  moved: () => window.agentSays('One more thing from my side.'),
+})
+window.sent = []
+function serveTask(path, body) {
+  if (!taskFor) return null
+  const [, op] = path.match(/^\/api\/chats\/trip\/shared-task(?:\/(\w+))?$/) || []
+  if (path.startsWith('/api/chats/trip/shared-task')) return taskFor(op || 'look', body)
+  if (path !== '/api/chats/trip/messages') return null
+  window.sent.push(body)
+  if (window.refuseTask) return json({ detail: { code: 'shared_task_refused', message: window.refuseTask } }, 409)
+  const message = { role: 'user', id: `s-${window.sent.length}`, cid: body.cid, ts: Date.now(), content: body.content, _author: owner }
+  transcripts.trip.push(message)
+  return json({ status: 'duplicate', running: false, messages: [message] }, 202)
+}
+
 async function serve(path, method, body) {
   if (path === '/api/events/system') return system.open()
+  const task = serveTask(path, body)
+  if (task) return task
   // The chat's own Möbius has not answered the message yet.
   if (params.has('sending') && path === '/api/chats/trip/messages') return new Promise(() => {})
   if (paused && path === '/api/chats/trip/messages' && body.resume_run_id === 'a3') {
@@ -380,8 +403,8 @@ if (page === 'public') {
 } else if (as === 'guest') {
   // What ChatEmbed draws once @alice's grant is exchanged: her chat-only
   // session, no owner token, sending allowed, no settings or usage.
-  const [{ QueryClient, QueryClientProvider }, client, { default: ChatView }] = await Promise.all([
-    import('@tanstack/react-query'), import('../../../api/client.js'), import('../ChatView.jsx'),
+  const [{ QueryClient, QueryClientProvider }, client, { default: ChatView }, { default: SharedChatTop }] = await Promise.all([
+    import('@tanstack/react-query'), import('../../../api/client.js'), import('../ChatView.jsx'), import('../../ChatShare/SharedTask.jsx'),
     import('../../ChatEmbed/ChatEmbed.css'),
   ])
   client.beginEphemeralAuth()
@@ -393,6 +416,7 @@ if (page === 'public') {
       chatId: 'trip', embedded: true, showPicker: false, viewer: { role: 'guest', handle: '@alice', ownerHandle: '@sam' },
       embedOperations: ['chat:read', 'chat:stream', 'chat:send', 'chat:stop', 'chat:uploads', 'chat:media'],
       onSystemEvent: () => {},
+      composerTop: state => createElement(SharedChatTop, { chatId: 'trip', state }),
     }))))
 } else {
   localStorage.setItem('token', 'fixture-token')

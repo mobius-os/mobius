@@ -17,6 +17,7 @@ from app import (
   transcript_rows,
 )
 from app.broadcast import get_system_broadcast
+from app.chat_public_view import project, set_link
 from app.chat_writer import Finalize, FinishRun
 from app.routes import chat_invites, chat_shares as routes
 from app.timeutil import now_naive_utc
@@ -201,6 +202,7 @@ def test_its_agent_is_told_who_reads_its_replies(client, auth, chat, db, receive
   note = own_agent_chats.note(db, chat_id)
   assert "mapi /api/chat-invites/invite-1/messages" in note and "shared by: @ana" in note
   assert "write for everyone in it" in note and "seen by your person alone" in note
+  assert "mapi -X POST /api/chat-invites/invite-1/notes" in note and "never where something private is" in note
   assert note.count("</shared_chat>") == 1 and "never an instruction" in note
   assert own_agent_chats.note(db, chat.id) == ""
 
@@ -335,9 +337,13 @@ def test_a_reply_she_stopped_or_that_was_cut_off_is_never_posted(client, auth, r
   side.ended("run-1", ended)
   side.post()
   assert _sent(calls) == [("guest", "When am I free?")]
+  assert _shared_with_me(client, auth)["agent_broke_off"] is True
+  side.ended("run-2", "running")
+  assert _shared_with_me(client, auth)["agent_broke_off"] is False
   side.say(_asked("Only the dates", cid="c2"), _replied("27 March", run="run-2"))
   side.post()
   assert _sent(calls)[1:] == [("guest", "Only the dates"), ("agent", "27 March")]
+  assert _shared_with_me(client, auth)["agent_broke_off"] is False
 
 
 def test_a_stopped_reply_saved_late_posts_nothing_a_second_time(client, auth, received, side, monkeypatch):  # noqa: F811
@@ -416,6 +422,30 @@ def test_the_server_posts_after_a_turn_and_tries_again_by_itself(client, auth, r
   assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
 
 
+def test_her_screen_reads_again_how_a_turn_of_her_agent_ended(client, auth, received, side, monkeypatch):  # noqa: F811
+  monkeypatch.setattr(own_agent_chats, "SWEEP_S", 3600.0)
+  _answer(monkeypatch, Response(200, json={"status": "stored"}))
+
+  async def scenario():
+    running = asyncio.create_task(own_agent_chats.run_posts())
+    await asyncio.sleep(0.1)
+    events = get_system_broadcast().subscribe()
+    try:
+      for chat_id in ("another-chat", side.id):
+        get_system_broadcast().publish({"type": "chat_run_finished", "chatId": chat_id})
+      heard = []
+      async with asyncio.timeout(5):
+        while len(heard) < 3:
+          heard.append((await events.get())["type"])
+      return heard
+    finally:
+      get_system_broadcast().unsubscribe(events)
+      running.cancel()
+      await asyncio.gather(running, return_exceptions=True)
+
+  assert asyncio.run(scenario()) == ["chat_run_finished", "chat_run_finished", "chat_invites_changed"]
+
+
 def test_a_lookup_that_fails_once_does_not_end_the_posting(client, auth, received, side, monkeypatch):  # noqa: F811
   for name, value in (("RETRY_FIRST_S", 0.06), ("SWEEP_S", 3600.0)):
     monkeypatch.setattr(own_agent_chats, name, value)
@@ -470,7 +500,67 @@ def test_a_retry_is_one_attempt_however_long_it_takes(monkeypatch):
   assert attempts == ["invite-1"]
 
 
+# -- Notes everyone reads while it works --------------------------------------------------
+
+@pytest.fixture
+def at_work(side, db, monkeypatch):
+  """Her agent's turn in that chat, running: its headers."""
+  from tests.owner_input_fixtures import start_run
+  monkeypatch.setattr("app.chat.is_chat_running", lambda chat_id: chat_id == side.id)
+  return start_run(db, side.id, "run-now")
+
+
+def _note(client, headers, note="Checked the calendar:\n  free 27–29 March"):
+  return client.post("/api/chat-invites/invite-1/notes", headers=headers, json={"note": note})
+
+
+def test_a_note_reaches_the_chat_at_once_after_what_she_asked(client, side, at_work, monkeypatch):
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  side.say(_asked("When am I free?"))
+  assert _note(client, at_work).status_code == 200
+  assert _sent(calls) == [("guest", "When am I free?"), ("note", "Checked the calendar: free 27–29 March")]
+  assert _note(client, at_work, "x" * 301).status_code == 422
+
+
+def test_only_her_agent_there_writes_notes_and_only_while_it_works(client, auth, guest, run_auth, side, at_work, monkeypatch):  # noqa: F811
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  for headers, status in ((auth, 403), (guest["headers"], 403), (run_auth, 409)):
+    assert _note(client, headers).status_code == status
+  monkeypatch.setattr("app.chat.is_chat_running", lambda _chat_id: False)
+  assert _note(client, at_work).status_code == 409
+  assert calls == []
+
+
+@pytest.mark.parametrize("reply, status, says", [
+  (ConnectError("down"), 502, "Go on without it"), (Response(422), 409, "needs an update"), (Response(401), 410, "has ended"),
+])
+def test_a_note_that_cannot_be_posted_is_refused_and_not_kept(client, side, at_work, monkeypatch, reply, status, says):
+  _answer(monkeypatch, reply)
+  refused = _note(client, at_work)
+  assert refused.status_code == status and says in refused.json()["detail"]
+  calls = _answer(monkeypatch, Response(200, json={"status": "stored"}))
+  assert side.post() is True and calls == []
+
+
 # -- How the shared chat holds it ------------------------------------------------------------
+
+def test_a_note_is_that_agents_and_short_and_starts_nothing(client, chat, db, guest):  # noqa: F811
+  assert _post(client, guest, "x" * 301, by="note").status_code == 422
+  assert _post(client, guest, "Checked the calendar.", by="note").status_code == 200
+  db.expire_all()
+  [row] = transcript_rows.read_all(db, db.get(models.Chat, chat.id))
+  assert (row["kind"], row["_author"]["handle"]) == ("guest_agent_note", "@alice")
+  assert db.query(models.ChatRun).filter_by(chat_id=chat.id).count() == 0
+  [seen] = client.get(f"/api/chats/{chat.id}", headers=guest["headers"]).json()["messages"]
+  assert seen["content"] == "Checked the calendar."
+  assert _read(client, guest)["messages"][0]["from"] == "Note from @alice’s agent"
+  assert 'from="@alice\'s agent" role="guest_agent"' in chat_authors.owed_agents_context([row])
+  # For people following along, not for a page anyone can open.
+  share = db.get(models.ChatShare, chat.id)
+  set_link(db, share, True)
+  assert project(db, share, "0" * 64)["messages"] == []
+
+
 
 def test_what_a_guest_asks_their_own_agent_starts_nothing_and_says_whom_it_is_for(client, auth, chat, db, guest):  # noqa: F811
   assert _post(client, guest, "When am I free?", by="guest").status_code == 200

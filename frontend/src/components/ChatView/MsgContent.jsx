@@ -41,7 +41,7 @@ import {
   renderedBlockEntries,
   restartCardActivityEntries,
 } from './streamReducers.js'
-import { shownUserText, stripAugmentation } from './msgText.js'
+import { isGuestAgentNote, shownUserText, stripAugmentation } from './msgText.js'
 import ErrorCard, { errorCardViewModel } from './ErrorCard.jsx'
 import { ownsRecoveryAction, ownsSwitchResume } from './recoveryCard.js'
 import ResumeButton from './ResumeButton.jsx'
@@ -375,6 +375,10 @@ function MsgContentInner({
 
   if (isSideQuestionMessage(msg)) {
     return <SideQuestionNote msg={msg} />
+  }
+
+  if (isGuestAgentNote(msg)) {
+    return <p className="chat__text chat__note">{shownUserText(msg)}</p>
   }
 
   if (msg.blocks?.length || positionedNotes?.length) {

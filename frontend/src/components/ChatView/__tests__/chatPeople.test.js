@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { authorMark, chatPeople, messageAuthorship, queuedAuthorship, samePerson } from '../chatPeople.js'
+import { authorMark, chatPeople, continuesNotes, messageAuthorship, queuedAuthorship, samePerson } from '../chatPeople.js'
 import { otherPeople, peopleLineText } from '../peopleLine.js'
 import { isOwnerUserMessage, ownerMessageBatch } from '../chatRuntimeState.js'
 import { messageCopyText } from '../messageCopy.js'
@@ -81,6 +81,16 @@ test('a guest’s own agent is named as theirs, never as a person or the chat’
   assert.equal(shownUserText({ ...said, content: odd }), odd)
   assert.equal(messageCopyText({ ...said, content: odd }), odd)
   assert.equal(shownUserText(guest(odd)), 'Done.')
+})
+
+test('a guest’s agent’s notes are named once, and only while nothing comes between them', () => {
+  const note = (text, handle) => ({ ...guest(text, handle), kind: 'guest_agent_note' })
+  assert.deepEqual(messageAuthorship(note('x'), undefined, '@sam'), { own: false, handle: '', label: 'Notes from @alice’s agent' })
+  assert.equal(messageAuthorship(note('x'), { role: 'guest', handle: '@alice' }).label, 'Notes from your agent')
+  assert.equal(messageAuthorship({ ...note('x'), _author: undefined }).label, 'Notes from a guest’s agent')
+  assert.equal(isOwnerUserMessage(note('x')), false)
+  const rows = [note('1'), { role: 'user', hidden: true }, note('2'), note('3', '@bob'), owner('Hm.'), note('4', '@bob')]
+  assert.deepEqual(rows.map((_row, index) => continuesNotes(rows, index)), [false, false, true, false, false, false])
 })
 
 test('what a guest asks their own agent says whom it is for, and tells who is here', () => {

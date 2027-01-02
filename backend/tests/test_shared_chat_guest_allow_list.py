@@ -237,6 +237,8 @@ GUEST_ROUTES = {
   ("PATCH", "/api/chats/{chat_id}/pending/{cid}"),
   ("GET", "/api/chats/{chat_id}/people/{handle}/picture"),
   ("GET", "/api/chats/{chat_id}/runtime"),
+  ("GET", "/api/chats/{chat_id}/shared-task"),
+  ("POST", "/api/chats/{chat_id}/shared-task/stop"),
   ("GET", "/api/chats/{chat_id}/stream"),
   ("GET", "/api/chats/{chat_id}/upload-limits"),
   ("GET", "/api/chats/{chat_id}/uploads"),
@@ -289,6 +291,7 @@ def test_a_guest_session_reaches_no_route_outside_the_table(client, chat, guest)
   for path, body in (
     ("/api/chat-guests/embed-capability", {"instance_id": "guest-instance-0009"}),
     ("/api/chat-guests/agent-messages", {"cid": "0c9d5f0e-6a43-4a0f-9d8e-2f6f3f0b7a11", "content": "Hello"}),
+    ("/api/chat-guests/shared-task", {"op": "look", "id": "t1"}),
   ):
     res = client.post(path, headers=guest["headers"], json=body)
     assert res.status_code in (401, 403), res.text

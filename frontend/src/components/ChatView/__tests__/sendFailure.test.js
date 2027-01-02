@@ -171,6 +171,12 @@ test('a missing model is a distinct recoverable send conflict', () => {
   })), false)
 })
 
+test('a refused task for every agent says why, with the words back in the composer', () => {
+  const error = new ChatHttpError(409, { code: 'shared_task_refused', detail: 'Couldn’t reach @ana’s Möbius.' })
+
+  assert.equal(sendFailureMessage(error), 'Couldn’t reach @ana’s Möbius. Your message is safe in the composer.')
+})
+
 test('a refused empty Send says the queue is unchanged, never that a draft came back', () => {
   for (const error of [
     new ChatHttpError(409, { code: 'pending_question_open' }),

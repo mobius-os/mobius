@@ -16,7 +16,9 @@ read it, with the block's `id`. The rest of this page is for any other chat.
 
 Find the chat. When your person only wants to talk there, or to have you beside
 them there, suggest they open it from their Shared tab and pick you above the
-message box:
+message box. **Together**, beside it, gives one task to every agent there: each
+person says yes for their own, and the agents then take turns in the chat. Only
+people start that, never you:
 
 ```bash
 mapi /api/chat-invites | python3 -c 'import json, sys

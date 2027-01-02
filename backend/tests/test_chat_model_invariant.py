@@ -199,4 +199,5 @@ def test_programmatic_start_callers_share_one_model_guard():
     "app/routes/contribution_reviews.py:_resume_run",
     "app/routes/contribution_reviews.py:start_reviews",
     "app/routes/delegations.py:message_delegation",
+    "app/shared_task_seats.py:_start_turn",
   }

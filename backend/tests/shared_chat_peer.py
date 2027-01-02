@@ -11,9 +11,11 @@ process:
   PEER_ROUTES      JSON {host: "http://127.0.0.1:<port>"}; any other host is
                    unreachable
   PEER_NO_RUNS     "1" to queue every send instead of starting an agent run
-  PEER_SAYS        what this owner's agent answers every turn with, after one
-                   step, instead of a provider. The server's job that posts it
-                   to a chat shared with them (own_agent_chats) then runs too.
+  PEER_NOTE        what this owner's agent first tells everyone in a shared chat
+  PEER_SAYS        and what it then answers every turn with, after one step,
+                   instead of a provider. The server's jobs that post it
+                   to a chat shared with them (own_agent_chats) and take its
+                   turns in a shared task (shared_task_seats) then run too.
 
 On start it makes its owner and writes a sign-in token to
 ``$DATA_DIR/owner-token`` before it serves.
@@ -24,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -78,10 +81,16 @@ async def owner_handle(_db, _owner):
 
 
 def answer_with(text: str) -> None:
-  """Every turn takes one step and says ``text``, reaching no provider."""
+  """Every turn writes its note where it is offered, takes one step and says
+  ``text``, reaching no provider."""
   from app import claude_sdk_runner, providers
 
-  async def turn(*, bc, **_):
+  async def turn(*, bc, user_message, base_env, **_):
+    if offered := re.search(r"/api/chat-invites/[^/\s]+/notes", user_message):
+      async with httpx.AsyncClient(timeout=10) as client:
+        posted = await client.post(f"http://127.0.0.1:{os.environ['PEER_PORT']}{offered[0]}", json={"note": os.environ["PEER_NOTE"]},
+                                   headers={"Authorization": f"Bearer {base_env['AGENT_TOKEN']}"})
+      posted.raise_for_status()
     bc.publish({"type": "tool_start", "tool": "Bash", "input": "the peer's own step", "tool_use_id": "step-1"})
     bc.publish({"type": "tool_end", "tool_use_id": "step-1"})
     bc.publish({"type": "text", "content": text})
@@ -130,16 +139,16 @@ def main() -> None:
   from app.main import app
 
   async def serve() -> None:
-    posts = None
+    jobs = []
     if says:
-      from app import own_agent_chats
-      posts = asyncio.create_task(own_agent_chats.run_posts())
+      from app import own_agent_chats, shared_task_seats
+      jobs = [asyncio.create_task(job()) for job in (own_agent_chats.run_posts, shared_task_seats.run_seats)]
     await uvicorn.Server(uvicorn.Config(
       app, host="127.0.0.1", port=int(os.environ["PEER_PORT"]), lifespan="off",
       log_level="error", access_log=False,
     )).serve()
-    if posts is not None:
-      posts.cancel()
+    for job in jobs:
+      job.cancel()
 
   asyncio.run(serve())
 
